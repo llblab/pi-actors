@@ -3,14 +3,12 @@
   "imports": {
     "docs_index": "project-work/markdown-index",
     "reviewer": "swarm/subagent-review",
-    "planner": "swarm/subagent-plan",
-    "artifact": "artifacts/report"
+    "planner": "swarm/subagent-plan"
   },
   "args": [
     "docs_dir:path",
     "readme:path",
     "change_summary:string",
-    "artifact_path:path",
     "model:string",
     "tools:string"
   ],
@@ -18,8 +16,8 @@
     "docs_dir": "docs",
     "readme": "README.md",
     "change_summary": "Recent project changes require documentation/index consistency review.",
-    "artifact_path": "./docs-maintenance.md",
-    "tools": ""
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": [
     {
@@ -48,16 +46,6 @@
         "scope": "Use docs index and documentation review from stdin. README: {readme}. Docs dir: {docs_dir}.",
         "constraints": "Prefer smallest documentation changes; do not rewrite stable docs cosmetically.",
         "output_format": "Markdown sections: Required Edits, Optional Edits, Validation, Stop Conditions.",
-        "model": "{model}",
-        "tools": "{tools}"
-      }
-    },
-    {
-      "name": "artifact",
-      "values": {
-        "input": "Use docs review and maintenance plan from stdin.",
-        "artifact_path": "{artifact_path}",
-        "artifact_format": "Markdown sections: Docs State, Required Updates, Optional Follow-up, Validation.",
         "model": "{model}",
         "tools": "{tools}"
       }

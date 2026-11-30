@@ -1,11 +1,12 @@
 /**
  * Child-process fixture for deterministic restart-vs-control lifecycle locking.
- * Owns held canonical kill and same-directory restart attempts.
+ * Owns held canonical kill and singleton slot restart attempts.
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
-import { getRunStatus, killRun, startRun } from "../../lib/async-runs.ts";
+import { getRunStatus, killRun } from "../../lib/async-runs.ts";
+import { startFixtureRun } from "./flat-launch.ts";
 
 const configPath = process.argv[2];
 if (!configPath) throw new Error("Missing race fixture config.");
@@ -14,6 +15,7 @@ const config = JSON.parse(readFileSync(configPath, "utf8")) as {
   mode: "control" | "restart";
   readyPath?: string;
   releasePath?: string;
+  root?: string;
   stateDir: string;
 };
 
@@ -33,7 +35,7 @@ try {
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } else {
-    startRun(
+    startFixtureRun(config.root!,
       {
         lifecycleHooks: {
           onLockContention: () => {
@@ -41,9 +43,11 @@ try {
               writeFileSync(config.blockedPath, "blocked\n");
           },
         },
-        ownerId: "session-b",
+        ownerId: "session-a",
         run_id: "replacement",
-        state_dir: config.stateDir,
+        singleton: true,
+        singleton_run_id: "replacement",
+        singleton_recipe_id: "fixture/replacement",
         template: `${process.execPath} -e "setTimeout(() => {}, 5000)"`,
       },
       process.cwd(),

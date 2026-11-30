@@ -41,7 +41,14 @@ export interface TraceCompactionDelta {
     retained_events: number;
     retained_bytes: number;
 }
-export type RunControlStatus = "queued" | "delivered" | "claimed" | "handled" | "failed";
+declare const CONTROL_STATUS_CLASS: {
+    readonly queued: "pending";
+    readonly delivered: "pending";
+    readonly claimed: "pending";
+    readonly handled: "terminal";
+    readonly failed: "terminal";
+};
+export type RunControlStatus = keyof typeof CONTROL_STATUS_CLASS;
 export type RunControlCapacity = {
     available: number;
     backpressured: boolean;
@@ -89,7 +96,9 @@ export declare function traceCompactionMarkerInput(data: TraceCompactionData): {
     kind: typeof TRACE_COMPACTION_KIND;
     level: "warning";
 };
+export declare function classifyRunControlStatus(status: unknown): "pending" | "terminal" | undefined;
 export declare function classifyRunControlRecord(value: unknown): "pending" | "terminal" | undefined;
 export declare function runControlStatusTimestamp(record: Record<string, unknown>, status: RunControlStatus): unknown;
 export declare function computeRunControlCapacity(records: readonly unknown[]): RunControlCapacity;
 export declare function decideRunControlAdmission(input: RunControlAdmissionInput): RunControlAdmissionDecision;
+export {};

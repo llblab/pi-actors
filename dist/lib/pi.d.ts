@@ -51,5 +51,5 @@ export declare function inspectRunSteerSessionEvidence(ctx: ExtensionContext, in
     content: string;
     eventId: string;
     steerId: string;
-}): SessionEvidence.ActiveSessionEntryEvidence;
+}, refuseUnidentified?: boolean): SessionEvidence.ActiveSessionEntryEvidence;
 export declare function registerToolDefinitions(pi: ExtensionAPI, definitions: Iterable<unknown>): void;

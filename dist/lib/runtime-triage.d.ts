@@ -26,4 +26,6 @@ export interface RuntimeControlClassification {
     pending?: RuntimePendingControl;
     stale?: RuntimePendingControl;
 }
+/** Recorded-row validation only; no assumed Run status, clock sample or staleness. */
+export declare function runtimeControlRecordDiagnostic(value: unknown): RuntimeControlDiagnostic["reason"] | undefined;
 export declare function classifyRuntimeControl(run: RuntimeTriageRun, value: unknown, nowMs: number): RuntimeControlClassification;

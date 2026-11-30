@@ -4,33 +4,9 @@
  * Owns portable command-template parsing, expansion, risk checks, retries, timeouts, and direct execution.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, extname, isAbsolute, join, resolve as resolvePath } from "node:path";
-let pendingSpawnAdmission;
-const freshManagedAttempts = new WeakMap();
-/** Available only before this synchronous admission invokes its factory; never retroactively adopt a born process. */
-export function readPendingCommandSpawnAdmission() {
-    return pendingSpawnAdmission;
-}
-/** Kernel-only launch observation capability; copies and references retained past the callback are not authority. */
-export function requireFreshManagedCommandAttempt(context, admission) {
-    const actual = freshManagedAttempts.get(context);
-    if (!actual || (admission !== undefined && actual.admission !== admission) || context.process !== actual.process || actual.process.pid !== actual.pid) {
-        throw new Error("Native process observation requires a fresh managed attempt from this runtime.");
-    }
-    return context;
-}
-const nativeCloseReceipts = new WeakMap();
-/** Exact retained process close during its synchronous receipt callback, never a serialized terminal claim. */
-export function requireNativeCommandAttemptClose(receipt, admission, child) {
-    const actual = nativeCloseReceipts.get(receipt);
-    if (!actual || actual.admission !== admission || actual.process !== child || child.pid !== actual.close.pid) {
-        throw new Error("Native settlement requires its exact runtime-local process-close receipt.");
-    }
-    return actual.close;
-}
 const DEFAULT_COMMAND_CAPTURE_LIMIT_BYTES = 1024 * 1024;
 const COMMAND_TEMPLATE_RISK_LABEL_ORDER = [
     "risk.shell",
@@ -652,7 +628,7 @@ export async function execCommandTemplate(command, args, options = {}) {
         killed: false,
     };
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const attemptOptions = options.captureDir
+        const attemptOptions = options.captureDir && options.captureName === undefined
             ? {
                 ...options,
                 captureDir: join(options.captureDir, `attempt-${String(attempt).padStart(3, "0")}`),
@@ -673,12 +649,11 @@ function trimCaptureTail(value, limit) {
         start += 1;
     return value.subarray(start);
 }
-function createBoundedCommandCapture(stream, limit, getCaptureDir, persistCompleteStream, onFailure) {
+function createBoundedCommandCapture(fileName, limit, getCaptureDir, persistCompleteStream, onFailure) {
     let bytes = 0;
-    const digest = stream === "stdout" && persistCompleteStream ? createHash("sha256") : undefined;
     let content = Buffer.alloc(0);
     let file = persistCompleteStream
-        ? join(getCaptureDir(), `${stream}.log`)
+        ? join(getCaptureDir(), fileName)
         : undefined;
     if (file)
         writeFileSync(file, Buffer.alloc(0));
@@ -688,7 +663,6 @@ function createBoundedCommandCapture(stream, limit, getCaptureDir, persistComple
         append(value) {
             const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
             bytes += chunk.length;
-            digest?.update(chunk);
             if (bytes > limit)
                 truncated = true;
             const previous = content;
@@ -699,7 +673,7 @@ function createBoundedCommandCapture(stream, limit, getCaptureDir, persistComple
                 return;
             try {
                 if (!file) {
-                    file = join(getCaptureDir(), `${stream}.log`);
+                    file = join(getCaptureDir(), fileName);
                     writeFileSync(file, previous);
                 }
                 appendFileSync(file, chunk);
@@ -728,7 +702,6 @@ function createBoundedCommandCapture(stream, limit, getCaptureDir, persistComple
                 bytes,
                 content: content.toString("utf8"),
                 ...(retainedFile ? { file: retainedFile } : {}),
-                ...(digest && !incomplete && retainedFile ? { sha256: digest.digest("hex") } : {}),
                 ...(incomplete ? { incomplete: true, ...(fileBytes === undefined ? {} : { fileBytes }) } : {}),
                 truncated,
             };
@@ -741,7 +714,6 @@ function execCommandTemplateOnce(command, args, options, attempt) {
         let managed;
         let invoked = false;
         let admissionOpen = true;
-        const spawnAdmission = Object.freeze({ attempt });
         const rememberFailure = (error) => { failure ??= { error }; };
         const start = () => {
             if (!admissionOpen)
@@ -749,7 +721,6 @@ function execCommandTemplateOnce(command, args, options, attempt) {
             if (invoked)
                 throw new Error("Native spawn factory may be invoked only once per attempt.");
             invoked = true;
-            pendingSpawnAdmission = undefined;
             const captureLimit = Math.max(1, options.captureLimitBytes ?? DEFAULT_COMMAND_CAPTURE_LIMIT_BYTES);
             let captureDir;
             const getCaptureDir = () => {
@@ -762,8 +733,10 @@ function execCommandTemplateOnce(command, args, options, attempt) {
                 return captureDir;
             };
             const persistCompleteStreams = options.captureDir !== undefined;
-            const stdoutCapture = createBoundedCommandCapture("stdout", captureLimit, getCaptureDir, persistCompleteStreams, rememberFailure);
-            const stderrCapture = createBoundedCommandCapture("stderr", captureLimit, getCaptureDir, persistCompleteStreams, rememberFailure);
+            const captureFile = (stream) => options.captureName === undefined ? `${stream}.log`
+                : `${options.captureName}${attempt > 1 ? `.retry-${attempt - 1}` : ""}.${stream}.txt`;
+            const stdoutCapture = createBoundedCommandCapture(captureFile("stdout"), captureLimit, getCaptureDir, persistCompleteStreams, rememberFailure);
+            const stderrCapture = createBoundedCommandCapture(captureFile("stderr"), captureLimit, getCaptureDir, persistCompleteStreams, rememberFailure);
             let killed = false;
             let settled = false;
             let timeoutId;
@@ -850,25 +823,10 @@ function execCommandTemplateOnce(command, args, options, attempt) {
                     if (options.onAttemptComplete) {
                         const receipt = Object.freeze({
                             attempt, result: Object.freeze({ ...result }),
-                            ...(stdout.sha256 ? { stdoutSha256: stdout.sha256 } : {}),
                             ...(nativeExitCode !== undefined ? { nativeExitCode } : {}),
                             ...(nativeSignal !== undefined ? { nativeSignal } : {}),
                         });
-                        const exitObserved = (Number.isSafeInteger(nativeExitCode) && nativeSignal === null) ||
-                            (nativeExitCode === null && typeof nativeSignal === "string" && /^SIG[A-Z0-9]+$/.exec(nativeSignal)?.[0] === nativeSignal);
-                        if (exitObserved && Number.isSafeInteger(proc.pid) && Number(proc.pid) > 0 &&
-                            proc.exitCode === nativeExitCode && proc.signalCode === nativeSignal) {
-                            nativeCloseReceipts.set(receipt, {
-                                admission: spawnAdmission, process: proc,
-                                close: Object.freeze({ pid: proc.pid, nativeExitCode: nativeExitCode, nativeSignal: nativeSignal }),
-                            });
-                        }
-                        try {
-                            options.onAttemptComplete(receipt);
-                        }
-                        finally {
-                            nativeCloseReceipts.delete(receipt);
-                        }
+                        options.onAttemptComplete(receipt);
                     }
                 }
                 catch (error) {
@@ -914,25 +872,13 @@ function execCommandTemplateOnce(command, args, options, attempt) {
                     timeoutId = setTimeout(killProcess, options.timeout);
                 if (options.stdin !== undefined)
                     proc.stdin?.end(options.stdin);
-                if (options.onAttemptManaged) {
-                    const context = Object.freeze({ attempt, process: proc });
-                    freshManagedAttempts.set(context, { process: proc, pid: proc.pid, admission: spawnAdmission });
-                    try {
-                        options.onAttemptManaged(context);
-                    }
-                    finally {
-                        freshManagedAttempts.delete(context);
-                    }
-                }
             }
             catch (error) {
                 rememberFailure(error);
             }
             return proc;
         };
-        const parentAdmission = pendingSpawnAdmission;
         try {
-            pendingSpawnAdmission = spawnAdmission;
             const proc = options.admitSpawn ? options.admitSpawn(start) : start();
             if (!managed)
                 throw new Error("Native spawn admission must invoke its managed factory.");
@@ -947,7 +893,6 @@ function execCommandTemplateOnce(command, args, options, attempt) {
         }
         finally {
             admissionOpen = false;
-            pendingSpawnAdmission = parentAdmission;
         }
     });
 }

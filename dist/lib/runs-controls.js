@@ -9,16 +9,13 @@ import { join } from "node:path";
 import * as Control from "./control.js";
 import { acquireFileMutationLock, writeTextAtomic } from "./file-state.js";
 import * as Limits from "./limits.js";
-import { classifyRunControlRecord, computeRunControlCapacity, decideRunControlAdmission, runControlStatusTimestamp, } from "./run-evidence-policy.js";
-export { RUN_CONTROL_TERMINAL_LIMIT } from "./limits.js";
+import { classifyRunControlRecord, classifyRunControlStatus, computeRunControlCapacity, decideRunControlAdmission, runControlStatusTimestamp, } from "./run-evidence-policy.js";
+import { observeOptionalStateJsonl } from "./state-readers.js";
 function admissionError(details) {
     return Object.assign(new Error(details.reason === "control_backpressure"
         ? `Run Control admission backpressured: pending=${details.pending}/${details.limit}`
         : `Run Control journal integrity failed: ${details.integrity_reason ?? "unknown"}`), details);
 }
-const STATUSES = new Set([
-    "queued", "delivered", "claimed", "handled", "failed",
-]);
 export function runControlsFile(stateDir) {
     return join(stateDir, "controls.jsonl");
 }
@@ -72,8 +69,9 @@ export function readRunControlJournalFromStateDir(stateDir) {
         closeSync(fd);
     }
 }
-export function readRunControlsFromStateDir(stateDir) {
-    return readRunControlJournalFromStateDir(stateDir).records;
+/** Checked local journal observation; raw records stay inside their consuming projection. */
+export function observeRunControlJournal(stateDir) {
+    return observeOptionalStateJsonl(runControlsFile(stateDir), Limits.RUN_CONTROL_JOURNAL_MAX_BYTES);
 }
 function acquireRunControlsLock(stateDir) {
     return acquireFileMutationLock(runControlsFile(stateDir));
@@ -122,7 +120,7 @@ function controlIntegrity(value, runInstanceId) {
     const record = value;
     if (typeof record.id !== "string" || !record.id ||
         typeof record.run_instance_id !== "string" || !record.run_instance_id ||
-        typeof record.status !== "string" || !STATUSES.has(record.status) ||
+        typeof record.status !== "string" || classifyRunControlStatus(record.status) === undefined ||
         (record.error !== undefined && typeof record.error !== "string"))
         return "invalid_record";
     try {

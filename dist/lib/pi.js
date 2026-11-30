@@ -56,7 +56,7 @@ export function sendRunSteer(pi, input) {
         triggerTurn: true,
     });
 }
-function hasCompletionFrontmatterPrefix(content) {
+function hasCompletionHeaderPrefix(content) {
     const opening = /^\uFEFF?---[ \t]*(?:\r\n|\r|\n)/u.exec(content);
     if (!opening)
         return false;
@@ -66,8 +66,8 @@ function hasCompletionFrontmatterPrefix(content) {
             return false;
         if (!field)
             continue;
-        if (/^(?:index|run|state|kind)[ \t]*:/iu.test(field) ||
-            ["index", "run", "state", "kind"].some(key => key.startsWith(field.toLowerCase())))
+        if (/^(?:index|run|state)[ \t]*:/iu.test(field) ||
+            ["index", "run", "state"].some(key => key.startsWith(field.toLowerCase())))
             return true;
         // Continue through plausible metadata, not arbitrary thematic-break prose.
         if (!/^[a-z_][a-z0-9_-]*[ \t]*:/iu.test(field))
@@ -75,21 +75,13 @@ function hasCompletionFrontmatterPrefix(content) {
     }
     return false;
 }
-function unheaderedCompletionId(content) {
-    // Preserve the existing legacy RegExp coercion before inspecting compiler-owned record framing.
-    const legacyId = /^Batch: `([^`]{1,128})`$/mu.exec(content)?.[1];
-    if (typeof content === "string") {
-        const core = RunDelivery.readCompletionYamlCarrier(content);
-        if (core.state === "available")
-            return core.packet.batchId;
-        // Initial compiler headers only: never recover identity by scanning authored bodies.
-        if (/^(?:index: (?:\d+|"\?")\nrun: [^\n]*\nstate:|run:[^\r\n]*(?:\r\n|\r|\n)state:|_completion:\n  (?:codec|batch_id):)/u.test(content))
-            return { malformed: true };
-    }
-    if (typeof content === "string" && (hasCompletionFrontmatterPrefix(content) || /^(?:#|Run #|— Новый поток|- run:|- #0:\n|- result: omitted \(model byte limit\)\n|- omitted_results:)/u.test(content))) {
-        return RunDelivery.readRunCompletionRecordMarker(content)?.batchId ?? { malformed: true };
-    }
-    return legacyId;
+/** A damaged card has no identity and is not evidence of absence; authored bodies are never scanned. */
+function contentCompletionId(content) {
+    const core = RunDelivery.readCompletionYamlCarrier(content);
+    if (core.state === "available")
+        return core.packet.batchId;
+    return /^(?:(?:index: \d+\n)?run:[^\r\n]*(?:\r\n|\r|\n)state:|_completion:\n  (?:codec|batch_id):)/u.test(content) || hasCompletionHeaderPrefix(content)
+        ? { malformed: true } : undefined;
 }
 function completionBatchMessage(message) {
     if (!message || typeof message !== "object" || Array.isArray(message))
@@ -109,12 +101,8 @@ function completionBatchMessage(message) {
         typeof envelope.batch_id === "string"
         ? envelope.batch_id
         : undefined;
-    // Retained headers or the new closed footer identify delivery; authored labels never override either.
-    const contentId = record.content.startsWith("- completion:")
-        ? /^- completion: ([^\r\n\u2028\u2029]{1,128})\n- presentation: ax_records\n/u.exec(record.content)?.[1]
-        : record.content.startsWith("- completions:")
-            ? /^- completions: [1-9]\d{0,2}\n- batch: ([^\r\n\u2028\u2029]{1,128})\n/u.exec(record.content)?.[1]
-            : unheaderedCompletionId(record.content);
+    // The card itself identifies delivery when private details are stripped; authored labels never override it.
+    const contentId = contentCompletionId(record.content);
     const batchId = detailedId ?? (typeof contentId === "string" ? contentId : undefined);
     if (!batchId || batchId.length > 128)
         return contentId && typeof contentId === "object" ? contentId : undefined;
@@ -240,12 +228,15 @@ export function inspectRunCompletionBatchSessionEvidence(ctx, input) {
     return evidence.status === "absent" && unidentifiedRecord
         ? { ...evidence, status: "unknown", reason: "completion record correlation is unavailable" } : evidence;
 }
-export function inspectRunSteerSessionEvidence(ctx, input) {
-    return SessionEvidence.inspectBoundedActiveSessionEntries({
+export function inspectRunSteerSessionEvidence(ctx, input, refuseUnidentified = false) {
+    let unidentifiedRecord = false;
+    const evidence = SessionEvidence.inspectBoundedActiveSessionEntries({
         getEntry: (id) => ctx.sessionManager.getEntry(id),
         leaf: ctx.sessionManager.getLeafEntry(),
         match: (entry) => {
             const steer = steerMessage(entry);
+            if (refuseUnidentified && !steer && entry.customType === RUN_STEER_CUSTOM_TYPE)
+                unidentifiedRecord = true;
             if (!steer || steer.steerId !== input.steerId)
                 return undefined;
             return steer.content === input.content && steer.eventId === input.eventId
@@ -253,6 +244,8 @@ export function inspectRunSteerSessionEvidence(ctx, input) {
                 : "conflict";
         },
     });
+    return evidence.status === "absent" && unidentifiedRecord
+        ? { ...evidence, status: "unknown", reason: "urgent steer record correlation is unavailable" } : evidence;
 }
 export function registerToolDefinitions(pi, definitions) {
     for (const definition of definitions)

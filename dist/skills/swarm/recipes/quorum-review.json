@@ -16,7 +16,9 @@
   ],
   "defaults": {
     "merge_mode": "consensus-first",
-    "tools": ""
+    "tools": "",
+    "merger_model": "{current_model}",
+    "judge_model": "{current_model}"
   },
   "template": [
     {

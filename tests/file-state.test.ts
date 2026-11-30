@@ -8,7 +8,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -121,6 +121,19 @@ test("Exclusive atomic writes publish complete new files without overwriting a c
     }), { code: "EEXIST" });
     assert.equal(await readFile(target, "utf8"), "competitor");
     assert.deepEqual(await readdir(root), ["retained.json"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Atomic writes can stage a long target name without overflowing the filename", async () => {
+  const root = fs.mkdtempSync(join(tmpdir(), "pa-long-"));
+  const name = "r".repeat(200) + ".json", target = join(root, name);
+  try {
+    writeTextAtomic(target, "first", { exclusive: true });
+    writeTextAtomic(target, "second");
+    assert.equal(await readFile(target, "utf8"), "second");
+    assert.deepEqual(await readdir(root), [name]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -327,6 +340,25 @@ test("File mutation lock owner publication is atomic under contention", async ()
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("Pinned file mutation lock address is compared before staging or waiting", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-lock-pinned-"));
+  const held = join(root, "held"), other = join(root, "other");
+  const heldKey = mutationLockPath(held), otherKey = mutationLockPath(other);
+  assert.notEqual(heldKey, otherKey);
+  const release = acquireFileMutationLock(held, { expectedLockPath: heldKey });
+  try {
+    assert.throws(() => acquireFileMutationLock(held, {
+      expectedLockPath: otherKey,
+      onBeforeLockPublish() { assert.fail("Wrong canonical key reached staging"); },
+      onContention() { assert.fail("Wrong canonical key reached a held lock"); },
+    }), /lock address changed before acquisition/);
+    assert.equal(existsSync(heldKey), true);
+    assert.equal(existsSync(otherKey), false);
+  } finally { release(); }
+  assert.equal(existsSync(heldKey), false);
+  await rm(root, { recursive: true, force: true });
 });
 
 test("File mutation lock identity survives target materialization", async () => {

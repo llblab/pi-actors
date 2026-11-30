@@ -1,24 +1,18 @@
 /**
  * Async run state-directory ownership.
- * Owns: marker proof for lifecycle/retention and optional bounded readonly identity admission.
+ * Owns: marker proof for lifecycle/retention and bounded physical directory observations.
  */
 
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-} from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, type BigIntStats } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
-import { writeJsonAtomic } from "./file-state.ts";
+import { writeTextAtomic } from "./file-state.ts";
+import { directRunSessionPaths } from "./paths.ts";
 import { readJsonFileResilient } from "./state-readers.ts";
 
-export const RUN_STATE_OWNERSHIP_FILE = ".pi-actors-run-state.json";
+export const RUN_STATE_OWNERSHIP_FILE = ".run-state.json";
 
 interface RunStateOwnershipMarker {
   created_at: string;
@@ -52,11 +46,7 @@ function isSystemTempRootAlias(resolved: string, canonical: string): boolean {
   return comparablePath(canonical) === comparablePath(expectedCanonical);
 }
 
-function assertCanonicalDirectory(stateDir: string): string {
-  const resolved = resolve(stateDir);
-  if (lstatSync(resolved).isSymbolicLink()) {
-    throw new Error(`Run state directory cannot be a symlink: ${resolved}`);
-  }
+function assertCanonicalDirectoryPath(resolved: string): void {
   const canonical = realpathSync.native(resolved);
   if (
     comparablePath(canonical) !== comparablePath(resolved) &&
@@ -64,7 +54,94 @@ function assertCanonicalDirectory(stateDir: string): string {
   ) {
     throw new Error(`Run state directory has an ambiguous symlink alias: ${resolved}`);
   }
+}
+
+function assertCanonicalDirectory(stateDir: string): string {
+  const resolved = resolve(stateDir);
+  if (lstatSync(resolved).isSymbolicLink()) {
+    throw new Error(`Run state directory cannot be a symlink: ${resolved}`);
+  }
+  assertCanonicalDirectoryPath(resolved);
   return resolved;
+}
+
+type DirectSessionPaths = NonNullable<ReturnType<typeof directRunSessionPaths>>;
+type DirectSessionDirectoryUnavailable = { readonly state: "unavailable";
+  readonly reason: "session_unavailable" | "directory_unavailable" | "observation_changed" };
+
+export type DirectRunSessionDirectoryObservation = DirectSessionDirectoryUnavailable
+  | { readonly state: "observed"; readonly paths: DirectSessionPaths; unchanged(): boolean };
+
+function selectDirectSessionPaths(root: string, ownerId: unknown): DirectSessionPaths | undefined {
+  return isAbsolute(root) && resolve(root) === root ? directRunSessionPaths(root, ownerId) : undefined;
+}
+
+function directDirectoryStamp(path: string): BigIntStats {
+  const stamp = lstatSync(path, { bigint: true });
+  if (!stamp.isDirectory() || stamp.ino === 0n) throw new Error("Direct session directory has no usable physical identity");
+  assertCanonicalDirectoryPath(path);
+  return stamp;
+}
+
+// Compare physical identity only; callers separately admit the kind and any mutable file fields.
+function sameDirectObject(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.birthtimeNs === right.birthtimeNs;
+}
+
+function observeDirectDirectoryFrames(locations: readonly string[]): (() => boolean) | undefined {
+  let frames: BigIntStats[];
+  try { frames = locations.map(directDirectoryStamp); } catch { return undefined; }
+  let revoked = false;
+  const unchanged = (): boolean => {
+    if (revoked) return false;
+    try {
+      revoked = !locations.every((path, index) => sameDirectObject(frames[index]!, directDirectoryStamp(path)));
+    } catch { revoked = true; }
+    return !revoked;
+  };
+  return unchanged;
+}
+
+/** One existing canonical directory frame; the caller must separately anchor its parent and logical owner. */
+export function observeDirectDirectoryFrame(path: string): Readonly<{ unchanged(): boolean }> | undefined {
+  if (!isAbsolute(path) || resolve(path) !== path) return undefined;
+  const unchanged = observeDirectDirectoryFrames([path]);
+  return unchanged?.() ? Object.freeze({ unchanged }) : undefined;
+}
+
+/** Existing directory frames only. The caller must still admit its session lifetime and each selected state record. */
+export function observeDirectRunSessionDirectories(root: string, ownerId: unknown): Readonly<DirectRunSessionDirectoryObservation> {
+  const paths = selectDirectSessionPaths(root, ownerId);
+  if (!paths) return Object.freeze({ state: "unavailable", reason: "session_unavailable" });
+  const unchanged = observeDirectDirectoryFrames([root, paths.directory]);
+  if (!unchanged) return Object.freeze({ state: "unavailable", reason: "directory_unavailable" });
+  if (!unchanged()) return Object.freeze({ state: "unavailable", reason: "observation_changed" });
+  return Object.freeze({ state: "observed", paths, unchanged });
+}
+
+type DirectRunSessionVacancy = DirectSessionDirectoryUnavailable | { readonly state: "occupied" }
+  | { readonly state: "absent"; readonly paths: DirectSessionPaths; unchanged(): boolean };
+
+/** Observe only a vacant immediate slot in one retained root. Not an SDK admission, reservation or mkdir receipt. */
+export function observeDirectRunSessionVacancy(root: string, ownerId: unknown): Readonly<DirectRunSessionVacancy> {
+  const paths = selectDirectSessionPaths(root, ownerId);
+  if (!paths) return Object.freeze({ state: "unavailable", reason: "session_unavailable" });
+  const parent = observeDirectDirectoryFrame(root);
+  if (!parent) return Object.freeze({ state: "unavailable", reason: "directory_unavailable" });
+  const slotState = () => {
+    try { lstatSync(paths.directory); return "occupied" as const; }
+    catch (error) { return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "absent" as const : "unavailable" as const; }
+  };
+  const state = slotState();
+  if (!parent.unchanged()) return Object.freeze({ state: "unavailable", reason: "observation_changed" });
+  if (state === "occupied") return Object.freeze({ state });
+  if (state === "unavailable") return Object.freeze({ state, reason: "directory_unavailable" });
+  let revoked = false;
+  const unchanged = () => {
+    if (!revoked) revoked = !(parent.unchanged() && slotState() === "absent" && parent.unchanged());
+    return !revoked;
+  };
+  return Object.freeze({ state, paths, unchanged });
 }
 
 function readMarker(stateDir: string, maxBytes?: number): RunStateOwnershipMarker | undefined {
@@ -103,46 +180,56 @@ function assertMarkerMatches(
   return marker;
 }
 
-/** Avoid acquiring the same lifecycle resource through a second path while its parent lock is held. */
-export function assertDistinctRunStateDirectories(parentStateDir: string, childStateDir: string): void {
-  const parent = realpathSync.native(resolve(parentStateDir));
-  let child: string;
-  try { child = realpathSync.native(resolve(childStateDir)); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  if (comparablePath(parent) === comparablePath(child)) {
-    throw new Error("Run descendant preparation cannot target its parent state directory.");
-  }
+function createRunStateMarker(stateDir: string, run: string): RunStateOwnershipMarker {
+  return { created_at: new Date().toISOString(), ownership_token: randomUUID(), run, state_dir: stateDir, version: 1 };
 }
 
-export function claimRunStateDirectory(stateDir: string, run: string): string {
-  const resolved = resolve(stateDir);
-  if (existsSync(resolved) && lstatSync(resolved).isSymbolicLink()) {
-    throw new Error(`Run state directory cannot be a symlink: ${resolved}`);
-  }
-  mkdirSync(resolved, { recursive: true });
-  const canonical = assertCanonicalDirectory(resolved);
-  const existing = readMarker(canonical);
-  if (existing) {
-    assertMarkerMatches(existing, canonical, run);
-    return canonical;
-  }
-  const existingEntries = readdirSync(canonical).filter(
-    (entry) => entry !== ".start.lock",
-  );
-  if (existingEntries.length > 0) {
-    throw new Error(`Refusing to claim existing non-run directory: ${canonical}`);
-  }
-  writeJsonAtomic(markerPath(canonical), {
-    created_at: new Date().toISOString(),
-    ownership_token: randomUUID(),
-    run,
-    state_dir: canonical,
-    version: 1,
-  } satisfies RunStateOwnershipMarker);
-  return canonical;
+/** Exclusive fresh child claim for an already-observed session parent, under the caller's lifecycle lock. */
+export function claimFreshDirectRunDirectory(stateDir: string, run: string, assertSession: () => void): () => boolean {
+  assertSession();
+  mkdirSync(stateDir);
+  const assertDirectory = directDirectoryAssertion(stateDir, assertSession);
+  const expected = createRunStateMarker(stateDir, run);
+  const content = `${JSON.stringify(expected, null, 2)}\n`;
+  assertDirectory();
+  writeTextAtomic(markerPath(stateDir), content, { createParent: false, exclusive: true, onBeforeReplace: assertDirectory });
+  const unchanged = directMarkerObservation(stateDir, assertDirectory);
+  const observed = assertMarkerMatches(readMarker(stateDir, Buffer.byteLength(content)), stateDir, run);
+  if (observed.ownership_token !== expected.ownership_token) throw new Error("Fresh flat Run ownership changed during claim");
+  if (!unchanged()) throw new Error("Fresh flat Run directory changed during claim");
+  return unchanged;
+}
+
+/** Observe an existing owned directory and marker without writing or admitting lifecycle effects. */
+export function observeOwnedRunStateDirectory(stateDir: string, run: string, assertSession: () => void): () => boolean {
+  assertSession();
+  const assertDirectory = directDirectoryAssertion(stateDir, assertSession);
+  const unchanged = directMarkerObservation(stateDir, assertDirectory);
+  assertMarkerMatches(readMarker(stateDir), stateDir, run);
+  if (!unchanged()) throw new Error("Flat Run directory changed during claim");
+  return unchanged;
+}
+
+function directDirectoryAssertion(stateDir: string, assertSession: () => void): () => void {
+  const directory = directDirectoryStamp(stateDir);
+  return () => {
+    assertSession();
+    if (!sameDirectObject(directDirectoryStamp(stateDir), directory)) {
+      throw new Error("Flat Run directory changed during claim");
+    }
+  };
+}
+
+function directMarkerObservation(stateDir: string, assertDirectory: () => void): () => boolean {
+  const marker = lstatSync(markerPath(stateDir), { bigint: true });
+  return () => {
+    try {
+      assertDirectory();
+      const evidence = lstatSync(markerPath(stateDir), { bigint: true });
+      return evidence.isFile() && evidence.ino !== 0n && sameDirectObject(evidence, marker) &&
+        evidence.size === marker.size && evidence.ctimeNs === marker.ctimeNs && evidence.mtimeNs === marker.mtimeNs;
+    } catch { return false; }
+  };
 }
 
 /** Read only the public marker identity, never its private ownership token. */

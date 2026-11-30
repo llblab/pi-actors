@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  buildBoundedParentTeardownSummary,
   selectParentRunTeardownCandidates,
   teardownParentRuns,
   type ParentRunTeardownAttempt,
@@ -184,58 +183,6 @@ test("Discovery failures remain visible while readable runs continue", () => {
   assert.deepEqual(result.discoveryFailures, [
     { path: "/runs/corrupt", reason: "invalid run.json" },
   ]);
-});
-
-test("Persisted teardown summaries bound every string and collection", () => {
-  const huge = "x".repeat(5_000);
-  const attempts = Array.from({ length: 201 }, (_, index) => ({
-    ownerId: `${index}-${huge}`,
-    outcome: "failed" as const,
-    reason: huge,
-    run: huge,
-    runInstanceId: huge,
-    stateDir: huge,
-  }));
-  const discoveryFailures = Array.from({ length: 201 }, () => ({
-    path: huge,
-    reason: huge,
-  }));
-  const summary = buildBoundedParentTeardownSummary(
-    {
-      attempted: attempts.length,
-      attempts,
-      discoveryFailed: discoveryFailures.length,
-      discoveryFailures,
-      failed: attempts.length,
-      killed: 0,
-      skipped: 0,
-    },
-    huge,
-    huge,
-    huge,
-  );
-  assert.equal(summary.attempts.length, 200);
-  assert.equal(summary.attemptsOmitted, 1);
-  assert.equal(summary.discoveryFailures.length, 200);
-  assert.equal(summary.discoveryFailuresOmitted, 1);
-  const strings: string[] = [
-    summary.ownerId,
-    summary.trigger,
-    summary.ts,
-    ...summary.attempts.flatMap((attempt) => [
-      attempt.ownerId,
-      attempt.reason ?? "",
-      attempt.run,
-      attempt.runInstanceId ?? "",
-      attempt.stateDir,
-    ]),
-    ...summary.discoveryFailures.flatMap((failure) => [
-      failure.path,
-      failure.reason,
-    ]),
-  ];
-  assert.equal(strings.every((value) => value.length <= 500), true);
-  assert.ok(Buffer.byteLength(JSON.stringify(summary)) < 750_000);
 });
 
 test("A second teardown is idempotent after runs become terminal", () => {

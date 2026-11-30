@@ -15,19 +15,13 @@ export interface CoreActorToolDefinitionDeps<TContext extends RuntimeToolContext
     configPath: string;
     getActiveTools: () => string[];
     getRecipeResolutionContext: () => import("./recipes-context.ts").RecipeResolutionContext | undefined;
-    getRuntimeTool: (name: string) => unknown;
-    getRuntimeToolStatus: (name: string) => Record<string, unknown> | undefined;
-    handleRuntimeControl?: (action: string, input: unknown) => Record<string, unknown>;
-    registryRuntime: Pick<RegisterToolRuntimeDeps<TContext>, "getToolNameBlocker" | "getTools" | "notify" | "registerRuntimeTool"> & {
-        getStatus(): import("./runtime.ts").RecipeRegistryStatus;
-    };
+    registryRuntime: Pick<RegisterToolRuntimeDeps<TContext>, "getToolNameBlocker" | "getTools" | "notify" | "registerRuntimeTool">;
     setActiveTools: (toolNames: string[]) => void;
 }
-export declare function resolveActiveRuntimeTool(name: string, activeTools: Pick<Map<string, unknown>, "has">, getDefinition: (name: string) => unknown): unknown;
 export declare const RESERVED_TOOL_NAMES: Set<string>;
 export declare const LEGACY_TOOL_NAMES: {
     readonly register_tool: "actors_tool_register";
-    readonly spawn: "actors_run_spawn";
+    readonly spawn: "actors_spawn";
     readonly message: "actors_control_apply";
     readonly inspect: "actors_inspect";
 };

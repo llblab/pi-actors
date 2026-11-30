@@ -7,7 +7,8 @@ import * as ExtensionRuntime from "./lib/extension-runtime.js";
 import * as InspectorCommand from "./lib/inspector-command.js";
 import * as Paths from "./lib/paths.js";
 export default function toolRegistryExtension(pi) {
-    const runtime = ExtensionRuntime.createActorExtensionRuntime(pi);
+    // 2.0.0: one Run-storage route under the extension tmp root; no legacy fallback.
+    const runtime = ExtensionRuntime.createActorExtensionRuntime(pi, Paths.getExtensionTmpDir());
     if (Paths.isRawExtensionCheckout(import.meta.url)) {
         pi.on("resources_discover", async () => runtime.discoverResources(import.meta.url));
     }
@@ -19,6 +20,6 @@ export default function toolRegistryExtension(pi) {
     }));
     pi.on("session_shutdown", async (event, ctx) => runtime.onSessionShutdown(event.reason, ctx));
     pi.on("before_agent_start", async (event, ctx) => runtime.beforeAgentStart(event.systemPrompt, event.systemPromptOptions.skills ?? [], ctx));
-    InspectorCommand.registerActorInspectorCommand(pi, runtime.getRunOwnerId);
+    InspectorCommand.registerActorInspectorCommand(pi, ctx => runtime.getDirectRunInspector(ctx));
     runtime.registerCoreTools();
 }

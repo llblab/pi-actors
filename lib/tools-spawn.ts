@@ -4,40 +4,26 @@
  * Owns the public spawn execution path for run-backed actors
  */
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import * as AsyncRuns from "./async-runs.ts";
-import { withFileMutationLock } from "./file-state.ts";
+import type * as AsyncRuns from "./async-runs.ts";
+import { withFileMutationLock, writeTextAtomic } from "./file-state.ts";
 import * as Limits from "./limits.ts";
 import * as ModelContext from "./model-context.ts";
 import * as Paths from "./paths.ts";
-import type * as RecipeResolution from "./recipes-context.ts";
-import * as RecipesUsage from "./recipes-usage.ts";
+import { MAX_RECIPE_FILE_BYTES } from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
+import { observeOptionalStateJson } from "./state-readers.ts";
 import * as ToolsResponse from "./tools-response.ts";
-import { readRunFileNavigationForContext } from "./tools-access.ts";
+import { forwardToolRunRequest, launchToolRun, readRunFileNavigationForContext, type ToolRunLaunchContext } from "./tools-access.ts";
 
-export interface SpawnToolContext extends ModelContext.CurrentModelContext {
-  recipeResolutionContext?: RecipeResolution.RecipeResolutionContext;
-  cwd: string;
-  /** Kernel-injected only; never sourced from tool input/actor values. */
-  onSupervisionClockCaptured?: AsyncRuns.AsyncRunStartOptions["onSupervisionClockCaptured"];
-  sessionManager?: { getSessionId?: () => string };
-}
+export type SpawnToolContext = ToolRunLaunchContext;
 
 const asRecord = ToolsResponse.asRecord;
 const spawnMetadataText = ToolsResponse.spawnMetadataText;
 
-function getRunOwnerId(ctx: SpawnToolContext): string | undefined {
-  return ctx.sessionManager?.getSessionId?.();
-}
-
-function draftRecipeStem(run: string): string {
-  return run.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "spawn";
-}
-
-/** Run names repeat across sessions, so a draft takes the first free `<run>[-N].json`; it never replaces another draft. */
+/** Automatic Run names repeat across sessions; keep their drafts separate. */
 const MAX_DRAFT_NAME_ATTEMPTS = 1_000;
 
 function draftRecipeDefaults(
@@ -50,10 +36,37 @@ function draftRecipeDefaults(
   return Object.keys(defaults).length > 0 ? defaults : undefined;
 }
 
-function writeSpawnDraftRecipe(
-  input: Record<string, unknown>,
-  meta: AsyncRuns.AsyncRunMeta,
-): string | undefined {
+/** The caller holds the draft-directory lock for filename selection. */
+function replaceNamedDraft(root: string, file: string, recipe: { description: string }): string {
+  return withFileMutationLock(file, () => {
+    const parent = lstatSync(root, { bigint: true });
+    if (!parent.isDirectory() || parent.ino === 0n) throw new Error("Draft directory identity is unavailable.");
+    const parentUnchanged = () => {
+      const current = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+      return current?.isDirectory() === true && current.dev === parent.dev &&
+        current.ino === parent.ino && current.birthtimeNs === parent.birthtimeNs;
+    };
+    const original = (() => {
+      try { return observeOptionalStateJson(file, MAX_RECIPE_FILE_BYTES); }
+      catch (cause) { throw new Error("Cannot replace a draft unless it is a readable, regular, unaliased Recipe file.", { cause }); }
+    })();
+    // Older spelling and numeric suffixes can make this pathname a different Run's draft.
+    // The exact recorded name also refuses differently-cased aliases on insensitive filesystems.
+    if (original.state === "observed" && asRecord(original.value).description !== recipe.description)
+      throw new Error("Draft does not record the same Run name. Choose another explicit Run name or preserve the existing draft separately.");
+    writeTextAtomic(file, `${JSON.stringify(recipe, null, 2)}\n`, {
+      createParent: false, exclusive: original.state === "absent", retryReplacement: false,
+      stagingParentUnchanged: parentUnchanged, onBeforeReplace() {
+        if (!parentUnchanged()) throw new Error("Draft directory changed before publication.");
+        if (!original.unchanged()) throw new Error("Draft changed before publication.");
+      },
+    });
+    return file;
+  });
+}
+
+/** An inline template is saved as a draft Recipe; a named Recipe already has its own file. */
+function spawnDraftCapture(input: Record<string, unknown>, replace: boolean): AsyncRuns.AsyncRunStartOptions["captureDraftRecipe"] {
   if (
     process.env.NODE_TEST_CONTEXT &&
     process.env.PI_ACTORS_ENABLE_SPAWN_DRAFTS_IN_TEST !== "1"
@@ -61,34 +74,33 @@ function writeSpawnDraftRecipe(
     return undefined;
   if (
     input.template === undefined ||
-    input.file !== undefined ||
     input.recipe !== undefined
   )
     return undefined;
-  const root = Paths.getRecipeDraftRoot();
-  mkdirSync(root, { recursive: true });
-  const stem = draftRecipeStem(String(meta.run));
-  const defaults = draftRecipeDefaults(meta.values);
-  const recipe = {
-    async: true,
-    description: `Draft recipe captured from spawn run ${String(meta.run)}`,
-    ...(meta.artifacts ? { artifacts: meta.artifacts } : {}),
-    ...(defaults ? { defaults } : {}),
-    template: input.template,
+  return ({ run, values, artifacts }) => {
+    const root = Paths.getRecipeDraftRoot();
+    mkdirSync(root, { recursive: true });
+    const defaults = draftRecipeDefaults(values);
+    const recipe = {
+      async: true,
+      description: `Draft recipe captured from spawn run ${run}`,
+      ...(artifacts ? { artifacts } : {}),
+      ...(defaults ? { defaults } : {}),
+      template: input.template,
+    };
+    return withFileMutationLock(root, () => {
+      if (replace) return replaceNamedDraft(root, join(root, `${run}.json`), recipe);
+      for (let attempt = 1; attempt <= MAX_DRAFT_NAME_ATTEMPTS; attempt += 1) {
+        const candidate = join(root, `${run}${attempt === 1 ? "" : `-${attempt}`}.json`);
+        if (existsSync(candidate)) continue;
+        withFileMutationLock(candidate, () =>
+          writeFileSync(candidate, `${JSON.stringify(recipe, null, 2)}\n`, { flag: "wx" }),
+        );
+        return candidate;
+      }
+      throw new Error(`Draft recipe names for ${run} are exhausted; prune unused drafts.`);
+    });
   };
-  const path = withFileMutationLock(root, () => {
-    for (let attempt = 1; attempt <= MAX_DRAFT_NAME_ATTEMPTS; attempt += 1) {
-      const candidate = join(root, `${stem}${attempt === 1 ? "" : `-${attempt}`}.json`);
-      if (existsSync(candidate)) continue;
-      withFileMutationLock(candidate, () =>
-        writeFileSync(candidate, `${JSON.stringify(recipe, null, 2)}\n`, { flag: "wx" }),
-      );
-      return candidate;
-    }
-    throw new Error(`Draft recipe names for ${stem} are exhausted; prune unused drafts.`);
-  });
-  RecipesUsage.recordRecipeLaunch(path, new Date(), "spawn", Paths.getRecipeRoot());
-  return path;
 }
 
 /** Compiler-owned pre-launch diagnostics only; selected caller values are not admitted Run ids. */
@@ -133,7 +145,7 @@ export function createSpawnToolDefinition<
   TContext extends SpawnToolContext,
 >(): any {
   return {
-    name: "actors_run_spawn",
+    name: "actors_spawn",
     label: "Spawn",
     description:
       "Create one controllable Run from a Recipe file or inline command template.",
@@ -145,10 +157,9 @@ export function createSpawnToolDefinition<
         as: Schema.stringSchema(
           "Optional Run identity in exact run:<id> form.",
         ),
-        file: Schema.stringSchema(
-          "Optional Recipe reference as <skill>/<recipe> or an explicit .json/.md file path.",
+        recipe: Schema.stringSchema(
+          "Recipe as <skill>/<recipe> or an explicit .json/.md path. Give this or template.",
         ),
-        recipe: Schema.stringSchema("Alias for file."),
         template: Schema.unionSchema([
           Schema.stringSchema("Inline command template string"),
           Schema.arraySchema(
@@ -184,51 +195,43 @@ export function createSpawnToolDefinition<
       const runId = runIdFromTarget(
         typeof input.as === "string" ? input.as : undefined,
       );
-      const recipe =
-        typeof input.file === "string"
-          ? input.file
-          : typeof input.recipe === "string"
-            ? input.recipe
-            : undefined;
-      const meta = AsyncRuns.startRun(
-        {
-          file: recipe,
-          launch_source: "spawn",
-          launch_correlation: { tool_call_id: toolCallId },
-          ownerId: getRunOwnerId(ctx),
-          ...(input.transport_context
-            ? { transport_context: asRecord(input.transport_context) } : {}),
-          run_id: runId,
-          ...(input.template !== undefined
-            ? {
-                template:
-                  input.template as AsyncRuns.AsyncRunStartParams["template"],
-              }
-            : {}),
-          values: ModelContext.withCurrentModelValues(
-            asRecord(input.values),
-            ctx,
-          ),
-          ...(input.artifacts &&
-          typeof input.artifacts === "object" &&
-          !Array.isArray(input.artifacts)
-            ? {
-                artifacts: input.artifacts as Record<
-                  string,
-                  AsyncRuns.RunArtifactDeclaration
-                >,
-              }
-            : {}),
-        },
-        ctx.cwd,
-        { skillContext: ctx.recipeResolutionContext?.activeSkills, onSupervisionClockCaptured: ctx.onSupervisionClockCaptured },
-      );
-      const draftRecipe = writeSpawnDraftRecipe(input, meta);
+      const recipe = typeof input.recipe === "string" ? input.recipe : undefined;
+      const startParams: AsyncRuns.AsyncRunStartParams = {
+        file: recipe,
+        launch_source: "spawn",
+        launch_correlation: { tool_call_id: toolCallId },
+        ownerId: ctx.sessionManager?.getSessionId?.(),
+        ...(input.transport_context
+          ? { transport_context: asRecord(input.transport_context) } : {}),
+        run_id: runId,
+        ...(input.template !== undefined
+          ? {
+              template:
+                input.template as AsyncRuns.AsyncRunStartParams["template"],
+            }
+          : {}),
+        values: ModelContext.withCurrentModelValues(
+          asRecord(input.values),
+          ctx,
+        ),
+        ...(input.artifacts &&
+        typeof input.artifacts === "object" &&
+        !Array.isArray(input.artifacts)
+          ? {
+              artifacts: input.artifacts as Record<
+                string,
+                AsyncRuns.RunArtifactDeclaration
+              >,
+            }
+          : {}),
+      };
+      const forwarded = forwardToolRunRequest(startParams, ctx);
+      if (forwarded) return ToolsResponse.nestedLaunchResult(forwarded);
+      const meta = launchToolRun(startParams, ctx, spawnDraftCapture(input, runId !== undefined));
       const nextActions = ToolsResponse.runNextActions(meta.run);
       const details = {
         ...meta,
         file_navigation: readRunFileNavigationForContext(meta, ctx),
-        ...(draftRecipe ? { draft_recipe: draftRecipe } : {}),
         next_actions: nextActions,
       };
       return {

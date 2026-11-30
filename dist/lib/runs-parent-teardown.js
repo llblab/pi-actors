@@ -2,46 +2,6 @@
  * Parent-session actor teardown.
  * Owns: exact-owner running-run selection, kill revalidation, bounded outcomes, and partial-failure continuation.
  */
-const SUMMARY_ENTRY_LIMIT = 200;
-const SUMMARY_TEXT_LIMIT = 500;
-function boundedSummaryText(value) {
-    return value.length > SUMMARY_TEXT_LIMIT
-        ? `${value.slice(0, SUMMARY_TEXT_LIMIT - 1)}…`
-        : value;
-}
-export function buildBoundedParentTeardownSummary(result, ownerId, trigger, ts) {
-    const attempts = result.attempts.slice(0, SUMMARY_ENTRY_LIMIT).map((attempt) => ({
-        ownerId: boundedSummaryText(attempt.ownerId),
-        outcome: attempt.outcome,
-        ...(attempt.reason ? { reason: boundedSummaryText(attempt.reason) } : {}),
-        run: boundedSummaryText(attempt.run),
-        ...(attempt.runInstanceId
-            ? { runInstanceId: boundedSummaryText(attempt.runInstanceId) }
-            : {}),
-        stateDir: boundedSummaryText(attempt.stateDir),
-    }));
-    const discoveryFailures = result.discoveryFailures
-        .slice(0, SUMMARY_ENTRY_LIMIT)
-        .map((failure) => ({
-        path: boundedSummaryText(failure.path),
-        reason: boundedSummaryText(failure.reason),
-    }));
-    return {
-        attempted: result.attempted,
-        attempts,
-        attemptsOmitted: Math.max(0, result.attempts.length - attempts.length),
-        discoveryFailed: result.discoveryFailed,
-        discoveryFailures,
-        discoveryFailuresOmitted: Math.max(0, result.discoveryFailures.length - discoveryFailures.length),
-        failed: result.failed,
-        killed: result.killed,
-        ownerId: boundedSummaryText(ownerId),
-        skipped: result.skipped,
-        trigger: boundedSummaryText(trigger),
-        ts: boundedSummaryText(ts),
-        version: 1,
-    };
-}
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,11 +16,10 @@ import {
   claimRunControlInStateDir,
   processRunControlsInStateDir,
   readRunControlJournalFromStateDir,
-  readRunControlsFromStateDir,
   runControlsFile,
-  RUN_CONTROL_TERMINAL_LIMIT,
   updateRunControlStatusInStateDir,
 } from "../lib/runs-controls.ts";
+import { readControlRecords } from "./fixtures/control-records.ts";
 
 const admissionWorker = fileURLToPath(
   new URL("./fixtures/control-admission-worker.ts", import.meta.url),
@@ -75,7 +74,7 @@ test("Run Control journal appends canonical generation-bound records", async () 
     assert.equal(record.status, "queued");
     assert.equal(typeof record.id, "string");
     assert.equal(typeof record.queued_at, "string");
-    assert.deepEqual(readRunControlsFromStateDir(root), [record]);
+    assert.deepEqual(readControlRecords(root), [record]);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -167,7 +166,7 @@ test("Run Control delivery evidence never regresses claimed or terminal state", 
     assert.equal(claimRunControlInStateDir(root, "generation-a")?.id, handledFirst.id);
     updateRunControlStatusInStateDir(root, handledFirst.id, "handled");
     updateRunControlStatusInStateDir(root, handledFirst.id, "delivered");
-    const handled = readRunControlsFromStateDir(root).find(
+    const handled = readControlRecords(root).find(
       (control) => control.id === handledFirst.id,
     )!;
     assert.equal(handled.status, "handled");
@@ -194,7 +193,7 @@ test("Run Control processing bounds UTF-8 failure text", async () => {
       2,
     );
     assert.deepEqual(result, { claimed: 2, failed: 1, handled: 1 });
-    const records = readRunControlsFromStateDir(root);
+    const records = readControlRecords(root);
     assert.equal(records[0]?.status, "handled");
     assert.equal(records[1]?.status, "failed");
     assert.ok(Buffer.byteLength(records[1]!.error!) <= Limits.RUN_CONTROL_ERROR_MAX_BYTES);
@@ -209,7 +208,7 @@ test("Run Control processing bounds UTF-8 failure text", async () => {
 test("Run Control compaction keeps every active record and a bounded terminal tail", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-controls-"));
   try {
-    for (let index = 0; index < RUN_CONTROL_TERMINAL_LIMIT + 5; index += 1) {
+    for (let index = 0; index < Limits.RUN_CONTROL_TERMINAL_LIMIT + 5; index += 1) {
       const record = appendRunControlInStateDir(root, {
         action: "status",
         run_instance_id: "generation-a",
@@ -221,8 +220,8 @@ test("Run Control compaction keeps every active record and a bounded terminal ta
       action: "pause",
       run_instance_id: "generation-a",
     });
-    const records = readRunControlsFromStateDir(root);
-    assert.equal(records.length, RUN_CONTROL_TERMINAL_LIMIT + 1);
+    const records = readControlRecords(root);
+    assert.equal(records.length, Limits.RUN_CONTROL_TERMINAL_LIMIT + 1);
     assert.equal(records.some((record) => record.id === active.id), true);
   } finally {
     await rm(root, { force: true, recursive: true });
@@ -289,14 +288,14 @@ test("Run Control concurrent consumers free capacity without duplicate claims", 
       processRunControlsInStateDir(root, "generation-a", () => {}, 8))))
       .reduce((total, result) => total + result.handled, 0);
     assert.equal(claimed, Limits.RUN_CONTROL_PENDING_LIMIT);
-    const terminal = readRunControlsFromStateDir(root);
+    const terminal = readControlRecords(root);
     assert.equal(terminal.length, records.length);
     assert.equal(new Set(terminal.map(({ id }) => id)).size, records.length);
     assert.equal(terminal.every(({ status }) => status === "handled"), true);
     const admitted = await Promise.all(Array.from({ length: Limits.RUN_CONTROL_PENDING_LIMIT },
       (_, index) => runAdmissionWorker(root, 1_000 + index)));
     assert.equal(admitted.every(Boolean), true);
-    assert.equal(readRunControlsFromStateDir(root)
+    assert.equal(readControlRecords(root)
       .filter(({ status }) => status === "queued").length, Limits.RUN_CONTROL_PENDING_LIMIT);
   } finally {
     await rm(root, { force: true, recursive: true });
@@ -309,6 +308,9 @@ test("Run Control admission fails closed for malformed, stale, and oversized jou
     for (const [content, integrity] of [
       ["{bad json}\n", "malformed"],
       [`${JSON.stringify({ id: "bad", status: "queued" })}\n`, "invalid_record"],
+      ...["constructor", "__proto__", "Handled", ["queued"]].map(status => [
+        `${JSON.stringify({ id: "bad-status", action: "pause", run_instance_id: "generation-a", status, queued_at: "bad timestamp" })}\n`, "invalid_record",
+      ] as const),
       [`${JSON.stringify({ id: "stale", action: "pause", run_instance_id: "generation-b", status: "queued", queued_at: new Date().toISOString() })}\n`, "generation_mismatch"],
     ] as const) {
       await writeFile(runControlsFile(root), content);
@@ -323,7 +325,7 @@ test("Run Control admission fails closed for malformed, stale, and oversized jou
           return true;
         },
       );
-      assert.equal(await stat(runControlsFile(root)).then(({ size }) => size), Buffer.byteLength(content));
+      assert.equal(await readFile(runControlsFile(root), "utf8"), content);
     }
     const oversized = Buffer.alloc(Limits.RUN_CONTROL_JOURNAL_MAX_BYTES + 1, 0x61);
     await writeFile(runControlsFile(root), oversized);
@@ -401,7 +403,7 @@ test("Run Control journal reclaims a stale lock before admission", async () => {
       action: "pause",
       run_instance_id: "generation-a",
     });
-    assert.deepEqual(readRunControlsFromStateDir(root), [record]);
+    assert.deepEqual(readControlRecords(root), [record]);
   } finally {
     await rm(root, { force: true, recursive: true });
   }

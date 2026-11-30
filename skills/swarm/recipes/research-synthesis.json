@@ -18,7 +18,8 @@
   "defaults": {
     "sources": "Use provided source notes or artifact paths only; mark missing evidence.",
     "constraints": "Bound the question, preserve contradictions, and avoid publication-style certainty when evidence is weak.",
-    "tools": ""
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": [
     {

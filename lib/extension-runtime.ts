@@ -5,27 +5,22 @@
  */
 
 import { join } from "node:path";
-
-import * as AutomaticReviewRuntime from "./automatic-review-runtime.ts";
 import * as CommandTemplates from "./command-templates.ts";
+import { observeDirectActorInspectorList, readNamedDirectRunEvidence, readNamedDirectRunSummary, type DirectActorInspectorAccess, type DirectRunEvidenceRequest } from "./inspector.ts";
 import * as Paths from "./paths.ts";
+import { isDirectRunName } from "./runs-naming.ts";
 import * as Pi from "./pi.ts";
 import * as Prompts from "./prompts.ts";
 import * as RecipeResolution from "./recipes-context.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import * as RunUiRuntime from "./run-ui-runtime.ts";
+import * as RunsRetention from "./runs-retention.ts";
 import * as Runtime from "./runtime.ts";
 import * as Temp from "./temp.ts";
-import * as RunRetention from "./runs-retention.ts";
+import { readDirectRunDisplayInventory, readDirectRunInventory, type DirectRunInventory, type DirectRunInventoryFilter } from "./runs-index.ts";
 import * as Tools from "./tools.ts";
 import * as ToolsResponse from "./tools-response.ts";
-import {
-  createRunSupervisionOwner,
-  type RunSupervisionOwner,
-  type RunSupervisionOwnerSnapshotReading,
-} from "./runs-supervision.ts";
-import type { RunSupervisionControllerPorts } from "./run-supervision.ts";
-import type { AsyncRunStartOptions } from "./async-runs.ts";
+import { admitDirectRunSession, getRunStatus, killDirectRun, startDirectSessionRun, teardownDirectSessionRuns, type AsyncRunMeta, type AsyncRunStartOptions, type AsyncRunStartParams } from "./async-runs.ts";
 
 export interface ActorExtensionRuntime {
   beforeAgentStart(
@@ -41,16 +36,19 @@ export interface ActorExtensionRuntime {
   onSessionShutdown(reason: string, ctx: Pi.ExtensionContext): void;
   onSessionStart(ctx: Pi.ExtensionContext, event?: Pi.SessionStartEvent): Promise<void>;
   registerCoreTools(): void;
-  /** Private kernel observation only; no public tool route or reconstructed origin. */
-  observeRunSnapshot(expected: unknown, capturedAt: unknown, stateDir?: string): Readonly<RunSupervisionOwnerSnapshotReading>;
-  getRunAdmissionObserver(ctx: Pi.ExtensionContext): AsyncRunStartOptions["onSupervisionClockCaptured"];
+  /** Kernel-only direct fresh launch; not a caller-selectable route. */
+  getDirectRunLauncher(ctx: Pi.ExtensionContext): ((params: AsyncRunStartParams) => AsyncRunMeta) | undefined;
+  /** Current-slot inventory with natural outcome labels. */
+  readDirectRunInventory(ctx: Pi.ExtensionContext, filter?: DirectRunInventoryFilter): Readonly<DirectRunInventory>;
+  /** Isolated exact-name evidence under the original SDK frame. No public routing. */
+  readDirectRunEvidence(ctx: Pi.ExtensionContext, run: string, request: DirectRunEvidenceRequest): ReturnType<typeof readNamedDirectRunEvidence>;
+  /** An unavailable binding yields no Inspector. */
+  getDirectRunInspector(ctx: Pi.ExtensionContext): DirectActorInspectorAccess | undefined;
 }
 
 export function createActorExtensionRuntime(
   pi: Pi.ExtensionAPI,
-  supervisionPorts?: Omit<RunSupervisionControllerPorts, "readCurrent">,
-  completionStreamSessionAdmission?: RunUiRuntime.RunUiRuntimeDeps["completionStreamSessionAdmission"],
-  captureCompletionBatch?: RunUiRuntime.RunUiRuntimeDeps["captureCompletionBatch"],
+  directRunSessionRoot: string,
 ): ActorExtensionRuntime {
   let activeRunContext: Pi.ExtensionContext | undefined;
   let activeRunOwnerId: string | undefined;
@@ -59,6 +57,7 @@ export function createActorExtensionRuntime(
     ownerId: string;
     sessionManager: Pi.ExtensionContext["sessionManager"];
     shutdownAdmitted: boolean;
+    directTeardownFrame?: () => boolean;
   };
   let parentSession: ParentSession | undefined;
   const parentSessionsByContext = new WeakMap<Pi.ExtensionContext, ParentSession>();
@@ -68,30 +67,6 @@ export function createActorExtensionRuntime(
     RecipeResolution.RecipeResolutionContext
   >();
   const getRunOwnerId = Pi.getSessionId;
-  let supervision: {
-    context: Pi.ExtensionContext;
-    ownerId: string;
-    owner: Readonly<RunSupervisionOwner>;
-    ready: boolean;
-    sessionManager: Pi.ExtensionContext["sessionManager"];
-  } | undefined;
-  const closeSupervision = (): void => {
-    const scope = supervision;
-    supervision = undefined;
-    scope?.owner.close();
-  };
-  const getRunAdmissionObserver = (ctx: Pi.ExtensionContext): AsyncRunStartOptions["onSupervisionClockCaptured"] => {
-    if (!supervisionPorts) return undefined;
-    const scope = supervision;
-    const sessionManager = ctx.sessionManager;
-    const ownerId = sessionManager.getSessionId();
-    return capture => {
-      if (!scope || supervision !== scope || !scope.ready || scope.sessionManager !== sessionManager || scope.ownerId !== ownerId || capture.identity.ownerId !== ownerId) {
-        throw new Error("Run supervision coordinator admission is unavailable or changed.");
-      }
-      scope.owner.onSupervisionClockCaptured(capture);
-    };
-  };
   const getRecipeResolutionContext = (ctx: Pi.ExtensionContext) => {
     const sessionId = getRunOwnerId(ctx);
     const resolutionContext = recipeResolutionContextsBySession.get(sessionId);
@@ -102,12 +77,23 @@ export function createActorExtensionRuntime(
     }
     return resolutionContext;
   };
-  const automaticReview = AutomaticReviewRuntime.createAutomaticReviewRuntime({
-    getActiveContext: () => activeRunContext,
-    getRunOwnerId,
-    getThinkingLevel: () => pi.getThinkingLevel(),
-    getRunAdmissionObserver,
-  });
+  const directSessionContext = (ctx: Pi.ExtensionContext) => {
+    const scope = parentSession, root = directRunSessionRoot, frame = scope?.directTeardownFrame;
+    if (!scope || !frame) return undefined;
+    const current = () => parentSession === scope && scope.shutdownAdmitted && activeRunOwnerId === scope.ownerId;
+    const sessionIsCurrent = () => {
+      if (!current()) return false;
+      try {
+        const known = parentSessionsByContext.get(ctx);
+        return (!known || known === scope) && ctx.sessionManager === scope.sessionManager &&
+          scope.sessionManager.getSessionId() === scope.ownerId && frame() && current();
+      } catch { return false; }
+    };
+    return sessionIsCurrent() ? { root, ownerId: scope.ownerId, sessionIsCurrent } : undefined;
+  };
+  const observeDirectInventory = (binding: ReturnType<typeof directSessionContext>, filter?: string): Readonly<DirectRunInventory> =>
+    binding ? readDirectRunInventory(binding.root, binding.ownerId, binding.sessionIsCurrent, filter)
+      : Object.freeze({ state: "unavailable", reason: "session_unavailable" });
   let recipeReload: Runtime.RecipeToolReloadWatcher | undefined;
   let runUiRuntime: RunUiRuntime.RunUiRuntime;
   const closeActiveSessionRuntimes = (): void => {
@@ -116,17 +102,13 @@ export function createActorExtensionRuntime(
     activeRunOwnerId = undefined;
     sessionStartTicket = undefined;
     runUiRuntime?.close();
-    automaticReview.close();
     recipeReload?.close();
     if (ownerId) recipeResolutionContextsBySession.delete(ownerId);
   };
   RunUiRuntime.registerRunCompletionRenderer(pi);
   runUiRuntime = RunUiRuntime.createRunUiRuntime({
-    completionStreamSessionAdmission,
-    captureCompletionBatch,
     getActiveContext: () => activeRunContext,
     onCallbackError: closeActiveSessionRuntimes,
-    onRunEvent: automaticReview.schedule,
     pi,
   });
   const actorToolDefinitions = new Map<string, Tools.ActorToolDefinition>();
@@ -141,14 +123,35 @@ export function createActorExtensionRuntime(
         const nextArgs = [...args];
         const ctx = nextArgs[4];
         if (ctx && typeof ctx === "object") {
-          nextArgs[4] = {
+          const original = ctx as Pi.ExtensionContext;
+          const direct = directSessionContext(original);
+          const forwarded: Record<string, unknown> = {
             ...(ctx as Record<string, unknown>),
-            recipeResolutionContext: getRecipeResolutionContext(
-              ctx as Pi.ExtensionContext,
-            ),
+            recipeResolutionContext: getRecipeResolutionContext(original),
             getThinkingLevel: () => pi.getThinkingLevel(),
-            onSupervisionClockCaptured: getRunAdmissionObserver(ctx as Pi.ExtensionContext),
+            // Route choice is made by the kernel, never by copied context data or a tool argument.
+            launchRun: (params: AsyncRunStartParams, cwd: string, options: AsyncRunStartOptions) => {
+              if (!direct) throw new Error("Flat Run launch session is unavailable or changed");
+              return startDirectSessionRun(params, cwd, direct, options);
+            },
+            readDirectInventory: (): Readonly<DirectRunInventory> => direct
+              ? readDirectRunDisplayInventory(direct.root, direct.ownerId, direct.sessionIsCurrent)
+              : { state: "unavailable", reason: "session_unavailable" },
+            // Exact-name selection in the bound session only; not a scan or replacement for owner/generation checks.
+            directControlTarget: (run: string) => {
+              const directory = direct && direct.sessionIsCurrent() === true ? Paths.directRunSessionPaths(direct.root, direct.ownerId)?.directory : undefined;
+              if (!directory || typeof run !== "string" || !isDirectRunName(run)) return undefined;
+              const stateDir = join(directory, run);
+              try {
+                const status = getRunStatus(stateDir);
+                return direct!.sessionIsCurrent() === true ? { stateDir, status } : undefined;
+              } catch { return undefined; }
+            },
+            readDirectSummary: (run: string) =>
+              direct && readNamedDirectRunSummary(direct.root, direct.ownerId, run, direct.sessionIsCurrent),
+            readRunReceiptSession: () => direct?.sessionIsCurrent() ? direct.ownerId : undefined,
           };
+          nextArgs[4] = forwarded;
         }
         try {
           return ToolsResponse.spaceToolResult(await execute(...nextArgs));
@@ -197,14 +200,36 @@ export function createActorExtensionRuntime(
       return skillPaths.length > 0 ? { skillPaths } : undefined;
     },
     getRunOwnerId,
-    getRunAdmissionObserver,
-    observeRunSnapshot(expected, capturedAt, stateDir) {
-      return supervision?.owner.observeSnapshot(expected, capturedAt, stateDir) ?? Object.freeze({ state: "unavailable", reason: "origin_not_retained" });
+    getDirectRunLauncher(ctx) {
+      const binding = directSessionContext(ctx);
+      if (!binding) return undefined;
+      return params => {
+        if (!binding.sessionIsCurrent()) throw new Error("Flat Run launch session is unavailable or changed");
+        const skillContext = getRecipeResolutionContext(ctx).activeSkills;
+        return startDirectSessionRun(params, ctx.cwd, binding, { skillContext });
+      };
+    },
+    readDirectRunInventory(ctx, filter) {
+      return observeDirectInventory(directSessionContext(ctx), filter);
+    },
+    readDirectRunEvidence(ctx, run, request) {
+      const binding = directSessionContext(ctx);
+      return binding && readNamedDirectRunEvidence(binding.root, binding.ownerId, run, binding.sessionIsCurrent, request);
+    },
+    getDirectRunInspector(ctx) {
+        const binding = directSessionContext(ctx);
+        if (!binding) return undefined;
+        let revoked = false;
+        const isCurrent = () => {
+          if (!revoked) revoked = !binding.sessionIsCurrent();
+          return !revoked;
+        };
+        return Object.freeze({ isCurrent,
+          observeList: () => observeDirectActorInspectorList(binding.root, binding.ownerId, isCurrent, killDirectRun) });
     },
     onAgentSettled(ctx) {
-      if ((completionStreamSessionAdmission || captureCompletionBatch) && !runUiRuntime.isCurrentSessionContext(ctx)) return;
-      if (!activeRunOwnerId || getRunOwnerId(ctx) !== activeRunOwnerId) return;
-      if (!runUiRuntime.flushCompletionBatch(ctx)) automaticReview.schedule();
+      if (!runUiRuntime.isCurrentSessionContext(ctx)) return;
+      runUiRuntime.flushCompletionBatch(ctx);
     },
     onTurnEnd(event, ctx) {
       return runUiRuntime.onTurnEnd(event, ctx);
@@ -226,12 +251,14 @@ export function createActorExtensionRuntime(
       // Consume before cleanup/teardown: stale or reentrant callbacks cannot stop a replacement.
       scope.shutdownAdmitted = false;
       parentSessionsByContext.set(ctx, scope);
-      closeSupervision();
-      if (parentSession !== scope) return;
       closeActiveSessionRuntimes();
       if (parentSession !== scope) return;
       recipeResolutionContextsBySession.delete(scope.ownerId);
-      runUiRuntime.shutdown(reason, scope.ownerId, ctx);
+      const frame = scope.directTeardownFrame;
+      if (frame) {
+        runUiRuntime.shutdown(reason, ctx, options =>
+          teardownDirectSessionRuns(directRunSessionRoot, scope.ownerId, () => parentSession === scope && frame() && parentSession === scope, options));
+      }
     },
     async onSessionStart(ctx, event) {
       const ticket = {};
@@ -245,7 +272,6 @@ export function createActorExtensionRuntime(
       seenParentManagers.add(sessionManager);
       if (!parentSessionsByContext.has(ctx)) parentSessionsByContext.set(ctx, scopeBinding);
       parentSession = scopeBinding;
-      closeSupervision();
       recipeResolutionContextsBySession.set(
         sessionId,
         RecipeResolution.createEmptyRecipeResolutionContext(sessionId, ctx.cwd),
@@ -257,20 +283,24 @@ export function createActorExtensionRuntime(
       activeRunContext = ctx;
       activeRunOwnerId = sessionId;
       runUiRuntime.close();
-      automaticReview.close();
       recipeReload.close();
-      const scope = supervisionPorts ? {
-        context: ctx, ownerId: sessionId, owner: createRunSupervisionOwner(supervisionPorts),
-        ready: false, sessionManager,
-      } : undefined;
-      supervision = scope;
       await Temp.prepareExtensionTempDir(Paths.EXTENSION_RUNTIME_PATHS.tempDir);
-      await RunRetention.cleanupStaleRunEntries(join(Paths.EXTENSION_RUNTIME_PATHS.tempDir, "runs"));
-      if (sessionStartTicket !== ticket || activeRunContext !== ctx || activeRunOwnerId !== sessionId || supervision !== scope) return;
-      if (scope) scope.ready = true;
-      automaticReview.start(ctx);
-      runUiRuntime.start(ctx, sessionId, event);
+      if (sessionStartTicket !== ticket || activeRunContext !== ctx || activeRunOwnerId !== sessionId) return;
+      RunsRetention.cleanupExpiredRuns(directRunSessionRoot, sessionId);
+      const current = () => parentSession === scopeBinding && sessionStartTicket === ticket && scopeBinding.shutdownAdmitted &&
+        activeRunContext === ctx && activeRunOwnerId === sessionId;
+      const reason = event?.reason;
+      const retained = reason === "startup" || reason === "reload" || reason === "resume" || reason === "new" || reason === "fork"
+        ? admitDirectRunSession(directRunSessionRoot, sessionId, () => current() &&
+          ctx.sessionManager === sessionManager && sessionManager.getSessionId() === sessionId && current()) : undefined;
+      if (retained && current()) runUiRuntime.start(ctx, sessionId, { root: directRunSessionRoot,
+        isCurrent: () => current() && scopeBinding.directTeardownFrame?.() === true && current() });
       recipeReload.watch(ctx);
+      if (!retained || !current()) return;
+      if (!retained.unchanged()) { if (current()) runUiRuntime.close(); return; }
+      if (!current()) return;
+      scopeBinding.directTeardownFrame = retained.frame;
+      runUiRuntime.primeDirectAttention(ctx);
     },
     registerCoreTools() {
       const definitions = Tools.createCoreActorToolDefinitions<Pi.ExtensionContext>({
@@ -280,14 +310,6 @@ export function createActorExtensionRuntime(
             activeRunContext
               ? getRecipeResolutionContext(activeRunContext)
               : undefined,
-          getRuntimeTool: (name) =>
-            Tools.resolveActiveRuntimeTool(
-              name,
-              runtime.getTools(),
-              (activeName) => actorToolDefinitions.get(activeName),
-            ),
-          getRuntimeToolStatus: runtime.getToolStatus,
-          handleRuntimeControl: automaticReview.handleControl,
           registryRuntime: runtime,
           setActiveTools: (toolNames) => pi.setActiveTools(toolNames),
         });

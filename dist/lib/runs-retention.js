@@ -1,269 +1,153 @@
 /**
- * Run retirement owner.
- * Owns: lifecycle-serialized manual archive/prune, age-based cleanup and shared ownership/scope fences.
- * Excludes: native closure proof, process actuation and ordinary non-Run temp cleanup.
+ * Run retention
+ * Zones: age cleanup of finished Runs and empty session directories
+ * Owns the only automatic removal of Run state; manual archive and prune do not exist.
  */
-import { createHash, randomUUID } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
-import { acquireFileMutationLock, writeJsonAtomic, writeTextAtomic } from "./file-state.js";
-import * as Limits from "./limits.js";
-import { readJsonFileResilient, readJsonlFileResilient } from "./state-readers.js";
-import { readRunContextIdentity, RUN_CONTEXT_SOURCE_METADATA_MAX_BYTES } from "./runs-context-index.js";
-import { RUN_NAME_LEDGER_DIR, RUN_RETENTION_CONTAINER_NAMES } from "./runs-naming.js";
+import { lstatSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { mutationLockPath, withFileMutationLock } from "./file-state.js";
+import { directRunSessionSupportPaths, isDirectRunSessionKey, runSessionDirectoryKey } from "./paths.js";
+import { observeRunDeliveryRetention } from "./run-delivery.js";
+import { isDirectRunName } from "./runs-naming.js";
+import { observeDirectDirectoryFrame, observeOwnedRunStateDirectory } from "./runs-ownership.js";
 import { readProcessLiveness } from "./runs-process.js";
-import { acquireStateStartLock, assertNoActiveRunState } from "./runs-start.js";
-import { resolveArtifactManifest, } from "./runs-artifacts.js";
-import { assertNoRetainedDescendantLaunchScope } from "./runs-descendant-launches.js";
-import { safeRunId } from "./runs-identity.js";
-import { assertNoRetainedNativeLaunchScope } from "./runs-native-launches.js";
-import { assertOwnedRunStateDirectory } from "./runs-ownership.js";
-export const DEFAULT_RUN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-const RETIREMENT_FAILURE_MESSAGE = "Run retirement failed; effects may already exist.";
-function assertRetirableDirectory(status) {
-    const stateDir = String(status.state_dir);
-    assertOwnedRunStateDirectory(stateDir, String(status.run ?? basename(stateDir)));
-    assertNoRetainedDescendantLaunchScope(stateDir);
-    assertNoRetainedNativeLaunchScope(stateDir);
+import { acquireStateStartLock, runLifecycleLockTarget } from "./runs-start.js";
+import { observeOptionalStateJson } from "./state-readers.js";
+export const RUN_MAX_AGE_MS = 28 * 24 * 60 * 60 * 1000;
+const METADATA_MAX_BYTES = 4 * 1024 * 1024;
+/** Newest modification at or below a path, descending at most `depth` levels and never through links. */
+function newestMtime(path, depth) {
+    const info = lstatSync(path);
+    if (!info.isDirectory() || depth <= 0)
+        return info.mtimeMs;
+    return readdirSync(path).reduce((newest, name) => Math.max(newest, newestMtime(join(path, name), depth - 1)), info.mtimeMs);
 }
-/** Manual API preserves its existing status/expected contract, not a native closure claim. */
-export function retainRun(stateDir, action, expected, readStatus, options = {}) {
-    const release = acquireStateStartLock(stateDir);
-    let status;
-    let evidenceId;
-    const failures = [];
+/** Keep the originally selected slot, marker and metadata (or its absence) through an expiry recheck. */
+function observeExpiredRun(stateDir, run, sessionKey, maxAgeMs, now, assertSession) {
     try {
-        expected.onLocked?.();
-        status = readStatus(stateDir);
-        if (expected.ownerId !== undefined && status.ownerId !== expected.ownerId) {
-            return { [`${action}d`]: false, reason: "ownership changed", status };
+        const oldEnough = () => now - newestMtime(stateDir, 1) > maxAgeMs;
+        if (!isDirectRunName(run) || !oldEnough())
+            return undefined;
+        const owned = observeOwnedRunStateDirectory(stateDir, run, assertSession);
+        const record = observeOptionalStateJson(join(stateDir, "run.json"), METADATA_MAX_BYTES);
+        let pid = 0;
+        if (record.state === "observed") {
+            const meta = record.value;
+            if (!meta || meta.run !== run || typeof meta.ownerId !== "string" || runSessionDirectoryKey(meta.ownerId) !== sessionKey)
+                return undefined;
+            const recordedPid = meta.pid;
+            if (typeof recordedPid !== "number" || !Number.isSafeInteger(recordedPid) || recordedPid < 0)
+                return undefined;
+            pid = recordedPid;
         }
-        if (expected.runInstanceId !== undefined && status.run_instance_id !== expected.runInstanceId) {
-            return { [`${action}d`]: false, reason: "run generation changed", status };
-        }
-        if (status.status === "running")
-            throw new Error("Only terminal runs can be archived or pruned.");
-        if (resolve(String(status.state_dir)) !== resolve(stateDir))
-            throw new Error("Run retirement state directory changed.");
-        evidenceId = appendRunRetentionEvidence(status, action, "queued");
-        const result = action === "archive" ? archiveTerminalRun(status) : pruneTerminalRun(status, options);
-        appendRunRetentionEvidence(status, action, "handled", { id: evidenceId, result });
-        return { ...result, retention_id: evidenceId };
-    }
-    catch (error) {
-        failures.push(error);
-        if (status && evidenceId) {
-            let text;
-            try {
-                text = String(error instanceof Error ? error.message : error);
-            }
-            catch (formattingError) {
-                text = "failure text unavailable";
-                failures.push(formattingError);
-            }
-            try {
-                appendRunRetentionEvidence(status, action, "failed", { error: text, id: evidenceId });
-            }
-            catch (recordingError) {
-                failures.push(recordingError);
-            }
-        }
-    }
-    finally {
-        try {
-            release();
-        }
-        catch (releaseError) {
-            if (failures.length)
-                throw new AggregateError([...failures, releaseError], RETIREMENT_FAILURE_MESSAGE, { cause: failures[0] });
-            throw releaseError;
-        }
-    }
-    if (failures.length === 1)
-        throw failures[0];
-    throw new AggregateError(failures, RETIREMENT_FAILURE_MESSAGE, { cause: failures[0] });
-}
-/** Retention containers hold already-retired evidence; age cleanup and inventory must never treat their children as live Runs. */
-const RUN_RETENTION_CONTAINERS = new Set(RUN_RETENTION_CONTAINER_NAMES);
-export function isRetentionContainerName(name) {
-    return RUN_RETENTION_CONTAINERS.has(name);
-}
-/** Filesystem age selects candidates; it grants neither retirement nor native scope authority. */
-export async function cleanupStaleRunEntries(runsDir, maxAgeMs = DEFAULT_RUN_MAX_AGE_MS, now = Date.now()) {
-    let entries;
-    const root = resolve(runsDir);
-    try {
-        entries = await readdir(root, { withFileTypes: true });
+        const current = () => owned() && record.unchanged();
+        const expired = () => current() && (pid === 0 || readProcessLiveness(pid) === "dead") && oldEnough() && current();
+        return expired() ? expired : undefined;
     }
     catch {
-        return 0;
+        return undefined;
     }
-    let removed = 0;
-    const readJson = (path) => {
-        const reading = readJsonFileResilient(path, undefined, { maxBytes: RUN_CONTEXT_SOURCE_METADATA_MAX_BYTES, strictUtf8: true });
-        if (reading.diagnostics.length)
-            throw new Error("Run retirement metadata is unavailable.");
-        return reading.value;
-    };
-    // A Run lives inside its session namespace, so candidates are depth one or two; a ledger directory holds no Run.
-    const candidates = [];
-    for (const entry of entries) {
-        if (!entry.isDirectory() || entry.isSymbolicLink())
-            continue;
-        const directory = join(root, entry.name);
-        if (existsSync(join(directory, "run.json")))
-            candidates.push(directory);
-        else if (RUN_RETENTION_CONTAINERS.has(entry.name) || entry.name === RUN_NAME_LEDGER_DIR)
-            continue;
-        else {
-            try {
-                for (const child of await readdir(directory, { withFileTypes: true }))
-                    if (child.isDirectory() && !child.isSymbolicLink())
-                        candidates.push(join(directory, child.name));
-            }
-            catch { /* Unreadable namespaces retain their candidates. */ }
-        }
-    }
-    for (const stateDir of candidates) {
-        try {
-            const selected = lstatSync(stateDir);
-            if (now - Math.min(selected.birthtimeMs || selected.mtimeMs, selected.mtimeMs) <= maxAgeMs)
-                continue;
-            const candidate = readRunContextIdentity(stateDir, readJson(join(stateDir, "run.json")));
-            if (candidate.state !== "available")
-                continue;
-            const release = acquireStateStartLock(stateDir);
-            try {
-                if (!candidate.unchanged())
-                    continue;
-                const current = lstatSync(stateDir);
-                if (now - Math.min(current.birthtimeMs || current.mtimeMs, current.mtimeMs) <= maxAgeMs)
-                    continue;
-                const meta = readJson(join(stateDir, "run.json"));
-                if (!meta || typeof meta.pid !== "number" || !candidate.unchanged())
-                    continue;
-                assertNoActiveRunState(stateDir, readJson, "");
-                if (readProcessLiveness(meta.pid) !== "dead" || !candidate.unchanged())
-                    continue;
-                pruneTerminalRun(meta);
-                removed++;
-            }
-            finally {
-                release();
-            }
-        }
-        catch {
-            // Best-effort startup cleanup retains unavailable, replaced or still-fenced candidates.
-        }
-    }
-    return removed;
 }
-export function appendRunRetentionEvidence(status, action, outcome, options = {}) {
-    const stateDir = String(status.state_dir);
-    const path = join(dirname(stateDir), "retention.jsonl");
-    const id = options.id ?? randomUUID();
-    const record = {
-        action,
-        ...(options.error ? { error: options.error } : {}),
-        id,
-        outcome,
-        ...(options.result ? { result: options.result } : {}),
-        run: String(status.run ?? basename(stateDir)),
-        ...(typeof status.run_instance_id === "string" ? { run_instance_id: status.run_instance_id } : {}),
-        ts: new Date().toISOString(),
-    };
-    const release = acquireFileMutationLock(path);
-    let writeFailed = false, writeFailure;
+function removeRun(stateDir, run, sessionKey, maxAgeMs, now, assertSession, delivery) {
+    const expired = observeExpiredRun(stateDir, run, sessionKey, maxAgeMs, now, assertSession);
+    if (!expired)
+        return false;
+    const release = acquireStateStartLock(stateDir, { expectedLockPath: mutationLockPath(runLifecycleLockTarget(stateDir)) });
     try {
-        const records = [...readJsonlFileResilient(path).records, record]
-            .slice(-Limits.RUN_RETENTION_MAX_RECORDS);
-        let content = encodeRecords(records);
-        while (records.length && Buffer.byteLength(content) > Limits.RUN_RETENTION_MAX_BYTES) {
-            records.shift();
-            content = encodeRecords(records);
-        }
-        if (!records.includes(record))
-            throw new Error("Run retention record exceeds journal byte limit");
-        writeTextAtomic(path, content);
-    }
-    catch (error) {
-        writeFailed = true;
-        writeFailure = error;
-        throw error;
+        const expectedLockPath = supportLockPath(delivery.path);
+        if (!expectedLockPath || !delivery.unchanged())
+            return false;
+        return withFileMutationLock(delivery.path, () => {
+            if (!delivery.unchanged() || !expired() || !delivery.unchanged())
+                return false;
+            rmSync(stateDir, { recursive: true, force: true });
+            return true;
+        }, { expectedLockPath });
     }
     finally {
+        release();
+    }
+}
+function supportLockPath(path) {
+    const expected = mutationLockPath(path);
+    try {
+        return lstatSync(path).isFile() ? expected : undefined;
+    }
+    catch (error) {
+        return error?.code === "ENOENT" ? expected : undefined;
+    }
+}
+function removeEmptySession(root, session, maxAgeMs, now, removedRun, assertSession, delivery) {
+    const emptyAndOld = () => {
+        assertSession();
+        const support = readdirSync(session);
+        if (support.some(name => !name.startsWith(".")))
+            return false;
+        // An expired child removed here touches the parent. A supportless session needs no further age check in that case.
+        if (!support.length)
+            return removedRun || now - lstatSync(session).mtimeMs > maxAgeMs;
+        return now - Math.max(...support.map(name => newestMtime(join(session, name), 3))) > maxAgeMs;
+    };
+    if (!emptyAndOld())
+        return false;
+    const { ledgerPath } = directRunSessionSupportPaths(session), deliveryPath = delivery.path;
+    // The root lock excludes fresh child claims and session bootstrap. Support writers use their own locks.
+    // Nothing in this section acquires a Run lifecycle lock.
+    return withFileMutationLock(root, () => {
+        assertSession();
+        const ledgerLock = supportLockPath(ledgerPath), deliveryLock = supportLockPath(deliveryPath);
+        if (!ledgerLock || !deliveryLock)
+            return false;
+        return withFileMutationLock(ledgerPath, () => withFileMutationLock(deliveryPath, () => {
+            if (!emptyAndOld() || !delivery.unchanged())
+                return false;
+            rmSync(session, { recursive: true, force: true });
+            return true;
+        }, { expectedLockPath: deliveryLock }), { expectedLockPath: ledgerLock });
+    }, { expectedLockPath: mutationLockPath(root) });
+}
+/**
+ * Remove expired Runs individually. Only an empty non-calling session with old support and no delivery hold can expire.
+ */
+export function cleanupExpiredRuns(root, currentOwnerId, options = {}) {
+    const maxAgeMs = options.maxAgeMs ?? RUN_MAX_AGE_MS, now = options.now ?? Date.now();
+    const current = runSessionDirectoryKey(currentOwnerId);
+    let runs = 0, sessions = 0;
+    let keys;
+    try {
+        keys = readdirSync(root).filter(isDirectRunSessionKey);
+    }
+    catch {
+        return { runs, sessions };
+    }
+    for (const key of keys) {
+        const session = join(root, key);
         try {
-            release();
-        }
-        catch (releaseError) {
-            if (writeFailed)
-                throw new AggregateError([writeFailure, releaseError], "Run retention journal append and release failed", { cause: writeFailure });
-            throw releaseError;
-        }
-    }
-    return id;
-}
-function encodeRecords(records) {
-    return records.length ? `${records.map((value) => JSON.stringify(value)).join("\n")}\n` : "";
-}
-function retainedArtifactFilename(name, path) {
-    const readableName = name.replace(/[^A-Za-z0-9_.-]+/g, "_") || "artifact";
-    const identity = createHash("sha256")
-        .update(`${name}\0${path}`)
-        .digest("hex")
-        .slice(0, 8);
-    return `${readableName}-${identity}--${basename(path)}`;
-}
-function archivePathFor(run, stateDir) {
-    const archiveRoot = join(dirname(stateDir), "archived");
-    mkdirSync(archiveRoot, { recursive: true });
-    return join(archiveRoot, `${safeRunId(run)}-${new Date().toISOString().replace(/[:.]/g, "-")}`);
-}
-export function archiveTerminalRun(status) {
-    const stateDir = String(status.state_dir);
-    const run = String(status.run ?? basename(stateDir));
-    assertRetirableDirectory(status);
-    const archiveDir = archivePathFor(run, stateDir);
-    renameSync(stateDir, archiveDir);
-    mkdirSync(stateDir, { recursive: true });
-    const tombstone = {
-        archived: true,
-        archive_dir: archiveDir,
-        original_state_dir: stateDir,
-        run,
-        status: status.status,
-        ts: new Date().toISOString(),
-    };
-    writeJsonAtomic(join(stateDir, "archive-tombstone.json"), tombstone);
-    return tombstone;
-}
-export function pruneTerminalRun(status, options = {}, deps = {}) {
-    const stateDir = String(status.state_dir);
-    const run = String(status.run ?? basename(stateDir));
-    assertRetirableDirectory(status);
-    const manifest = options.preserveArtifacts ? resolveArtifactManifest(status.artifacts) : undefined;
-    const preserved = {};
-    if (options.preserveArtifacts && manifest) {
-        const preserveRoot = join(dirname(stateDir), "preserved-artifacts", safeRunId(run));
-        mkdirSync(preserveRoot, { recursive: true });
-        for (const [name, artifact] of Object.entries(manifest)) {
-            if (!artifact.exists)
+            const frame = observeDirectDirectoryFrame(session);
+            if (!frame)
                 continue;
-            const target = join(preserveRoot, retainedArtifactFilename(name, artifact.path));
-            (deps.copyArtifact ?? cpSync)(artifact.path, target, {
-                force: true,
-                preserveTimestamps: true,
-            });
-            preserved[name] = target;
+            const assertSession = () => { if (!frame.unchanged())
+                throw new Error("Run cleanup session changed"); };
+            const visible = readdirSync(session).filter(name => !name.startsWith("."));
+            const delivery = observeRunDeliveryRetention(root, session, frame.unchanged);
+            if (!delivery)
+                continue;
+            const before = runs;
+            for (const name of visible) {
+                const stateDir = join(session, name);
+                try {
+                    if (!delivery.held.has(stateDir) && removeRun(stateDir, name, key, maxAgeMs, now, assertSession, delivery))
+                        runs++;
+                }
+                catch { /* Contended or unreadable Runs stay for a later start. */ }
+            }
+            if (key !== current && delivery.held.size === 0 &&
+                removeEmptySession(root, session, maxAgeMs, now, runs > before, assertSession, delivery))
+                sessions++;
+        }
+        catch {
+            // An unreadable or changing session stays for a later start.
         }
     }
-    rmSync(stateDir, { recursive: true, force: true });
-    return {
-        pruned: true,
-        preserved_artifacts: preserved,
-        run,
-        state_dir: stateDir,
-        ts: new Date().toISOString(),
-    };
+    return { runs, sessions };
 }

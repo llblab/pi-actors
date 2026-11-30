@@ -8,7 +8,7 @@ A Recipe has three layers:
 
 1. **Recipe contract**: identity, description, arguments, defaults, imports, lifecycle, artifacts, and Control.
 2. **Command-template graph**: the executable string, sequence, parallel fanout, conditions, retry, and output behavior stored in `template`.
-3. **Run projection**: detached process state, Trace, Control delivery, artifacts, and inspection when `async: true`.
+3. **Run projection**: detached process state, Trace, artifacts, inspection and optional Control when launched as a Run.
 
 Use a Recipe when a command graph should be named, validated, reused, imported, registered as a tool, or launched as a Run. Use an inline command template when file identity and Recipe metadata add no value.
 
@@ -22,18 +22,11 @@ JSON is the most direct form for structured composition:
 
 ```json
 {
-  "description": "Create a repository health report",
-  "args": ["repo:path", "artifact_path:path", "model:string"],
-  "defaults": {
-    "artifact_path": "{state_dir}/health.md"
-  },
+  "description": "Review a repository and report findings",
+  "args": ["repo:path", "model:string"],
+  "defaults": { "model": "{current_model}" },
   "async": true,
-  "artifacts": {
-    "report": "{artifact_path}"
-  },
-  "template": {
-    "template": "pi -p {repo} --model {model}"
-  }
+  "template": "pi -p --model {model} Review the repository at {repo} and report findings."
 }
 ```
 
@@ -90,11 +83,11 @@ Planned, not implemented: additional root Run policy fields are specified in [Ru
 | `values` | object | `{}` | Binds composition values before executing the Recipe graph. Use for authored wiring between wrapper/import context and template nodes, not for caller-owned configuration. |
 | `imports` | object | `{}` | Maps local aliases to other Recipes. Each value is a canonical Skill reference, explicit file path, or binding object with `from`, `defaults`, and/or `values`. Imports are resolved and validated before launch. |
 | `template` | string, array, or command-template object | required | Defines the executable command-template graph. It may directly execute commands, compose nodes, invoke import aliases, or delegate to another Recipe. |
-| `async` | boolean | `false` | Launches the Recipe as a detached Run when `true`. Detached execution owns durable state, Trace, terminal reconciliation, and optional Control/artifacts. |
+| `async` | boolean | `false` | Selects detached execution when called as a registered tool. See [execution modes](#async-runs-and-singleton-services). |
 | `singleton` | boolean | `false` | Gives one async Skill Recipe a stable `run:<skill>` service slot. Valid only with `async: true`; at most one singleton Recipe may belong to a Skill. |
-| `artifacts` | object of string paths | `{}` | Declares named files produced by the Run. Paths support placeholders, resolve under containment policy, and appear in Run inspection. |
+| `artifacts` | map of names to paths or descriptors | `{}` | Declares intended outputs; see [Artifacts](#artifacts) for observed and protected paths. |
 | `control` | string[] | `[]` | Declares actions consumed by an actual controlled service. Actions must be unique lowercase ASCII names, non-reserved, and at most 64 characters. |
-| `retire_when` | `"children_terminal"` | none | Opts an async supervisor into retirement after all owned child Runs become terminal. Omit it for ordinary Run lifecycle. |
+| `retire_when` | `"children_terminal"` | none | A new execution is refused when this legacy field is set; there is no automatic stop screen. Direct Recipe delegation still inherits the field; an ordinary import does not. |
 | `actor_context` | boolean or `"off"` | enabled | Controls injection of Recipe composition context into compatible child-agent prompts. Use `false` or `"off"` only when a deliberately minimal child prompt is required. |
 
 ### Value Resolution
@@ -209,7 +202,7 @@ A Recipe may use another Recipe as its entire template. The delegated Recipe rem
 
 ## Async Runs and Singleton Services
 
-`async: true` changes execution from an inline result to a detached Run. The Run receives durable state, stdout/stderr evidence, Trace, generation identity, and terminal reconciliation.
+`actors_spawn` runs a Recipe detached whether or not it declares `async: true`. That flag changes invocation of the Recipe as a registered tool: return a Run receipt instead of waiting for an inline result. A detached Run owns its state, output, Trace, and generation-bound terminal evidence.
 
 A singleton Recipe additionally follows these rules:
 
@@ -248,14 +241,13 @@ Declare deterministic outputs by stable name:
 ```json
 {
   "artifacts": {
-    "report": "{state_dir}/report.md",
-    "manifest": "{state_dir}/manifest.json"
+    "report": "{state_dir}/report.md"
   },
   "template": "generate-report --output {state_dir}/report.md"
 }
 ```
 
-Artifact declarations do not create files. The Recipe must write them and fail when its write policy cannot be honored. Inspection reports declaration, availability, size, and digest evidence without treating undeclared arbitrary paths as public artifacts.
+A declaration can be a path string or an object with `path` and optional `kind`, `media_type` and `required`. Declarations do not create files. The workload writes them and decides how to handle write failure. Paths expand placeholders but may not shadow [protected Run files](./run-record-and-completion.md#one-canonical-outcome). The Actor Inspector can check availability and size without hashing or opening an artifact body; a completion lists declarations without checking production. The public Run summary is not an artifact inventory.
 
 ## Runtime Origins
 

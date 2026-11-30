@@ -4,8 +4,8 @@
  * Owns detection, loading, and recipe-layer expansion for template recipe files
  */
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, relative, resolve } from "node:path";
 
 import type {
   CommandTemplateConfig,
@@ -52,7 +52,6 @@ export interface TemplateRecipeDefinition {
   recover?: CommandTemplateValue;
   repeat?: number;
   values?: Record<string, unknown>;
-  usage?: Record<string, unknown>;
 }
 
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
@@ -167,134 +166,6 @@ export function getActiveSkillRecipeNamespaces(
   );
 }
 
-export interface ActiveSkillRecipeComponent {
-  file: string;
-  identity: string;
-  imports: Record<string, string>;
-  skill: string;
-  stem: string;
-}
-
-export interface SkillRecipeComponentDiagnostic {
-  file?: string;
-  reason: string;
-  skill: string;
-  stem?: string;
-}
-
-export interface SkillRecipeComponentInventory {
-  components: ActiveSkillRecipeComponent[];
-  partial: boolean;
-  rejected: SkillRecipeComponentDiagnostic[];
-}
-
-function nestedRecipeFiles(root: string): string[] {
-  if (!existsSync(root)) return [];
-  return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(root, entry.name);
-    if (entry.isDirectory()) return nestedRecipeFiles(path);
-    return entry.isFile() && /\.(?:json|md)$/u.test(entry.name) ? [path] : [];
-  });
-}
-
-export function inventoryActiveSkillRecipeComponents(
-  context: ActiveSkillRecipeContext,
-): SkillRecipeComponentInventory {
-  const components: ActiveSkillRecipeComponent[] = [];
-  const rejected: SkillRecipeComponentDiagnostic[] = [];
-  for (const [skill, roots] of Object.entries(context.namespaces)) {
-    if (roots.length > 1) {
-      rejected.push({
-        reason: `Duplicate active Skill identity ${skill} (${roots.length} active definitions); exact Recipe resolution is ambiguous. Next: actors_inspect target=recipes view=doctor identity=${skill}/<recipe>`,
-        skill,
-      });
-      continue;
-    }
-    const root = roots[0];
-    if (!root || !existsSync(root)) continue;
-    const direct = readdirSync(root, { withFileTypes: true });
-    for (const entry of direct.filter((candidate) => candidate.isDirectory())) {
-      const nested = nestedRecipeFiles(join(root, entry.name));
-      for (const file of nested) {
-        rejected.push({
-          file,
-          reason: `Nested Skill Recipe file is not addressable: ${file}`,
-          skill,
-          stem: getRecipeIdFromPath(file),
-        });
-      }
-    }
-    const files = direct
-      .filter(
-        (entry) => entry.isFile() && /\.(?:json|md)$/u.test(entry.name),
-      )
-      .map((entry) => join(root, entry.name));
-    const byStem = new Map<string, string[]>();
-    for (const file of files) {
-      const stem = getRecipeIdFromPath(file);
-      const matches = byStem.get(stem) ?? [];
-      matches.push(file);
-      byStem.set(stem, matches);
-    }
-    for (const [stem, matches] of [...byStem].sort(([a], [b]) => a.localeCompare(b))) {
-      if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(stem)) {
-        rejected.push({
-          file: matches[0],
-          reason: `Invalid Skill Recipe filename stem: ${stem}`,
-          skill,
-          stem,
-        });
-        continue;
-      }
-      if (matches.length > 1) {
-        rejected.push({
-          file: matches[0],
-          reason: `Skill Recipe stem collision: ${skill}/${stem} has both .json and .md files`,
-          skill,
-          stem,
-        });
-        continue;
-      }
-      const file = matches[0];
-      try {
-        const raw = readRawRecipeConfig(file);
-        if (!raw || !Object.hasOwn(raw, "template"))
-          throw new Error(`Invalid Skill Recipe component: ${skill}/${stem}`);
-        assertRecipeHasNoDeclaredName(raw);
-        components.push({
-          file,
-          identity: `${skill}/${stem}`,
-          imports: Object.fromEntries(
-            Object.entries(getRecipeImports(raw)).map(([alias, value]) => [
-              alias,
-              getImportFrom(value),
-            ]),
-          ),
-          skill,
-          stem,
-        });
-      } catch (error) {
-        rejected.push({
-          file,
-          reason: error instanceof Error ? error.message : String(error),
-          skill,
-          stem,
-        });
-      }
-    }
-  }
-  return { components, partial: rejected.length > 0, rejected };
-}
-
-export function listActiveSkillRecipeComponents(
-  context: ActiveSkillRecipeContext,
-): ActiveSkillRecipeComponent[] {
-  const inventory = inventoryActiveSkillRecipeComponents(context);
-  if (inventory.rejected.length > 0)
-    throw new Error(inventory.rejected[0].reason);
-  return inventory.components;
-}
-
 const SKILL_RECIPE_REFERENCE =
   /^([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)$/;
 
@@ -322,13 +193,13 @@ function qualifiedRecipeNameForFile(
 function assertRecipeReferencePrefixWasNotRemoved(value: string): void {
   if (value.startsWith("std:")) {
     throw new Error(
-      "std: Recipe references were removed in pi-actors 0.46. Use <skill>/<recipe> or an explicit .json/.md file path. Next: actors_inspect target=recipes view=status to identify the active owning Skill.",
+      "std: Recipe references were removed in pi-actors 0.46. Use <skill>/<recipe> or an explicit .json/.md file path.",
     );
   }
   if (value.startsWith("skill:")) {
     const identity = value.slice("skill:".length);
     throw new Error(
-      `skill: Recipe references were removed in pi-actors 0.46. Use ${identity} without a prefix. Next: actors_inspect target=recipes view=doctor identity=${identity}`,
+      `skill: Recipe references were removed in pi-actors 0.46. Use ${identity} without a prefix.`,
     );
   }
 }
@@ -343,11 +214,11 @@ function skillRecipeCandidates(
   const roots = [...(context.namespaces[skillName] ?? [])];
   if (roots.length === 0)
     throw new Error(
-      `Active Skill Recipe not found: ${skillName}/${recipeName}. Owning Skill "${skillName}" is not active. Next: activate Skill ${skillName}, then actors_inspect target=recipes view=doctor identity=${skillName}/${recipeName}`,
+      `Active Skill Recipe not found: ${skillName}/${recipeName}. Owning Skill "${skillName}" is not active. Activate Skill ${skillName}.`,
     );
   if (roots.length > 1)
     throw new Error(
-      `Duplicate active Skill identity ${skillName} (${roots.length} active definitions); ${skillName}/${recipeName} cannot resolve unambiguously. Next: actors_inspect target=recipes view=doctor identity=${skillName}/${recipeName}`,
+      `Duplicate active Skill identity ${skillName} (${roots.length} active definitions); ${skillName}/${recipeName} cannot resolve unambiguously. Keep one active definition of this Skill.`,
     );
   const root = roots[0];
   const candidates = ["json", "md"].map((extension) =>
@@ -356,7 +227,7 @@ function skillRecipeCandidates(
   const existing = candidates.filter((candidate) => existsSync(candidate));
   if (existing.length === 0) {
     throw new Error(
-      `Skill Recipe component not found: ${skillName}/${recipeName}; owning Skill "${skillName}" is active. Next: actors_inspect target=recipes view=doctor identity=${skillName}/${recipeName}`,
+      `Skill Recipe component not found: ${skillName}/${recipeName}; owning Skill "${skillName}" is active. Check the Recipe name in that Skill.`,
     );
   }
   if (existing.length > 1) {
@@ -744,6 +615,13 @@ export function diagnoseRawRecipeConfigFailure(
   }
 }
 
+/** Decode already selected text with the raw Recipe grammar; performs no path lookup or admission. */
+export function parseRawRecipeConfigText(path: string, content: string): Record<string, unknown> | undefined {
+  if (path.endsWith(".md")) return parseMarkdownRecipeConfig(content);
+  const raw = JSON.parse(content) as Record<string, unknown>;
+  return raw && typeof raw === "object" ? raw : undefined;
+}
+
 export function readRawRecipeConfig(
   path: string,
 ): Record<string, unknown> | undefined {
@@ -755,10 +633,7 @@ export function readRawRecipeConfig(
     );
   }
   try {
-    const content = readFileSync(path, "utf8");
-    if (path.endsWith(".md")) return parseMarkdownRecipeConfig(content);
-    const raw = JSON.parse(content) as Record<string, unknown>;
-    return raw && typeof raw === "object" ? raw : undefined;
+    return parseRawRecipeConfigText(path, readFileSync(path, "utf8"));
   } catch {
     return undefined;
   }
@@ -1509,7 +1384,6 @@ export function readResolvedRecipeConfig(
       recipe_dir: recipeDir,
       ...(skillDir ? { skill_dir: skillDir } : {}),
     },
-    ...(isRecord(substituted.usage) ? { usage: substituted.usage } : {}),
   };
 }
 

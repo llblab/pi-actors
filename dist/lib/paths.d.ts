@@ -4,7 +4,6 @@
  * Owns agent directory, tools config, recipe root, and actor run state root resolution
  */
 export declare function getAgentDir(env?: Record<string, string | undefined>): string;
-export declare function isAutomaticRecipeReviewEnabled(env?: Record<string, string | undefined>): boolean;
 export interface ExtensionRuntimePaths {
     configPath: string;
     runStateRoot: string;
@@ -12,13 +11,32 @@ export interface ExtensionRuntimePaths {
 }
 export declare function getConfigPath(agentDir?: string): string;
 export declare function getExtensionTmpDir(agentDir?: string, extensionName?: string): string;
+/** Only tool-output spills expire at startup. Review roots are independent state. */
+export declare const TOOL_OUTPUT_TEMP_ENTRY = "outputs";
+export declare const RUN_SESSION_OWNER_MAX_LENGTH = 4096;
+/** Namespace for launches without a logical session; it is a bucket, not a session identity. */
+export declare const UNOWNED_SESSION = "_unowned";
+/** Digest only: callers still own exact identity admission and physical path checks. */
+export declare function runSessionOwnerDigest(ownerId: string): string;
+/**
+ * Directory name of one logical session. 64 digest bits keep Run-local Unix socket addresses
+ * within the OS limit; owner records inside, not this name, establish ownership.
+ */
+export declare function runSessionDirectoryKey(ownerId: string): string;
+/** Candidate enumeration shape, not proof that a directory belongs to a session. */
+export declare function isDirectRunSessionKey(value: string): boolean;
+/** Canonical support names within a selected directory; not an ownership observation. */
+export declare function directRunSessionSupportPaths(directory: string): Readonly<{
+    ledgerPath: string;
+    deliveryPath: string;
+}>;
+/** Candidate paths only; does not follow the filesystem or mint session, work or read authority. */
+export declare function directRunSessionPaths(root: string, ownerId: unknown): Readonly<{
+    directory: string;
+    ledgerPath: string;
+    deliveryPath: string;
+}> | undefined;
 export declare function getRunStateRoot(agentDir?: string): string;
-export declare function getDraftSleepRoot(agentDir?: string): string;
-export declare function getDraftSleepStatePath(agentDir?: string): string;
-export declare function getDraftSleepBatchDir(batchId: string, agentDir?: string): string;
-export declare function getToolReviewRoot(agentDir?: string): string;
-export declare function getToolReviewStatePath(agentDir?: string): string;
-export declare function getToolReviewBatchDir(reviewId: string, agentDir?: string): string;
 export declare function getExtensionRuntimePaths(agentDir?: string): ExtensionRuntimePaths;
 export declare const EXTENSION_RUNTIME_PATHS: ExtensionRuntimePaths;
 export declare function getExtensionPackageRoot(extensionUrl: string): string;

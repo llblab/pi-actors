@@ -1,7 +1,7 @@
 /**
  * Run delivery lineage.
- * Zones: inherited coordinator root, parent Run generation, delivery-tree filtering
- * Owns durable completion ancestry; excludes delivery persistence and Pi scheduling.
+ * Owns: coordinator and asking-Run identity carried across the Actor process environment.
+ * Excludes: persisted Run ancestry, delivery persistence and Pi scheduling.
  */
 export interface RunDeliveryParent {
     run: string;

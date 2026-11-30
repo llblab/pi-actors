@@ -6,18 +6,44 @@
  */
 import { Document, isScalar, visit } from "yaml";
 import * as Limits from "./limits.js";
-function yamlMetadataText(value) {
-    const document = new Document(value, { version: "1.2", schema: "core", aliasDuplicateObjects: false });
-    // yaml's plain-key preference otherwise treats a leading BOM as document whitespace.
-    visit(document, { Pair(_key, pair) {
+const completionCoreV1Schema = { version: "1.2", schema: "core" };
+const responseMetadataSchema = { ...completionCoreV1Schema, compat: "yaml-1.1" };
+const yamlCompatibilityCharacters = /[\u007f-\u009f\u2028\u2029\ufffe\uffff]/gu;
+/** For fresh metadata only, after each affected scalar is double-quoted. Never pass authored body text. */
+export function escapeQuotedYamlMetadata(text) {
+    return text.replace(yamlCompatibilityCharacters, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+function yamlMetadataText(value, schema, defaultStringType = "QUOTE_DOUBLE") {
+    const document = new Document(value, { ...schema, aliasDuplicateObjects: false });
+    const fresh = schema === responseMetadataSchema;
+    visit(document, {
+        Pair(_key, pair) {
+            // yaml's plain-key preference otherwise treats a leading BOM as document whitespace.
             if (isScalar(pair.key) && typeof pair.key.value === "string" && pair.key.value.includes("\uFEFF"))
                 pair.key.type = "QUOTE_DOUBLE";
-        } });
-    return document.toString({ collectionStyle: "block", indent: 2, lineWidth: 0, directives: false,
-        defaultKeyType: "PLAIN", defaultStringType: "QUOTE_DOUBLE", doubleQuotedAsJSON: true });
+        },
+        Scalar: fresh ? (_key, scalar) => {
+            if (typeof scalar.value === "string" && scalar.value.search(yamlCompatibilityCharacters) >= 0)
+                scalar.type = "QUOTE_DOUBLE";
+        } : undefined,
+    });
+    const text = document.toString({ collectionStyle: "block", indent: 2, lineWidth: 0, directives: false,
+        defaultKeyType: "PLAIN", defaultStringType, doubleQuotedAsJSON: true });
+    return fresh ? escapeQuotedYamlMetadata(text) : text;
 }
-/** Pure selected-metadata formatting, not admission or authority. */
+/** Serialize already selected fresh metadata, without imposing a tool or carrier policy. */
+export function formatSelectedYamlMetadata(value, defaultStringType = "QUOTE_DOUBLE") {
+    return yamlMetadataText(value, responseMetadataSchema, defaultStringType);
+}
+/** Pure fresh response formatting, not admission or authority. */
 export function renderYamlMetadata(value, byteBudget) {
+    return renderBoundedYamlMetadata(value, byteBudget, formatSelectedYamlMetadata);
+}
+/** Exact metadata spelling for the existing completion carrier, including canonical replay checks. */
+export function renderCompletionCoreV1Metadata(value, byteBudget) {
+    return renderBoundedYamlMetadata(value, byteBudget, selected => yamlMetadataText(selected, completionCoreV1Schema));
+}
+function renderBoundedYamlMetadata(value, byteBudget, render) {
     // Execution ceiling, not a caller allowance. The caller still owns its smaller policy budget.
     if (!Number.isSafeInteger(byteBudget) || byteBudget <= 0 || byteBudget > 49152)
         return { state: "unavailable", reason: "budget_invalid" };
@@ -94,7 +120,7 @@ export function renderYamlMetadata(value, byteBudget) {
         const copied = copy(value, 0);
         if (!copied)
             return { state: "unavailable", reason };
-        const text = yamlMetadataText(copied.value);
+        const text = render(copied.value);
         return Buffer.byteLength(text, "utf8") <= byteBudget ? { state: "available", text } : { state: "unavailable", reason: "metadata_too_large" };
     }
     catch {
@@ -151,7 +177,7 @@ export function formatYamlNotice(value) {
         else
             selected[key] = field;
     }
-    return yamlMetadataText(selected).replace(/\n$/u, "");
+    return formatSelectedYamlMetadata(selected).replace(/\n$/u, "");
 }
 /** Close one rendered YAML header; a separate opaque body gets exactly one delimiter pair. */
 export function frameMetadataDocument(header, body) {
@@ -163,60 +189,12 @@ export function formatMarkdownField(key, value, depth = 0) {
         ? `${indent}- ${key}:\n${indent}  ${value.replaceAll(/\r\n|\r|\n/gu, newline => `${newline}${indent}  `)}`
         : `${indent}- ${key}: ${value}`;
 }
-export function formatInspectNextAction(target, view, verbose, tool = "inspect") {
-    return ["- next:", formatMarkdownField("tool", tool, 1), formatMarkdownField("target", target, 1),
-        formatMarkdownField("view", view, 1), ...(verbose === undefined ? [] : [formatMarkdownField("verbose", String(verbose), 1)])].join("\n");
-}
 export function formatLiteralBlock(value) {
     let length = 3;
     for (const run of value.matchAll(/`+/gu))
         length = Math.max(length, run[0].length + 1);
     const fence = "`".repeat(length);
     return `${fence}text\n${value}\n${fence}`;
-}
-/** Pure formatting of already-admitted snapshots. DTO/schema validity is NOT source, timing, visibility or lifecycle authority. */
-export function renderRunSnapshot(value, format = "text") {
-    const unavailable = (reason) => Object.freeze({ state: "unavailable", reason });
-    if (format !== "text" && format !== "json")
-        return unavailable("format_invalid");
-    if (!value || typeof value !== "object" || Array.isArray(value))
-        return unavailable("snapshot_invalid");
-    const fields = Object.create(null);
-    for (const key of ["kind", "run", "run_instance_id", "captured_at", "elapsed_ms", "status", "phase", "cwd", "evidence", "evidence_error"]) {
-        const field = Object.getOwnPropertyDescriptor(value, key);
-        if (!field) {
-            if (key !== "phase" && key !== "evidence_error")
-                return unavailable("snapshot_invalid");
-            continue;
-        }
-        if (!Object.hasOwn(field, "value"))
-            return unavailable("snapshot_invalid");
-        if (typeof field.value === "string" && field.value.length > Limits.RUN_DELIVERY_MODEL_MAX_BYTES)
-            return unavailable("snapshot_too_large");
-        fields[key] = field.value;
-    }
-    const { kind, run, run_instance_id, captured_at, elapsed_ms, status, phase, cwd, evidence, evidence_error } = fields;
-    const scalar = (text) => typeof text === "string" && text.length > 0 && Buffer.from(text).toString("utf8") === text;
-    const reference = (text) => scalar(text) && !/[\u0000-\u001f\u007f]/u.test(text);
-    if (evidence !== null && !reference(evidence))
-        return unavailable("snapshot_invalid");
-    if (kind !== "run_snapshot" || !scalar(run) || /[^A-Za-z0-9_.-]/u.test(run) || !scalar(run_instance_id) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(run_instance_id) ||
-        !scalar(captured_at) || !Number.isSafeInteger(Date.parse(captured_at)) || new Date(Date.parse(captured_at)).toISOString() !== captured_at ||
-        typeof elapsed_ms !== "number" || !Number.isSafeInteger(elapsed_ms) || elapsed_ms < 0 || (status !== "running" && status !== "done" && status !== "failed") ||
-        (phase !== undefined && (status !== "running" || phase !== "stopping")) || !reference(cwd) ||
-        (evidence === null ? evidence_error !== "index_unavailable" : evidence_error !== undefined))
-        return unavailable("snapshot_invalid");
-    const snapshot = Object.freeze({ kind, run, run_instance_id, captured_at, elapsed_ms, status,
-        ...(phase === "stopping" ? { phase } : {}), cwd, evidence,
-        ...(evidence === null ? { evidence_error: "index_unavailable" } : {}) });
-    // Compact JSON preserves the same bounded payload without a second pretty-print allowance or implicit fallback.
-    const json = JSON.stringify(snapshot);
-    if (Buffer.byteLength(json, "utf8") > Limits.RUN_DELIVERY_MODEL_MAX_BYTES)
-        return unavailable("snapshot_too_large");
-    const text = format === "json" ? json
-        : `run:${snapshot.run} · ${snapshot.status}${snapshot.phase ? ` (${snapshot.phase})` : ""} · elapsed=${snapshot.elapsed_ms}ms\ngeneration:\n${formatLiteralBlock(snapshot.run_instance_id)}` +
-            `\ncaptured_at: ${snapshot.captured_at}\ncwd:\n${formatLiteralBlock(snapshot.cwd)}\nevidence:${snapshot.evidence === null ? " unavailable (index_unavailable)" : `\n${formatLiteralBlock(snapshot.evidence)}`}`;
-    return Buffer.byteLength(text, "utf8") > Limits.RUN_DELIVERY_MODEL_MAX_BYTES ? unavailable("render_too_large") : Object.freeze({ state: "available", text });
 }
 export function withLeadingLineBreak(text) {
     return `\n${text.replace(/^\n+/, "")}`;
@@ -255,20 +233,6 @@ export function asRecord(value) {
 export function jsonText(value) {
     return `\n${JSON.stringify(value, null, 2)}`;
 }
-export function compactPreview(value, maxLength = Limits.COMPACT_PREVIEW_CHARS) {
-    if (value === undefined)
-        return undefined;
-    const text = typeof value === "string" ? value : JSON.stringify(value, undefined, 0);
-    const compact = text.replaceAll(/\s+/g, "_");
-    return compact.length > maxLength
-        ? `${compact.slice(0, Math.max(0, maxLength - 1))}…`
-        : compact;
-}
-export function compactNextActions(actions) {
-    return actions.length
-        ? ` next=${actions.map((action) => action.replaceAll(/\s+/g, "_")).join("|")}`
-        : "";
-}
 function formatFailureCount(value) {
     return Array.isArray(value) ? value.length : undefined;
 }
@@ -292,21 +256,11 @@ function launchModelPolicy(value) {
     }
     return fields;
 }
-const RUN_FILE_INVESTIGATION_COMMAND = "actors_inspect target=runtime view=runs verbose=true";
-/** Frozen older completion-format text: new launch layout must not change this shared packet helper. */
-export function formatRunFileNavigationHandoff() {
-    return "Files (optional; current session):\n`inspect target=runtime view=runs verbose=true`";
-}
 export function runNextActions(run) {
     const id = String(run ?? "").trim();
     if (!id)
         return [];
-    return [
-        `actors_inspect target=run:${id} view=recipe`,
-        `actors_inspect target=run:${id} view=trace`,
-        `actors_inspect target=run:${id} view=control`,
-        RUN_FILE_INVESTIGATION_COMMAND,
-    ];
+    return [`actors_inspect run=${id}`];
 }
 /** Read-free projection of already selected location facts; never a complete inventory or body certificate. */
 function compactRunFileNavigation(value, terminal) {
@@ -317,7 +271,7 @@ function compactRunFileNavigation(value, terminal) {
         return value;
     const paths = {};
     const unavailable = [];
-    const selected = ["context_index", "result", "execution", "metadata"];
+    const selected = ["result", "execution", "metadata"];
     for (const file of navigation.files) {
         const item = asRecord(file);
         if (item.state === "unavailable")
@@ -335,13 +289,13 @@ export function compactAsyncRunStatus(value) {
     const status = asRecord(value), progress = asRecord(status.progress), result = asRecord(status.result);
     const run = String(status.run ?? "<unknown>"), displayRun = run.startsWith("run:") ? run.slice(4) : run;
     const core = { run: displayRun, state: String(status.status ?? "unknown") };
-    if (status.launch_kind)
-        core.launch_kind = String(status.launch_kind);
+    if (status.launch_kind) {
+        const kind = String(status.launch_kind);
+        if (kind !== "spawn")
+            core.launch_kind = kind;
+    }
     if (status.reused === true)
         core.launch = "existing Run reused";
-    const catalog = asRecord(status.catalog_registration);
-    if (catalog.state === "unavailable" && catalog.reason === "catalog_registration_failed")
-        core.catalog = "unavailable";
     const fields = { ...core, ...launchModelPolicy(status.model_policy ?? progress.model_policy) };
     for (const key of ["tool", "recipe", "retire_when"])
         if (status[key])
@@ -365,7 +319,9 @@ export function compactAsyncRunStatus(value) {
         fields.killed = true;
     if (status.draft_recipe)
         fields.draft_recipe = String(status.draft_recipe);
-    const hint = { file_investigation: "optional; current session", next: { tool: "actors_inspect", target: "runtime", view: "runs", verbose: true } };
+    // Name the Run only when the whole name can travel with the hint; otherwise point at the Run list.
+    const named = displayRun !== "<unknown>" && displayRun.isWellFormed() && displayRun.length > 0 && displayRun.length <= 256;
+    const hint = { file_investigation: "optional; current session", next: { tool: "actors_inspect", ...(named ? { run: displayRun } : {}) } };
     const hasNavigation = Object.hasOwn(status, "file_navigation");
     let navigation;
     if (hasNavigation) {
@@ -419,9 +375,6 @@ export function compactAsyncRunStatus(value) {
     return render({ ...omission, ...fallback, ...omitted, ...hint }) ??
         render({ ...omission, ...omitted, ...hint });
 }
-export function maybeJsonText(value, verbose, compact) {
-    return verbose ? jsonText(value) : compact;
-}
 function unavailableSpawnProjection(reason) {
     return `projection: unavailable\nreason: ${reason}\nwarning: "Full metadata is not shown. Launch or attachment processing preceded this projection; this is not a workload-failure or no-effects receipt. Do not repeat automatically."\n`;
 }
@@ -447,154 +400,21 @@ export function spawnMetadataText(value, verbose, compact) {
                     pending.push(child);
                 }
         }
-        return `\n${yamlMetadataText(clone)}`;
+        return `\n${formatSelectedYamlMetadata(clone)}`;
     }
     catch {
         return `\n${unavailableSpawnProjection("yaml_projection_failed")}`;
     }
 }
-export function compactRecipeImports(summary) {
-    const active = Array.isArray(summary.active)
-        ? summary.active
-        : [];
-    const lines = active.flatMap((entry) => {
-        const imports = asRecord(entry.imports);
-        return Object.entries(imports).map(([alias, value]) => {
-            const binding = typeof value === "string" ? { from: value } : asRecord(value);
-            return `recipe=${String(entry.id ?? "<unknown>")} alias=${alias} from=${String(binding.from ?? value)}`;
-        });
-    });
-    return lines.length ? `\n${lines.join("\n")}` : "\n(no recipe imports)";
-}
-export function compactRecipeDoctor(summary) {
-    const details = Array.isArray(summary.diagnostic_details)
-        ? summary.diagnostic_details
-        : [];
-    const remediations = Array.isArray(summary.remediations)
-        ? summary.remediations
-        : [];
-    const recommendations = Array.isArray(summary.recommendations)
-        ? summary.recommendations
-        : [];
-    const riskSummary = Array.isArray(summary.risk_summary)
-        ? summary.risk_summary
-        : [];
-    const counts = { error: 0, info: 0, warning: 0 };
-    for (const detail of details) {
-        const severity = String(detail.severity ?? "info");
-        if (severity === "error" || severity === "warning" || severity === "info")
-            counts[severity] += 1;
-    }
-    const riskCount = riskSummary.reduce((total, item) => total + Number(item.count ?? 0), 0);
-    const topRisks = riskSummary
-        .slice(0, 4)
-        .map((item) => `${String(item.label)}:${String(item.count ?? 0)}`)
-        .join(",");
-    const topAction = asRecord(summary.top_action);
-    const lines = [
-        `recipes doctor errors=${counts.error} warnings=${counts.warning} info=${counts.info} actions=${remediations.length} recommendations=${recommendations.length} risks=${riskCount}${topRisks ? ` top_risks=${topRisks}` : ""}`,
-    ];
-    if (Object.keys(topAction).length > 0) {
-        const action = compactPreview(topAction.action, Limits.DOCTOR_ACTION_PREVIEW_CHARS);
-        lines.push(`top severity=${String(topAction.severity ?? "info")} kind=${String(topAction.kind ?? "inspect")} id=${String(topAction.id ?? "root")} action=${action ?? "inspect"}`);
-    }
-    for (const item of remediations.slice(0, 8)) {
-        const action = compactPreview(item.action, Limits.DOCTOR_ACTION_PREVIEW_CHARS);
-        const blocked = item.blocked_fallback
-            ? ` blocked=${compactPreview(item.blocked_fallback, Limits.DOCTOR_ACTION_PREVIEW_CHARS)}`
-            : "";
-        const labels = Array.isArray(item.risk_labels)
-            ? ` labels=${item.risk_labels.map(String).slice(0, 4).join(",")}`
-            : "";
-        lines.push(`${String(item.severity ?? "info")} kind=${String(item.kind ?? "inspect")} id=${String(item.id ?? "root")}${blocked}${labels} action=${action ?? "inspect"}`);
-    }
-    const nextActions = Array.isArray(summary.next_actions)
-        ? summary.next_actions
-        : [];
-    if (nextActions.length > 0)
-        lines[0] = `${lines[0]}${compactNextActions(nextActions)}`;
-    return `\n${lines.join("\n")}`;
-}
-export function recipeRegistryNextActions(summary, view) {
-    const actions = [];
-    const drafts = Array.isArray(summary.drafts)
-        ? summary.drafts
-        : [];
-    const invalid = Array.isArray(summary.invalid) ? summary.invalid.length : 0;
-    const diagnostics = Array.isArray(summary.diagnostics)
-        ? summary.diagnostics.length
-        : 0;
-    const topAction = asRecord(summary.top_action);
-    if (view !== "doctor" && (invalid > 0 || diagnostics > 0)) {
-        actions.push("actors_inspect target=recipes view=doctor");
-    }
-    if (view === "doctor" && typeof topAction.action === "string") {
-        actions.push(String(topAction.action));
-    }
-    if (summary.skill_recipe_catalog_partial === true) {
-        actions.push("actors_inspect target=recipes view=imports verbose=true");
-    }
-    if ((Array.isArray(summary.retained) && summary.retained.length > 0) ||
-        (Array.isArray(summary.retained_diagnostics) && summary.retained_diagnostics.length > 0)) {
-        actions.push("actors_inspect target=recipes view=summary verbose=true");
-    }
-    if (drafts.length > 0) {
-        actions.push("actors_inspect target=recipes view=summary verbose=true");
-        const firstPath = typeof drafts[0]?.path === "string" ? drafts[0].path : undefined;
-        if (firstPath)
-            actions.push(`actors_run_spawn file=${firstPath}`);
-    }
-    return [...new Set(actions)].slice(0, 4);
+/** An Actor's launch became a request to its coordinator: neither a launch receipt nor an error. */
+export function nestedLaunchResult(receipt) {
+    const text = formatSelectedYamlMetadata({ ...receipt,
+        instruction: "The coordinator decides whether to launch it and receives any result. Nothing is running for you: " +
+            "do not wait for or expect a result. Finish your own task and report." }, "PLAIN").replace(/\n$/u, "");
+    return { content: [{ type: "text", text }], details: { ...receipt } };
 }
 /** Compact metadata-only document text: one leading LF, no trailing LF, shared emitter budget. */
 export function compactYamlDocument(value) {
     const text = growYamlDocument(() => value, [], Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
     return `\n${text.replace(/\n$/u, "")}`;
 }
-function recipeInspectionHint(action) {
-    if (action === "actors_inspect target=recipes view=doctor")
-        return { view: "doctor" };
-    if (action === "actors_inspect target=recipes view=imports verbose=true")
-        return { view: "imports", verbose: true };
-    if (action === "actors_inspect target=recipes view=summary verbose=true")
-        return { view: "summary", verbose: true };
-    return undefined;
-}
-/** Only the closed read-only Recipe inspect literals become typed next; other advice stays opaque content. */
-export function nextActionMetadata(action, byteBudget) {
-    const hint = recipeInspectionHint(action);
-    if (hint) {
-        const typed = { next: { tool: "actors_inspect", target: "recipes", ...hint } };
-        return { full: typed, selected: typed };
-    }
-    const instruction = selectYamlField("instruction", action, byteBudget);
-    return { full: { next: instruction.full }, selected: { next: instruction.selected } };
-}
-/** Only these existing read-only inspection hints become action nodes; other advice stays content. */
-export function formatInspectionHint(action) {
-    const hint = recipeInspectionHint(action);
-    return hint ? formatInspectNextAction("recipes", hint.view, hint.verbose, "actors_inspect") : formatMarkdownField("instruction", action);
-}
-export function compactRecipeRegistry(summary) {
-    const count = (key, source) => Array.isArray(source) ? source.length : 0;
-    const active = count("active", summary.active), shadowed = count("shadowed", summary.shadowed);
-    const invalid = count("invalid", summary.invalid), disabled = count("disabled", summary.disabled);
-    const diagnostics = count("diagnostics", summary.diagnostics), drafts = count("drafts", summary.drafts);
-    const retained = count("retained", summary.retained);
-    const recommendations = count("recommendations", summary.recommendations);
-    const skillCatalogPartial = summary.skill_recipe_catalog_partial === true;
-    const currentPolicy = Array.isArray(summary.active)
-        ? summary.active.filter((entry) => entry.current_policy).length
-        : 0;
-    const nextActions = Array.isArray(summary.next_actions)
-        ? summary.next_actions
-        : [];
-    const hint = nextActions.length ? nextActionMetadata(nextActions[0], Limits.RUN_DELIVERY_MODEL_MAX_BYTES) : undefined;
-    const render = () => ({ recipes: "registry", active, drafts, retained, shadowed, invalid, disabled,
-        current_policy: currentPolicy, skill_catalog_partial: skillCatalogPartial, recommendations, diagnostics,
-        ...(hint ? hint.selected : {}) });
-    return hint
-        ? `\n${growYamlDocument(render, [hint], Limits.RUN_DELIVERY_MODEL_MAX_BYTES).replace(/\n$/u, "")}`
-        : compactYamlDocument(render());
-}
-export const DEFAULT_INSPECT_LINES = Limits.DEFAULT_INSPECT_LINES;

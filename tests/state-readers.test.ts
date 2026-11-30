@@ -12,10 +12,42 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
-  formatStateReadDiagnostics,
   readJsonFileResilient,
   readJsonlFileResilient,
+  observeStateJson,
+  observeOptionalStateJson,
+  observeOptionalStateJsonl,
 } from "../lib/state-readers.ts";
+
+test("Optional checked files distinguish first-lstat absence from an open race", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-optional-observation-"));
+  try {
+    const file = join(root, "controls.jsonl");
+    const absent = observeOptionalStateJsonl(file, 64);
+    assert.equal(absent.state, "absent");
+    assert.equal(absent.unchanged(), true);
+    const content = '{"id":"saved"}\n{\n';
+    await writeFile(file, content);
+    assert.equal(absent.unchanged(), false);
+    const journal = observeOptionalStateJsonl(file, 64);
+    if (journal.state !== "observed") assert.fail("Expected checked journal");
+    assert.equal(journal.bytes, Buffer.byteLength(content));
+    assert.deepEqual(journal.value.records, [{ id: "saved" }]);
+    assert.deepEqual(journal.value.diagnostics.map(item => item.line), [2]);
+    assert.throws(() => observeOptionalStateJson(file, 64), SyntaxError);
+    const open = fs.openSync, lost = Object.assign(new Error("controlled late ENOENT"), { code: "ENOENT" });
+    const probe = t.mock.method(fs, "openSync", (path: fs.PathLike, ...args: unknown[]) => {
+      if (path === file) throw lost;
+      return Reflect.apply(open, fs, [path, ...args]);
+    });
+    syncBuiltinESMExports();
+    try { assert.throws(() => observeOptionalStateJsonl(file, 64), error => error === lost); }
+    finally { probe.mock.restore(); syncBuiltinESMExports(); }
+    await writeFile(file, Buffer.from([0xff]));
+    assert.throws(() => observeOptionalStateJsonl(file, 64));
+    assert.equal(journal.unchanged(), false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test("resilient JSON reader returns fallback and diagnostics for corrupt files", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-state-json-"));
@@ -26,7 +58,6 @@ test("resilient JSON reader returns fallback and diagnostics for corrupt files",
     assert.deepEqual(result.value, { ok: false });
     assert.equal(result.diagnostics.length, 1);
     assert.equal(result.diagnostics[0].path, file);
-    assert.match(formatStateReadDiagnostics(result.diagnostics)[0], /state\.json/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -59,6 +90,7 @@ test("Strict bounded JSON refuses premature EOF after valid JSON prefix while le
   try {
     assert.deepEqual(readJsonFileResilient(file, null, { maxBytes: 1000 }).value, { ok: true });
     const strict = readJsonFileResilient(file, null, { maxBytes: 1000, strictUtf8: true }); assert.equal(strict.value, null); assert.equal(strict.diagnostics.length, 1);
+    assert.throws(() => observeStateJson(file, 1000), /before its bounded strict read completed/);
   } finally { fs.openSync = open; fs.readSync = read; fs.closeSync = close; syncBuiltinESMExports(); await rm(root, { recursive: true, force: true }); }
   assert.equal(fds.size, 0);
 });
@@ -82,6 +114,57 @@ test("Strict bounded JSON opens nonblocking/nofollow and refuses nonregular desc
   assert.equal(fds.size, 0);
 });
 
+test("Observed strict JSON checks the opened descriptor before reading a substituted file", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-state-observed-"));
+  const path = join(root, "selected.json"), alternate = join(root, "foreign.json");
+  const open = fs.openSync, read = fs.readSync;
+  let substituted = false;
+  try {
+    await writeFile(path, '{"value":"first"}');
+    await writeFile(alternate, '{"value":"other"}');
+    const observed = observeStateJson(path, 32);
+    assert.deepEqual(observed.value, { value: "first" });
+    assert.equal(observed.unchanged(), true);
+    assert.throws(() => observeStateJson(path, 8), /bounded regular file/);
+    fs.openSync = ((file, ...options) => {
+      if (file === path) { substituted = true; return Reflect.apply(open, fs, [alternate, ...options]); }
+      return Reflect.apply(open, fs, [file, ...options]);
+    }) as typeof fs.openSync;
+    fs.readSync = (() => assert.fail("A substituted descriptor must not be read")) as typeof fs.readSync;
+    syncBuiltinESMExports();
+    assert.throws(() => observeStateJson(path, 32), /changed during observation/);
+    assert.equal(substituted, true);
+  } finally {
+    fs.openSync = open;
+    fs.readSync = read;
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Bounded JSON observation requires a single link on request", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-state-observed-link-"));
+  const path = join(root, "selected.json"), alias = join(root, "alias.json");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path, '{"value":1}');
+  const policy = { requireSingleLink: true } as const;
+  const observed = observeStateJson(path, 32, policy);
+  const open = fs.openSync;
+  const link = t.mock.method(fs, "openSync", (file: fs.PathLike, ...args: unknown[]) => {
+    if (file === path) fs.linkSync(path, alias);
+    return Reflect.apply(open, fs, [file, ...args]);
+  });
+  const read = t.mock.method(fs, "readSync", () => assert.fail("A newly linked descriptor must not be read"));
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => observeStateJson(path, 32, policy), /changed during observation/);
+    assert.equal(read.mock.callCount(), 0);
+  } finally { link.mock.restore(); read.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(observed.unchanged(), false);
+  assert.throws(() => observeStateJson(alias, 32, policy), /bounded regular file/);
+  assert.deepEqual(observeStateJson(alias, 32).value, { value: 1 });
+});
+
 test("resilient JSONL reader preserves valid records and reports bad lines", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-state-jsonl-"));
   try {
@@ -94,7 +177,7 @@ test("resilient JSONL reader preserves valid records and reports bad lines", asy
     assert.deepEqual(result.records, [{ event: "one" }, { event: "two" }]);
     assert.equal(result.diagnostics.length, 1);
     assert.equal(result.diagnostics[0].line, 2);
-    assert.match(formatStateReadDiagnostics(result.diagnostics)[0], /events\.jsonl:2/);
+    assert.equal(result.diagnostics[0].path, file);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

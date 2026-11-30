@@ -40,9 +40,9 @@ function controlDocument(render, order) {
 }
 /** Only producer-known read-only inspect literals become typed next; other advice stays opaque content. */
 function controlNextPart(action) {
-    const inspect = /^actors_inspect target=([^\s]+) view=([^\s]+)$/u.exec(action);
-    if (inspect) {
-        return ToolsResponse.selectYamlNode("next", { tool: "actors_inspect", target: inspect[1], view: inspect[2] }, CONTROL_BUDGET);
+    const inspect = /^actors_inspect(?: run=([^\s]+))?$/u.exec(action);
+    if (inspect?.[0] === action) {
+        return ToolsResponse.selectYamlNode("next", { tool: "actors_inspect", ...(inspect[1] ? { run: inspect[1] } : {}) }, CONTROL_BUDGET);
     }
     const wellFormed = action.isWellFormed();
     const omitted = { next: { instruction: wellFormed ? "[omitted]" : "[unavailable]",
@@ -53,7 +53,7 @@ function controlNextPart(action) {
         ? full : omitted;
     return { full, selected };
 }
-/** Only the four compiler-owned guard sites below; never wraps dispatch/dependency errors. */
+/** Compiler-owned guard sites only; never wraps dispatch/dependency errors. */
 function controlGuardText(request, result, options) {
     const key = request.target === "runtime" ? "target" : "run";
     const identity = controlSelected(key, request.target === "runtime" ? request.target : request.target.slice(4));
@@ -66,20 +66,15 @@ function controlGuardText(request, result, options) {
 /** Pure first-layer copy; legacy stopped/killed flags are not scope-closure proof. */
 export function compactControlResult(request, result) {
     const key = request.target.startsWith("run:") ? "run" : "target";
-    const identity = controlSelected(key, key === "run" ? request.target.slice(4) : request.target);
+    const selectedTarget = key === "run" ? request.target.slice(4) : request.target;
+    const identity = controlSelected(key, selectedTarget);
     const facts = {};
-    if (result.stopped === false || result.archived === false || result.pruned === false) {
+    if (result.stopped === false) {
         facts.result = "not applied";
     }
     else if (request.action === "kill" && result.stopped === true) {
         facts.result = "kill attempted";
         facts.termination = "unconfirmed";
-    }
-    else if (result.archived === true) {
-        facts.result = "archived";
-    }
-    else if (result.pruned === true) {
-        facts.result = "pruned";
     }
     else if (result.delivery === "queued" || result.delivery === "delivered") {
         facts.delivery = result.delivery;
@@ -89,7 +84,7 @@ export function compactControlResult(request, result) {
         facts[typeof result.delivery === "string" ? "delivery" : "result"] =
             typeof result.delivery === "string" ? result.delivery : typeof result.status === "string" ? result.status : "accepted";
     }
-    const notApplied = result.stopped === false || result.archived === false || result.pruned === false;
+    const notApplied = result.stopped === false;
     const reason = typeof result.reason === "string" ? controlSelected("reason", result.reason) : undefined;
     const observed = asRecord(result.status);
     const state = notApplied && result.reason === "not running" && typeof observed.status === "string"
@@ -107,26 +102,26 @@ export function compactControlResult(request, result) {
 }
 function runNextActions(run, result) {
     if (result.stopped === true)
-        return [`actors_inspect target=run:${run} view=trace`];
-    if (result.stopped === false || result.archived === false || result.pruned === false) {
+        return [`actors_inspect run=${run}`];
+    if (result.stopped === false) {
         if (result.reason === "ownership changed" || result.reason === "run generation changed") {
-            return ["actors_inspect target=runtime view=runs"];
+            return ["actors_inspect"];
         }
-        if (result.stopped === false && result.reason !== "not running")
-            return [`actors_inspect target=run:${run} view=trace`];
+        if (result.reason !== "not running")
+            return [`actors_inspect run=${run}`];
     }
     if (result.delivery === "queued" || result.delivery === "delivered") {
-        return [`actors_inspect target=run:${run} view=control`];
+        return [`actors_inspect run=${run}`];
     }
     return [];
 }
-export function createControlToolDefinition(deps = {}) {
+export function createControlToolDefinition() {
     return {
         name: "actors_control_apply",
         label: "Control",
-        description: "Apply one Run/runtime Control action. This is not chat or peer messaging.",
+        description: "Apply one Control action to a Run: kill, or an action the Run declares. This is not chat or peer messaging.",
         parameters: Schema.objectSchema({
-            target: Schema.stringSchema("Run target run:<id>, or literal runtime."),
+            target: Schema.stringSchema("Run as run:<id>."),
             action: Schema.stringSchema("Lowercase ASCII Control action, at most 64 characters."),
             input: Schema.unionSchema([
                 Schema.stringSchema("Optional Control input string; serialized JSON must fit 380 bytes."),
@@ -137,50 +132,28 @@ export function createControlToolDefinition(deps = {}) {
         }, ["target", "action"]),
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
             const request = Control.normalizeControlRequest(params);
-            let result;
-            if (request.target === "runtime") {
-                if (request.action !== "review.retry" && request.action !== "review.reset") {
-                    throw new Error(controlGuardText(request, "unsupported runtime Control action", {
-                        key: "supported_actions", values: ["review.retry", "review.reset"],
-                    }));
-                }
-                if (!deps.handleRuntimeControl) {
-                    throw new Error(controlGuardText(request, "runtime Control is unavailable"));
-                }
-                result = deps.handleRuntimeControl(request.action, request.input);
+            // Only the kernel-selected exact-name port admits actor-local actions and kill; everything else is unavailable.
+            const directTarget = request.target !== "runtime"
+                ? ctx?.directControlTarget
+                : undefined;
+            if (typeof directTarget !== "function") {
+                throw new Error(controlGuardText(request, "Control actuation unavailable in isolated flat mode"));
             }
-            else {
+            let result;
+            {
                 const run = request.target.slice(4);
-                const status = deps.getRunStatus
-                    ? ToolsAccess.assertRunStatusAccessibleToContext(run, deps.getRunStatus(run), ctx)
-                    : ToolsAccess.assertRunAccessibleToContext(run, ctx);
+                const flatSelection = directTarget(run);
+                if (!flatSelection)
+                    throw new Error(controlGuardText(request, "Run generation unavailable"));
+                const status = ToolsAccess.assertRunStatusAccessibleToContext(run, flatSelection.status, ctx);
+                const runAddress = flatSelection.stateDir;
                 const runInstanceId = typeof status.run_instance_id === "string"
                     ? status.run_instance_id
                     : undefined;
                 if (!runInstanceId)
                     throw new Error(controlGuardText(request, "Run generation unavailable"));
                 if (request.action === "kill") {
-                    result = AsyncRuns.killRun(run, {
-                        ...(typeof status.ownerId === "string"
-                            ? { ownerId: status.ownerId }
-                            : {}),
-                        runInstanceId,
-                    });
-                }
-                else if (request.action === "archive") {
-                    result = AsyncRuns.archiveRun(run, {
-                        ...(typeof status.ownerId === "string"
-                            ? { ownerId: status.ownerId }
-                            : {}),
-                        runInstanceId,
-                    });
-                }
-                else if (request.action === "prune") {
-                    const input = asRecord(request.input);
-                    result = AsyncRuns.pruneRun(run, {
-                        preserveArtifacts: input.preserve_artifacts === true ||
-                            input.preserveArtifacts === true,
-                    }, {
+                    result = AsyncRuns.killRun(runAddress, {
                         ...(typeof status.ownerId === "string"
                             ? { ownerId: status.ownerId }
                             : {}),
@@ -200,7 +173,7 @@ export function createControlToolDefinition(deps = {}) {
                         }));
                     }
                     try {
-                        result = await AsyncRuns.sendRunControl(run, {
+                        result = await AsyncRuns.sendRunControl(runAddress, {
                             action: request.action,
                             ...(request.input !== undefined ? { input: request.input } : {}),
                             run_instance_id: runInstanceId,
@@ -214,7 +187,7 @@ export function createControlToolDefinition(deps = {}) {
                         // Admission-era correlation is not current reply-scope proof after an awaited dispatch.
                         // Display one whole caller-owned id or an explicit whole-id omission; the warning stays literal.
                         const identity = controlSelected("run", run);
-                        const next = controlNextPart("actors_inspect target=runtime view=runs");
+                        const next = controlNextPart("actors_inspect");
                         const render = () => ({ ...identity.selected, action: request.action,
                             result: "request failed", delivery: "unconfirmed", handling: "unconfirmed",
                             warning: "Effects may already exist.\nDo not repeat automatically.", ...next.selected });

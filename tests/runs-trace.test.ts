@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { readObservedTrace, readTraceTail } from "./fixtures/trace-tail.ts";
 
 import { mutationLockPath, writeTextAtomic } from "../lib/file-state.ts";
 import {
@@ -16,9 +19,10 @@ import {
   TRACE_JOURNAL_TARGET_EVENTS,
 } from "../lib/limits.ts";
 import {
+  appendGuardedRunTeardownTrace,
   appendRunTraceEvent,
-  readRunTraceEvents,
-  readRunTraceJournal,
+  observeRunTraceJournal,
+  recordGuardedRunSteerPresentation,
   runTraceFile,
   summarizeRunTraceJournal,
 } from "../lib/runs-trace.ts";
@@ -77,17 +81,172 @@ function runTraceWorker(
   });
 }
 
+test("Flat Trace observation binds a canonical regular leaf and refuses aliases or changed files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-checked-trace-"));
+  const path = runTraceFile(root), alias = join(root, "other-trace");
+  try {
+    const absent = observeRunTraceJournal(root);
+    if (absent.state !== "absent") assert.fail("Expected checked absence");
+    assert.equal(absent.unchanged(), true);
+    await mkdir(path);
+    assert.equal(absent.unchanged(), false);
+    assert.equal(observeRunTraceJournal(root).state, "unavailable");
+    await rm(path, { recursive: true });
+    const event = appendRunTraceEvent(root, { kind: "checkpoint.test", summary: "Observed", attention: "followup" });
+    const prior = observeRunTraceJournal(root);
+    assert.equal(prior.state, "observed");
+    if (prior.state !== "observed") assert.fail("Trace observation was not admitted");
+    assert.deepEqual(prior.read.events.map(row => row.event), [event]);
+    assert.equal(prior.unchanged(), true);
+    const open = fs.openSync, read = fs.readSync;
+    let current = true, selected: number | undefined, reachedReads = 0;
+    fs.openSync = ((target, ...args) => {
+      const fd = Reflect.apply(open, fs, [target, ...args]);
+      if (String(target) === path) { selected = fd; current = false; }
+      return fd;
+    }) as typeof fs.openSync;
+    fs.readSync = ((fd, ...args) => {
+      if (fd === selected) reachedReads++;
+      return Reflect.apply(read, fs, [fd, ...args]);
+    }) as typeof fs.readSync;
+    syncBuiltinESMExports();
+    try { assert.equal(observeRunTraceJournal(root, () => current).state, "unavailable"); }
+    finally { fs.openSync = open; fs.readSync = read; syncBuiltinESMExports(); }
+    assert.ok(selected !== undefined, "revocation occurs after opening the selected descriptor");
+    assert.equal(reachedReads, 0, "revoked admission cannot read Trace bytes");
+    appendRunTraceEvent(root, { kind: "checkpoint.more" });
+    assert.equal(prior.unchanged(), false);
+    const beforeAlias = observeRunTraceJournal(root);
+    assert.equal(beforeAlias.state, "observed");
+    await link(path, alias);
+    assert.equal(observeRunTraceJournal(root).state, "unavailable");
+    assert.equal(beforeAlias.state === "observed" && beforeAlias.unchanged(), false);
+    await rm(alias);
+    const restored = observeRunTraceJournal(root);
+    assert.equal(restored.state, "observed");
+    await rename(path, alias);
+    await writeFile(path, await readFile(alias));
+    assert.equal(restored.state === "observed" && restored.unchanged(), false, "same bytes do not restore the original physical observation");
+  } finally { await rm(root, { force: true, recursive: true }); }
+});
+
+test("Flat Trace acknowledgement rechecks admission at publication and is exact-idempotent", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-checked-steer-marker-"));
+  const path = runTraceFile(root);
+  try {
+    const event = appendRunTraceEvent(root, { kind: "checkpoint.urgent", attention: "steer" });
+    const data = { event_id: event.id, run_instance_id: "generation", steer_id: "delivery-id" };
+    const original = await readFile(path);
+    const write = fs.writeFileSync;
+    let current = true, staged = 0;
+    fs.writeFileSync = ((target, ...args) => {
+      const result = Reflect.apply(write, fs, [target, ...args]);
+      if (String(target).startsWith(`${path}.`) && String(target).endsWith(".tmp")) { current = false; staged++; }
+      return result;
+    }) as typeof fs.writeFileSync;
+    syncBuiltinESMExports();
+    try { assert.throws(() => recordGuardedRunSteerPresentation(root, data, () => current), /Trace presentation admission/); }
+    finally { fs.writeFileSync = write; syncBuiltinESMExports(); }
+    assert.equal(staged, 1);
+    assert.deepEqual(await readFile(path), original);
+    recordGuardedRunSteerPresentation(root, data, () => true);
+    const accepted = await readFile(path);
+    assert.deepEqual(accepted.subarray(0, original.length), original, "existing Trace bytes are unchanged");
+    recordGuardedRunSteerPresentation(root, data, () => true);
+    assert.deepEqual(await readFile(path), accepted, "retained exact presentation is not appended twice");
+    const markers = readObservedTrace(root).events.filter(({ event }) => event.kind === "delivery.steer_presented");
+    assert.deepEqual(markers.map(({ event }) => event.data), [data]);
+  } finally { await rm(root, { force: true, recursive: true }); }
+});
+
+test("Flat Trace teardown preserves existing bytes and publishes a first leaf exclusively", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-checked-teardown-trace-"));
+  const path = runTraceFile(root), input = { summary: "Observed shutdown", data: { run_instance_id: "generation" } };
+  try {
+    assert.throws(() => recordGuardedRunSteerPresentation(root, { event_id: "event", run_instance_id: "generation", steer_id: "steer" },
+      () => true), { code: "ENOENT" }, "steer cannot create its evidence leaf");
+    const publish = () => appendGuardedRunTeardownTrace(root, input, () => true);
+    const link = fs.linkSync;
+    let selected = 0;
+    const compete = t.mock.method(fs, "linkSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === path) {
+        selected++;
+        fs.writeFileSync(path, encodeFixture(traceFixture(1)), { flag: "wx" });
+      }
+      return link(from, to);
+    });
+    syncBuiltinESMExports();
+    try { assert.throws(publish, { code: "EEXIST" }); }
+    finally { compete.mock.restore(); syncBuiltinESMExports(); }
+    const original = await readFile(path, "utf8");
+    assert.equal(selected, 1);
+    assert.equal(original, encodeFixture(traceFixture(1)));
+    const retained = publish();
+    assert.deepEqual(readTraceTail(root), [traceFixture(1), retained]);
+    assert.ok((await readFile(path, "utf8")).startsWith(original));
+    await rm(path);
+    const first = publish();
+    assert.deepEqual(readTraceTail(root), [first]);
+    assert.equal(first.kind, "run.parent_teardown");
+    const alias = join(root, "alias"), beforeAlias = await readFile(path);
+    await fs.promises.link(path, alias);
+    assert.throws(publish, /Trace teardown requires a regular canonical leaf/);
+    assert.equal(observeRunTraceJournal(root).state, "unavailable");
+    assert.deepEqual(await readFile(path), beforeAlias);
+    assert.deepEqual(await readFile(alias), beforeAlias);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("Flat Trace teardown rechecks a present or absent leaf at publication without recreating a retired parent", async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "pi-actors-checked-teardown-window-"));
+  try {
+    for (const scenario of ["absent", "present", "leaf-replaced"] as const) {
+      const dir = join(workspace, scenario), retired = `${dir}.retired`, path = runTraceFile(dir);
+      await mkdir(dir);
+      if (scenario !== "absent") appendRunTraceEvent(dir, { kind: "runtime.note" });
+      const original = scenario === "absent" ? undefined : await readFile(path);
+      const write = fs.writeFileSync;
+      let current = true, reached = 0;
+      const replace = t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+        Reflect.apply(write, fs, [target, ...args]);
+        if (String(target).startsWith(`${path}.`) && String(target).endsWith(".tmp")) {
+          reached++;
+          if (scenario === "leaf-replaced") {
+            fs.renameSync(path, `${path}.old`);
+            Reflect.apply(write, fs, [path, original]);
+          } else {
+            fs.renameSync(dir, retired);
+            current = false;
+          }
+        }
+      });
+      syncBuiltinESMExports();
+      try { assert.throws(() => appendGuardedRunTeardownTrace(dir, { summary: "Late" }, () => current), /Trace teardown admission or leaf changed/); }
+      finally { replace.mock.restore(); syncBuiltinESMExports(); }
+      assert.equal(reached, 1);
+      if (scenario === "leaf-replaced") {
+        assert.deepEqual(await readFile(path), original);
+        assert.deepEqual((await readdir(dir)).sort(), ["trace.jsonl", "trace.jsonl.old"]);
+      } else {
+        assert.equal(fs.existsSync(dir), false);
+        if (original) assert.deepEqual(await readFile(runTraceFile(retired)), original);
+        else assert.equal(fs.existsSync(runTraceFile(retired)), false);
+      }
+    }
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
 test("Trace history accounts for read-event omissions and invalid lines without claiming completeness", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-trace-read-coverage-"));
   try {
     const events = Array.from({ length: TRACE_JOURNAL_MAX_EVENTS + 25 }, (_, i) => encodeFixture(traceFixture(i)));
     await writeFile(runTraceFile(root), events.join(""));
-    const read = readRunTraceJournal(root);
+    const read = readObservedTrace(root);
     assert.equal(read.events.length, TRACE_JOURNAL_MAX_EVENTS);
     assert.equal(read.omittedEvents, 25);
     assert.equal(summarizeRunTraceJournal(read).history_complete, false);
     await writeFile(runTraceFile(root), events[0] + "{invalid}\n");
-    assert.equal(summarizeRunTraceJournal(readRunTraceJournal(root)).history_complete, false);
+    assert.equal(summarizeRunTraceJournal(readObservedTrace(root)).history_complete, false);
   } finally { await rm(root, { force: true, recursive: true }); }
 });
 
@@ -103,7 +262,7 @@ test("Run Trace appends canonical structured events", async () => {
     });
     assert.equal(typeof event.id, "string");
     assert.equal(typeof event.ts, "string");
-    assert.deepEqual(readRunTraceEvents(root), [event]);
+    assert.deepEqual(readTraceTail(root), [event]);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -133,7 +292,7 @@ test("Run Trace clips new summaries at scalar boundaries within the existing UTF
       assert.deepEqual(Object.keys(event).sort(), ["id", "kind", "summary", "ts"]);
       return event;
     });
-    const read = readRunTraceJournal(root);
+    const read = readObservedTrace(root);
     assert.deepEqual(read.diagnostics, []);
     assert.deepEqual(read.events.map(({ event }) => event), expected);
     const bytes = await readFile(runTraceFile(root));
@@ -153,7 +312,7 @@ test("Run Trace preserves retained legacy summary bytes through read append and 
     ];
     const original = legacy.map(event => ` ${JSON.stringify(event)} \n`).join("");
     await writeFile(runTraceFile(root), original);
-    assert.deepEqual(readRunTraceJournal(root).events.map(({ event }) => event), legacy);
+    assert.deepEqual(readObservedTrace(root).events.map(({ event }) => event), legacy);
     assert.equal(await readFile(runTraceFile(root), "utf8"), original);
     const appended = appendRunTraceEvent(root, { kind: "runtime.summary", summary: "a".repeat(999) + "😀tail" });
     assert.equal(appended.summary, "a".repeat(999));
@@ -163,7 +322,7 @@ test("Run Trace preserves retained legacy summary bytes through read append and 
     const last = appendRunTraceEvent(root, { kind: "runtime.compaction_trigger" });
     const afterCompaction = await readFile(runTraceFile(root), "utf8");
     assert.ok(afterCompaction.startsWith(original));
-    const read = readRunTraceJournal(root);
+    const read = readObservedTrace(root);
     assert.deepEqual(read.diagnostics, []);
     assert.deepEqual(read.events.slice(0, 4).map(({ event }) => event), [...legacy, appended, last]);
     assert.equal(read.events.at(-1)?.event.kind, "runtime.trace_compacted");
@@ -195,7 +354,7 @@ test("Run Trace serializes sibling-process appends without loss or corruption", 
     );
     assert.equal(records.every((event) => event.kind === "stress.append"), true);
     assert.equal(
-      readRunTraceEvents(root, workerCount * eventsPerWorker).length,
+      readTraceTail(root, workerCount * eventsPerWorker).length,
       records.length,
     );
   } finally {
@@ -214,7 +373,7 @@ test("Run Trace reclaims an abandoned mutation lock before append", async () => 
     );
     await utimes(lockPath, new Date(0), new Date(0));
     const event = appendRunTraceEvent(root, { kind: "runtime.recovered" });
-    assert.deepEqual(readRunTraceEvents(root), [event]);
+    assert.deepEqual(readTraceTail(root), [event]);
   } finally {
     await rm(lockPath, { force: true, recursive: true });
     await rm(`${lockPath}.reclaim`, { force: true, recursive: true });
@@ -278,7 +437,7 @@ test("Run Trace rejects cyclic and oversized data", async () => {
       /exceeds 65536 bytes/,
     );
     const retained = appendRunTraceEvent(root, { kind: "runtime.valid" });
-    assert.deepEqual(readRunTraceEvents(root), [retained]);
+    assert.deepEqual(readTraceTail(root), [retained]);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -296,7 +455,7 @@ test("Run Trace reads a bounded resilient tail", async () => {
       runTraceFile(root),
       `{bad json}\n${events.map((event) => JSON.stringify(event)).join("\n")}\n`,
     );
-    const read = readRunTraceEvents(root, TRACE_EVENT_MAX_READ + 100);
+    const read = readTraceTail(root, TRACE_EVENT_MAX_READ + 100);
     assert.equal(read.length, TRACE_EVENT_MAX_READ);
     assert.equal(read[0]?.id, "event-5");
   } finally {
@@ -316,7 +475,7 @@ test("Run Trace reader bounds legacy I/O and preserves complete UTF-8 suffix rec
       runTraceFile(root),
       Buffer.concat([prefix, Buffer.from(`\n${suffix}`, "utf8")]),
     );
-    const read = readRunTraceJournal(root);
+    const read = readObservedTrace(root);
     assert.equal(read.readBytes, TRACE_JOURNAL_MAX_BYTES);
     assert.equal(read.omittedPrefixBytes, prefix.length + 1);
     assert.deepEqual(read.events.map(({ event }) => event.id), ["event-1", "event-2"]);

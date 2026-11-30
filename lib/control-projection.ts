@@ -60,7 +60,8 @@ function boundedRedactedValue(value: unknown): unknown {
     preview = preview.slice(0, Math.max(0, preview.length - Math.max(1, excess)));
     bounded = { preview: `${preview}…`, truncated: true };
   }
-  return bounded;
+  const end = SessionEvidence.scalarAlignedPrefixLength(serialized, preview.length);
+  return end === preview.length ? bounded : { ...bounded, preview: `${preview.slice(0, end)}…` };
 }
 
 export function projectRunControl(

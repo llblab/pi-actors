@@ -12,13 +12,7 @@ Important lenses each need repeated judges → breadth + confidence → lens swa
 
 Use the smallest shape that covers the decision risk. A lens swarm of quorums is reserved for high-impact security, financial, governance, migration, or release decisions.
 
-Primary Recipes:
-
-- `swarm/lens-review` for parallel risk lenses plus verification, merge, judge, and normalized result;
-- `swarm/quorum-review` for one prompt judged independently by explicitly selected models;
-- `swarm/research-synthesis` for plan, evidence map, contradictions, verification, and risk-first synthesis;
-- `swarm/architect` for competing directions and one validated smallest next slice;
-- `swarm/review-readiness` for a multi-lens ship/readiness verdict.
+Use the [shape table](../SKILL.md#choose-the-shape) to select the primary Recipe.
 
 ## Lens selection
 
@@ -41,7 +35,7 @@ Do not ask every reviewer to cover everything. Keep reviewers independent until 
 
 ## Quorum design
 
-A quorum keeps the target, claim, evidence standard, and output shape constant while varying independent judges. Before fanout:
+A quorum keeps the target, claim, evidence standard, and output shape constant while varying independent judges. For `swarm/quorum-review`, supply the explicit `models` list. Before fanout:
 
 1. define the exact decision claim;
 2. define what counts as supporting and contradicting evidence;

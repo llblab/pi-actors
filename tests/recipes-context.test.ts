@@ -14,12 +14,14 @@ import {
   resolve,
 } from "node:path";
 import test from "node:test";
+import { parseDocument } from "yaml";
 import { fileURLToPath } from "node:url";
 import {
   describe,
 } from "node:test";
 import {
   appendRecipeContextToPiArgs,
+  inheritPiModelArgs,
   attachPiSessionDir,
   piPrintResponseMode,
   formatRecipeContextJsonl,
@@ -316,7 +318,7 @@ test("Live tool calls receive the current session Recipe resolution context", as
       registerTool: (definition: any) => definitions.set(definition.name, definition),
       registerMessageRenderer: () => undefined,
       setActiveTools: () => undefined,
-    } as never);
+    } as never, root);
     runtime.registerCoreTools();
     const alphaSession = {
       cwd: join(root, "alpha-work"),
@@ -328,43 +330,21 @@ test("Live tool calls receive the current session Recipe resolution context", as
     } as never;
     runtime.beforeAgentStart("base", [{ name: "alpha", baseDir: alphaSkill }], alphaSession);
     runtime.beforeAgentStart("base", [{ name: "beta", baseDir: betaSkill }], betaSession);
-    const inspect = definitions.get("inspect");
-    const alphaResult = await inspect.execute(
-      "alpha-inspect",
-      { target: "recipes", view: "imports", verbose: true },
-      undefined,
-      undefined,
-      alphaSession,
-    );
-    const betaResult = await inspect.execute(
-      "beta-inspect",
-      { target: "recipes", view: "imports", verbose: true },
-      undefined,
-      undefined,
-      betaSession,
-    );
-    assert.deepEqual(alphaResult.details.active_skill_recipe_identities, ["alpha"]);
-    assert.deepEqual(betaResult.details.active_skill_recipe_identities, ["beta"]);
+    // Source resolution reports the Skills active for the calling session, without persisting anything.
+    const register = definitions.get("actors_tool_register");
+    const activeSkills = async (session: never) => {
+      let message = "";
+      await assert.rejects(register.execute("probe", { name: "probe_tool", from: "absent/task" }, undefined, undefined, session),
+        (error: Error) => { message = error.message; return true; });
+      return parseDocument(message).toJS().active_skills_summary as string;
+    };
+    assert.equal(await activeSkills(alphaSession), "alpha");
+    assert.equal(await activeSkills(betaSession), "beta");
     runtime.beforeAgentStart("base", [{ name: "beta", baseDir: betaSkill }], alphaSession);
-    const replaced = await inspect.execute(
-      "replaced-inspect",
-      { target: "recipes", view: "imports", verbose: true },
-      undefined,
-      undefined,
-      alphaSession,
-    );
-    assert.deepEqual(replaced.details.active_skill_recipe_identities, ["beta"]);
+    assert.equal(await activeSkills(alphaSession), "beta");
     await assert.rejects(
-      inspect.execute(
-        "missing-inspect",
-        { target: "recipes", view: "imports", verbose: true },
-        undefined,
-        undefined,
-        {
-          cwd: root,
-          sessionManager: { getSessionId: () => "missing-session" },
-        },
-      ),
+      register.execute("missing", { name: "probe_tool", from: "absent/task" }, undefined, undefined,
+        { cwd: root, sessionManager: { getSessionId: () => "missing-session" } }),
       /Recipe resolution context is unavailable for session missing-session/,
     );
   } finally {
@@ -386,4 +366,34 @@ test("Recipe resolution generation is stable and empty contexts are explicit", (
   );
 });
 
+});
+
+test("Pi launches inherit only the model and thinking level the command leaves unnamed", () => {
+  const current = { current_model: "coord/model", current_thinking: "high" };
+  const run = (...args: string[]) => inheritPiModelArgs("pi", args, current);
+  for (const args of [["-p", "work"], ["--print", "@task.md"], ["-p"]]) {
+    assert.deepEqual(run(...args), ["--model", "coord/model", "--thinking", "high", ...args]);
+  }
+  assert.deepEqual(run("-p", "--model", "own/m", "work"), ["--thinking", "high", "-p", "--model", "own/m", "work"]);
+  assert.deepEqual(run("-p", "--thinking=low", "work"), ["--model", "coord/model", "-p", "--thinking=low", "work"]);
+  // A level written into the model pattern, or a named provider or model set, is the caller's choice.
+  for (const own of [["--model", "own/m:low"], ["--model", "own/m", "--thinking", "off"], ["--models", "a,b"]]) {
+    const args = ["-p", ...own, "work"];
+    assert.deepEqual(run(...args), args);
+  }
+  assert.deepEqual(run("--provider", "other", "-p", "work"), ["--thinking", "high", "--provider", "other", "-p", "work"]);
+  // A reopened conversation keeps what it was using; flag-like prompt text and option values are not flags.
+  for (const resumed of [["--session", "x.jsonl"], ["--fork", "id"], ["--continue"], ["-c"], ["--resume"]]) {
+    for (const input of [[], ["@task.md"], ["work"]]) {
+      const args = [...resumed, "-p", ...input];
+      assert.deepEqual(run(...args), args);
+    }
+  }
+  assert.deepEqual(run("-p", "--system-prompt", "--model", "--", "-c"),
+    ["--model", "coord/model", "--thinking", "high", "-p", "--system-prompt", "--model", "--", "-c"]);
+  for (const args of [["--", "-p"], ["--system-prompt", "-p"], ["--print=false"]]) assert.deepEqual(run(...args), args);
+  // Nothing to inherit, no print invocation, or another program: unchanged.
+  for (const [command, args, values] of [["pi", ["-p", "work"], {}], ["pi", ["-p", "work"], undefined], ["pi", ["install", "x"], current], ["echo", ["-p", "work"], current]] as const) {
+    assert.deepEqual(inheritPiModelArgs(command, [...args], values), [...args]);
+  }
 });

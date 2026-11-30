@@ -111,4 +111,14 @@ test("Control projection bounds large structured input and handles circular valu
   });
   assert.equal(circular.self, circular);
   assert.equal(circular.password, "CIRCULAR_SECRET");
+  // The serialized input preview has a second, escape-sensitive bound after redaction.
+  const input = { note: "x".repeat(269) + "🌍" + "\\".repeat(3) + "t".repeat(55) };
+  const error = "e".repeat(Limits.INSPECTOR_BODY_PREVIEW_CHARS - 2) + "🌍tail";
+  const raw = record(input, error), projected = projectRunControl(raw);
+  assert.equal(projected.error, "e".repeat(Limits.INSPECTOR_BODY_PREVIEW_CHARS - 2) + "…");
+  assert.deepEqual(projected.input, { preview: '{"note":"' + "x".repeat(269) + "…", truncated: true });
+  assert.ok(JSON.stringify(projected.input).length <= Limits.INSPECTOR_BODY_PREVIEW_CHARS);
+  assert.ok(Buffer.byteLength(JSON.stringify(input)) <= Limits.CONTROL_INPUT_MAX_BYTES);
+  assert.equal(raw.error, error);
+  assert.equal(raw.input, input);
 });

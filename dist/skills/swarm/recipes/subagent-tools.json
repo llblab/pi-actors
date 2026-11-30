@@ -8,8 +8,9 @@
     "output_format:string"
   ],
   "defaults": {
-    "thinking": "off",
-    "output_format": "Concise Markdown with assumptions and next actions."
+    "thinking": "{current_thinking}",
+    "output_format": "Concise Markdown with assumptions and next actions.",
+    "model": "{current_model}"
   },
   "template": "pi -p --model {model} --thinking {thinking} --tools {tools} {prompt}. Output format: {output_format}"
 }

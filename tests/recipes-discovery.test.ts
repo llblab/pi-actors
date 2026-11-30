@@ -4,13 +4,12 @@
  */
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createRecipeIntegrityManifest, discoverRecipeSources, discoverRecipes, getShadowedLaunchDiagnostic, hasBroadWindowsWriteAcl, inventoryRetainedRecipes, listDraftRecipes, summarizeDiscovery, toRegisteredTool } from "../lib/recipes-discovery.ts";
+import { discoverRecipeSources, hasBroadWindowsWriteAcl, toRegisteredTool } from "../lib/recipes-discovery.ts";
 
 async function writeRecipe(root: string, name: string, body: Record<string, unknown>) {
   await writeFile(join(root, `${name}.json`), JSON.stringify(body));
@@ -75,28 +74,6 @@ test("Windows ACL parser flags broad write access without POSIX mode bits", () =
     true,
   );
 });
-
-test("Recipe discovery exposes an integrity manifest", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-discovery-"));
-  try {
-    const body = JSON.stringify({ description: "Manifest", template: "echo manifest" });
-    await writeFile(join(root, "manifest.json"), body);
-    const result = discoverRecipeSources([{ root, defaultTool: true }]);
-    const manifest = createRecipeIntegrityManifest(result);
-    assert.equal(manifest.length, 1);
-    assert.equal(manifest[0].id, "manifest");
-    assert.equal(manifest[0].size, Buffer.byteLength(body));
-    assert.equal(
-      manifest[0].sha256,
-      createHash("sha256").update(body).digest("hex"),
-    );
-    const summary = summarizeDiscovery(result);
-    assert.deepEqual(summary.integrity_manifest, manifest);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 test("Recipe discovery preserves Recipe arg declaration defaults for tool schemas", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-discovery-args-"));
   try {
@@ -125,9 +102,9 @@ test("Recipe discovery exposes user recipe roots as tools by location", async ()
       description: "Tool exposure comes from location",
       template: "echo recipe-only",
     });
-    const result = discoverRecipeSources([{ root, defaultTool: true, mutableUsage: true }]);
+    const result = discoverRecipeSources([{ root, defaultTool: true, userRegistry: true }]);
     assert.equal(result.active.get("default-tool")?.tool, true);
-    assert.equal(result.active.get("default-tool")?.mutableUsage, true);
+    assert.equal(result.active.get("default-tool")?.userRegistry, true);
     assert.equal(result.active.get("location-tool")?.tool, true);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -200,7 +177,7 @@ test("Recipe discovery invalid high-priority recipe blocks lower fallback", asyn
       description: "Packaged repo health",
       template: "echo low",
     });
-    const result = discoverRecipes([high, low]);
+    const result = discoverRecipeSources([{ root: high }, { root: low }]);
     const active = result.active.get("repo-health")!;
     assert.equal(active.invalid, true);
     assert.equal(active.tool, false);
@@ -255,7 +232,7 @@ test("Recipe discovery priority models user recipes over ad hoc files over packa
       template: "echo agent",
     });
     const result = discoverRecipeSources([
-      { root: agentRecipes, defaultTool: true, mutableUsage: true },
+      { root: agentRecipes, defaultTool: true, userRegistry: true },
       { file: adHocFile },
       { root: packagedRoot },
     ]);
@@ -268,243 +245,6 @@ test("Recipe discovery priority models user recipes over ad hoc files over packa
     await rm(packagedRoot, { recursive: true, force: true });
   }
 });
-
-test("Recipe discovery summary exposes structured diagnostics", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-discovery-diagnostics-"));
-  try {
-    await writeFile(join(root, "broken.json"), "{ nope");
-    const result = discoverRecipeSources([{ root, defaultTool: true }]);
-    const summary = summarizeDiscovery(result);
-    const details = summary.diagnostic_details as Array<Record<string, unknown>>;
-    assert.ok(details.length > 0);
-    assert.equal(details.some((item) => item.severity === "error"), true);
-    assert.equal(details.some((item) => String(item.path).endsWith("broken.json")), true);
-    assert.equal(details.every((item) => typeof item.action === "string"), true);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Recipe discovery summary exposes active shadowed invalid and disabled entries", async () => {
-  const high = await mkdtemp(join(tmpdir(), "pi-actors-discovery-high-"));
-  const low = await mkdtemp(join(tmpdir(), "pi-actors-discovery-low-"));
-  try {
-    await writeFile(join(high, "broken.json"), JSON.stringify({}));
-    await writeRecipe(high, "disabled-one", {
-      disabled: true,
-      template: "echo disabled",
-    });
-    await writeRecipe(high, "same-name", {
-      description: "High",
-      template: "echo high",
-      usage: { calls: 2, last_called: "2026-01-03T03:04:05.000Z" },
-    });
-    await writeRecipe(low, "same-name", {
-      description: "Low",
-      template: "echo low",
-    });
-    const summary = summarizeDiscovery(
-      discoverRecipeSources([{ root: high, defaultTool: true }, { root: low }]),
-    );
-    assert.equal((summary.active as Array<{ id: string }>).length, 3);
-    assert.deepEqual(
-      (summary.active as Array<{ id: string; usage?: { calls?: number } }>).find(
-        (entry) => entry.id === "same-name",
-      )?.usage,
-      { calls: 2, last_called: "2026-01-03T03:04:05.000Z" },
-    );
-    assert.deepEqual(
-      (summary.shadowed as Array<{ id: string }>).map((entry) => entry.id),
-      ["same-name"],
-    );
-    assert.deepEqual(
-      (summary.invalid as Array<{ id: string }>).map((entry) => entry.id),
-      ["broken"],
-    );
-    assert.deepEqual(
-      (summary.disabled as Array<{ id: string }>).map((entry) => entry.id),
-      ["disabled-one"],
-    );
-    assert.deepEqual(
-      (summary.recommendations as Array<{ id: string }>).map((entry) => entry.id),
-      ["broken", "disabled-one", "same-name", "same-name"],
-    );
-  } finally {
-    await rm(high, { recursive: true, force: true });
-    await rm(low, { recursive: true, force: true });
-  }
-});
-
-test("Recipe discovery summary exposes prioritized doctor remediations", async () => {
-  const high = await mkdtemp(join(tmpdir(), "pi-actors-discovery-doctor-high-"));
-  const low = await mkdtemp(join(tmpdir(), "pi-actors-discovery-doctor-low-"));
-  try {
-    await writeFile(join(high, "broken.json"), "{ nope");
-    await writeRecipe(low, "broken", {
-      description: "Fallback",
-      template: "echo fallback",
-    });
-    await writeRecipe(high, "disabled-one", {
-      disabled: true,
-      template: "echo disabled",
-    });
-    await writeRecipe(low, "disabled-one", {
-      template: "echo fallback disabled",
-    });
-    await writeRecipe(high, "shell-risk", {
-      template: "bash -c 'echo risky'",
-    });
-    await writeRecipe(high, "async-worker", {
-      async: true,
-      template: "sleep 1",
-    });
-    const summary = summarizeDiscovery(
-      discoverRecipeSources([{ root: high, defaultTool: true }, { root: low }]),
-    );
-    const remediations = summary.remediations as Array<Record<string, unknown>>;
-    assert.deepEqual(
-      remediations.map((item) => item.kind),
-      ["blocking_invalid", "blocking_disabled", "risky_shell_boundary", "shadowed", "shadowed"],
-    );
-    assert.deepEqual(
-      (remediations.find((item) => item.id === "shell-risk")?.risk_labels as string[]),
-      ["risk.shell", "risk.eval"],
-    );
-    assert.equal(
-      (summary.active as Array<{ id: string; risk_labels?: string[] }>).find(
-        (entry) => entry.id === "async-worker",
-      )?.risk_labels?.includes("risk.long_running"),
-      true,
-    );
-    assert.equal(
-      (summary.risk_summary as Array<{ label: string; count: number }>).some(
-        (entry) => entry.label === "risk.long_running" && entry.count === 1,
-      ),
-      true,
-    );
-    assert.deepEqual(summary.top_action, remediations[0]);
-    assert.equal(remediations[0].id, "broken");
-    assert.equal(
-      String(remediations[0].blocked_fallback).endsWith("broken.json"),
-      true,
-    );
-  } finally {
-    await rm(high, { recursive: true, force: true });
-    await rm(low, { recursive: true, force: true });
-  }
-});
-
-test("Recipe discovery exposes quiet launch diagnostics only for broken shadowing", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
-  try {
-    const high = join(root, "user");
-    const low = join(root, "packaged");
-    await mkdir(high, { recursive: true });
-    await mkdir(low, { recursive: true });
-    await writeRecipe(low, "worker", {
-      template: "echo packaged",
-    });
-    await writeRecipe(high, "worker", {
-      template: "echo user override",
-    });
-    let result = discoverRecipeSources([
-      { root: high, defaultTool: true },
-      { root: low, defaultTool: false },
-    ]);
-    assert.equal(getShadowedLaunchDiagnostic(result, "worker"), undefined);
-    await writeRecipe(high, "worker", {
-      disabled: true,
-      template: "echo disabled override",
-    });
-    result = discoverRecipeSources([
-      { root: high, defaultTool: true },
-      { root: low, defaultTool: false },
-    ]);
-    assert.deepEqual(getShadowedLaunchDiagnostic(result, "worker"), {
-      active_path: join(high, "worker.json"),
-      blocked_fallback: join(low, "worker.json"),
-      hint: "inspect_recipes_doctor",
-      reason: "shadowed_disabled",
-    });
-    await writeFile(join(high, "worker.json"), "{ bad json", "utf8");
-    result = discoverRecipeSources([
-      { root: high, defaultTool: true },
-      { root: low, defaultTool: false },
-    ]);
-    assert.deepEqual(getShadowedLaunchDiagnostic(result, "worker"), {
-      active_path: join(high, "worker.json"),
-      blocked_fallback: join(low, "worker.json"),
-      hint: "inspect_recipes_doctor",
-      reason: "shadowed_invalid",
-    });
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Retained inventory distinguishes execution and validity without exposing tools or mutating files", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-retained-inventory-"));
-  const library = join(root, "library");
-  try {
-    assert.deepEqual(inventoryRetainedRecipes(root), { recipes: [], diagnostics: [] });
-    assert.deepEqual(await readdir(root), []);
-    await mkdir(library);
-    await writeRecipe(root, "sync", { template: "echo exposed" });
-    const definitions = {
-      sync: { async: false, template: "echo retained" },
-      async: { async: true, template: "echo detached" },
-      disabled: { disabled: true, template: "echo disabled" },
-      broken: { description: "Missing template" },
-    };
-    for (const [name, recipe] of Object.entries(definitions)) await writeRecipe(library, name, recipe);
-    const before = await Promise.all(Object.keys(definitions).map(name => readFile(join(library, name + ".json"), "utf8")));
-    const inventory = inventoryRetainedRecipes(root);
-    assert.equal(inventory.recipes.length, 4);
-    for (const row of inventory.recipes) {
-      assert.equal(row.tool, false);
-      assert.equal(row.source_kind, "user_retained_recipe");
-      assert.equal(Object.hasOwn(row, "callable_now"), false);
-      assert.equal(Object.hasOwn(row, "reviewed"), false);
-      assert.equal(row.path, join(library, String(row.id) + ".json"));
-    }
-    const rows = new Map(inventory.recipes.map(row => [row.id, row]));
-    assert.equal(rows.get("sync")?.async, false);
-    assert.equal(rows.get("async")?.async, true);
-    assert.equal(rows.get("disabled")?.disabled, true);
-    assert.equal(rows.get("broken")?.invalid, true);
-    assert.equal(Object.hasOwn(rows.get("broken")!, "async"), false);
-    assert.ok(inventory.diagnostics.length > 0);
-    const tools = discoverRecipeSources([{ root, defaultTool: true }]);
-    assert.deepEqual([...tools.active.keys()], ["sync"]);
-    assert.equal(toRegisteredTool(tools.active.get("sync")!)?.name, "sync");
-    assert.deepEqual(await Promise.all(Object.keys(definitions).map(name => readFile(join(library, name + ".json"), "utf8"))), before);
-    assert.deepEqual((await readdir(root)).sort(), ["library", "sync.json"]);
-    assert.deepEqual((await readdir(library)).sort(), Object.keys(definitions).map(name => name + ".json").sort());
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Recipe discovery lists draft recipes outside the active tool root", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-drafts-"));
-  try {
-    await writeRecipe(root, "draft", {
-      description: "Draft capability",
-      template: "echo draft",
-    });
-    const [draft] = listDraftRecipes(root);
-    assert.equal(draft.description, "Draft capability");
-    assert.equal(draft.id, "draft");
-    assert.equal(draft.path, join(root, "draft.json"));
-    assert.equal(draft.valid, true);
-    assert.equal(draft.template_preview, "echo draft");
-    assert.equal(typeof draft.sha256, "string");
-    assert.equal(typeof draft.created_at, "string");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 test("Recipe discovery disabled recipe blocks lower fallback", async () => {
   const high = await mkdtemp(join(tmpdir(), "pi-actors-discovery-high-"));
   const low = await mkdtemp(join(tmpdir(), "pi-actors-discovery-low-"));
@@ -518,7 +258,7 @@ test("Recipe discovery disabled recipe blocks lower fallback", async () => {
       description: "Packaged repo health",
       template: "echo low",
     });
-    const result = discoverRecipes([high, low]);
+    const result = discoverRecipeSources([{ root: high }, { root: low }]);
     const active = result.active.get("repo-health")!;
     assert.equal(active.disabled, true);
     assert.equal(active.tool, false);

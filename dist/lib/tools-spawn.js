@@ -3,63 +3,93 @@
  * Zones: actor launch, draft recipe capture, launch diagnostics
  * Owns the public spawn execution path for run-backed actors
  */
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import * as AsyncRuns from "./async-runs.js";
-import { withFileMutationLock } from "./file-state.js";
+import { withFileMutationLock, writeTextAtomic } from "./file-state.js";
 import * as Limits from "./limits.js";
 import * as ModelContext from "./model-context.js";
 import * as Paths from "./paths.js";
-import * as RecipesUsage from "./recipes-usage.js";
+import { MAX_RECIPE_FILE_BYTES } from "./recipes-references.js";
 import * as Schema from "./schema.js";
+import { observeOptionalStateJson } from "./state-readers.js";
 import * as ToolsResponse from "./tools-response.js";
-import { readRunFileNavigationForContext } from "./tools-access.js";
+import { forwardToolRunRequest, launchToolRun, readRunFileNavigationForContext } from "./tools-access.js";
 const asRecord = ToolsResponse.asRecord;
 const spawnMetadataText = ToolsResponse.spawnMetadataText;
-function getRunOwnerId(ctx) {
-    return ctx.sessionManager?.getSessionId?.();
-}
-function draftRecipeStem(run) {
-    return run.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "spawn";
-}
-/** Run names repeat across sessions, so a draft takes the first free `<run>[-N].json`; it never replaces another draft. */
+/** Automatic Run names repeat across sessions; keep their drafts separate. */
 const MAX_DRAFT_NAME_ATTEMPTS = 1_000;
 function draftRecipeDefaults(values) {
     const ignored = new Set(["run_id", "state_dir", "trace_file"]);
     const defaults = Object.fromEntries(Object.entries(values).filter(([key]) => !ignored.has(key)));
     return Object.keys(defaults).length > 0 ? defaults : undefined;
 }
-function writeSpawnDraftRecipe(input, meta) {
+/** The caller holds the draft-directory lock for filename selection. */
+function replaceNamedDraft(root, file, recipe) {
+    return withFileMutationLock(file, () => {
+        const parent = lstatSync(root, { bigint: true });
+        if (!parent.isDirectory() || parent.ino === 0n)
+            throw new Error("Draft directory identity is unavailable.");
+        const parentUnchanged = () => {
+            const current = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+            return current?.isDirectory() === true && current.dev === parent.dev &&
+                current.ino === parent.ino && current.birthtimeNs === parent.birthtimeNs;
+        };
+        const original = (() => {
+            try {
+                return observeOptionalStateJson(file, MAX_RECIPE_FILE_BYTES);
+            }
+            catch (cause) {
+                throw new Error("Cannot replace a draft unless it is a readable, regular, unaliased Recipe file.", { cause });
+            }
+        })();
+        // Older spelling and numeric suffixes can make this pathname a different Run's draft.
+        // The exact recorded name also refuses differently-cased aliases on insensitive filesystems.
+        if (original.state === "observed" && asRecord(original.value).description !== recipe.description)
+            throw new Error("Draft does not record the same Run name. Choose another explicit Run name or preserve the existing draft separately.");
+        writeTextAtomic(file, `${JSON.stringify(recipe, null, 2)}\n`, {
+            createParent: false, exclusive: original.state === "absent", retryReplacement: false,
+            stagingParentUnchanged: parentUnchanged, onBeforeReplace() {
+                if (!parentUnchanged())
+                    throw new Error("Draft directory changed before publication.");
+                if (!original.unchanged())
+                    throw new Error("Draft changed before publication.");
+            },
+        });
+        return file;
+    });
+}
+/** An inline template is saved as a draft Recipe; a named Recipe already has its own file. */
+function spawnDraftCapture(input, replace) {
     if (process.env.NODE_TEST_CONTEXT &&
         process.env.PI_ACTORS_ENABLE_SPAWN_DRAFTS_IN_TEST !== "1")
         return undefined;
     if (input.template === undefined ||
-        input.file !== undefined ||
         input.recipe !== undefined)
         return undefined;
-    const root = Paths.getRecipeDraftRoot();
-    mkdirSync(root, { recursive: true });
-    const stem = draftRecipeStem(String(meta.run));
-    const defaults = draftRecipeDefaults(meta.values);
-    const recipe = {
-        async: true,
-        description: `Draft recipe captured from spawn run ${String(meta.run)}`,
-        ...(meta.artifacts ? { artifacts: meta.artifacts } : {}),
-        ...(defaults ? { defaults } : {}),
-        template: input.template,
+    return ({ run, values, artifacts }) => {
+        const root = Paths.getRecipeDraftRoot();
+        mkdirSync(root, { recursive: true });
+        const defaults = draftRecipeDefaults(values);
+        const recipe = {
+            async: true,
+            description: `Draft recipe captured from spawn run ${run}`,
+            ...(artifacts ? { artifacts } : {}),
+            ...(defaults ? { defaults } : {}),
+            template: input.template,
+        };
+        return withFileMutationLock(root, () => {
+            if (replace)
+                return replaceNamedDraft(root, join(root, `${run}.json`), recipe);
+            for (let attempt = 1; attempt <= MAX_DRAFT_NAME_ATTEMPTS; attempt += 1) {
+                const candidate = join(root, `${run}${attempt === 1 ? "" : `-${attempt}`}.json`);
+                if (existsSync(candidate))
+                    continue;
+                withFileMutationLock(candidate, () => writeFileSync(candidate, `${JSON.stringify(recipe, null, 2)}\n`, { flag: "wx" }));
+                return candidate;
+            }
+            throw new Error(`Draft recipe names for ${run} are exhausted; prune unused drafts.`);
+        });
     };
-    const path = withFileMutationLock(root, () => {
-        for (let attempt = 1; attempt <= MAX_DRAFT_NAME_ATTEMPTS; attempt += 1) {
-            const candidate = join(root, `${stem}${attempt === 1 ? "" : `-${attempt}`}.json`);
-            if (existsSync(candidate))
-                continue;
-            withFileMutationLock(candidate, () => writeFileSync(candidate, `${JSON.stringify(recipe, null, 2)}\n`, { flag: "wx" }));
-            return candidate;
-        }
-        throw new Error(`Draft recipe names for ${stem} are exhausted; prune unused drafts.`);
-    });
-    RecipesUsage.recordRecipeLaunch(path, new Date(), "spawn", Paths.getRecipeRoot());
-    return path;
 }
 /** Compiler-owned pre-launch diagnostics only; selected caller values are not admitted Run ids. */
 function spawnGuardText(kind, value) {
@@ -101,14 +131,13 @@ function runIdFromTarget(target) {
 }
 export function createSpawnToolDefinition() {
     return {
-        name: "actors_run_spawn",
+        name: "actors_spawn",
         label: "Spawn",
         description: "Create one controllable Run from a Recipe file or inline command template.",
         parameters: Schema.objectSchema({
             artifacts: Schema.looseObjectSchema("Optional named artifact paths for the spawned Run."),
             as: Schema.stringSchema("Optional Run identity in exact run:<id> form."),
-            file: Schema.stringSchema("Optional Recipe reference as <skill>/<recipe> or an explicit .json/.md file path."),
-            recipe: Schema.stringSchema("Alias for file."),
+            recipe: Schema.stringSchema("Recipe as <skill>/<recipe> or an explicit .json/.md path. Give this or template."),
             template: Schema.unionSchema([
                 Schema.stringSchema("Inline command template string"),
                 Schema.arraySchema("Inline command-template sequence or parallel tree"),
@@ -124,16 +153,12 @@ export function createSpawnToolDefinition() {
                 throw new Error(spawnGuardText("state_dir"));
             }
             const runId = runIdFromTarget(typeof input.as === "string" ? input.as : undefined);
-            const recipe = typeof input.file === "string"
-                ? input.file
-                : typeof input.recipe === "string"
-                    ? input.recipe
-                    : undefined;
-            const meta = AsyncRuns.startRun({
+            const recipe = typeof input.recipe === "string" ? input.recipe : undefined;
+            const startParams = {
                 file: recipe,
                 launch_source: "spawn",
                 launch_correlation: { tool_call_id: toolCallId },
-                ownerId: getRunOwnerId(ctx),
+                ownerId: ctx.sessionManager?.getSessionId?.(),
                 ...(input.transport_context
                     ? { transport_context: asRecord(input.transport_context) } : {}),
                 run_id: runId,
@@ -150,13 +175,15 @@ export function createSpawnToolDefinition() {
                         artifacts: input.artifacts,
                     }
                     : {}),
-            }, ctx.cwd, { skillContext: ctx.recipeResolutionContext?.activeSkills, onSupervisionClockCaptured: ctx.onSupervisionClockCaptured });
-            const draftRecipe = writeSpawnDraftRecipe(input, meta);
+            };
+            const forwarded = forwardToolRunRequest(startParams, ctx);
+            if (forwarded)
+                return ToolsResponse.nestedLaunchResult(forwarded);
+            const meta = launchToolRun(startParams, ctx, spawnDraftCapture(input, runId !== undefined));
             const nextActions = ToolsResponse.runNextActions(meta.run);
             const details = {
                 ...meta,
                 file_navigation: readRunFileNavigationForContext(meta, ctx),
-                ...(draftRecipe ? { draft_recipe: draftRecipe } : {}),
                 next_actions: nextActions,
             };
             return {

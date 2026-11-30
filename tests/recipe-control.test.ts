@@ -35,12 +35,7 @@ test("Recipe Control contracts reject malformed and duplicate actions", () => {
 });
 
 test("Recipe Control contracts reject runtime-owned Run actions", () => {
-  for (const action of ["kill", "archive", "prune"]) {
-    assert.throws(
-      () => normalizeRecipeControl([action]),
-      new RegExp(`runtime-reserved.*${action}`),
-    );
-  }
+  assert.throws(() => normalizeRecipeControl(["kill"]), /runtime-reserved.*kill/);
 });
 
 test("Recipe mailbox receives an exact breaking-migration error", () => {

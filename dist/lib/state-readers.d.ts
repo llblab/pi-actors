@@ -20,9 +20,29 @@ export interface JsonlReadResult<T> {
 export interface JsonlReadOptions {
     maxBytes?: number;
 }
+/** A bounded leaf observation, not its owner or parents. */
+export declare function observeStateJson(path: string, maxBytes: number, options?: {
+    requireSingleLink?: true;
+}): Readonly<{
+    value: unknown;
+    unchanged(): boolean;
+}>;
+type OptionalStateObservation<T> = Readonly<({
+    state: "absent";
+} | {
+    state: "observed";
+    value: T;
+    bytes: number;
+}) & {
+    unchanged(): boolean;
+}>;
+/** Checked single-link observation, including first-lstat absence. Caller owns parent/lifetime fences. */
+export declare function observeOptionalStateJson(path: string, maxBytes: number): OptionalStateObservation<unknown>;
+/** Same leaf contract as JSON; malformed lines remain explicit selected diagnostics. */
+export declare function observeOptionalStateJsonl(path: string, maxBytes: number): OptionalStateObservation<JsonlReadResult<unknown>>;
 export declare function readJsonFileResilient<T>(path: string, fallback: T, options?: {
     maxBytes?: number;
     strictUtf8?: boolean;
 }): JsonReadResult<T>;
 export declare function readJsonlFileResilient<T>(path: string, options?: JsonlReadOptions): JsonlReadResult<T>;
-export declare function formatStateReadDiagnostics(diagnostics: StateReadDiagnostic[], limit?: number): string[];
+export {};

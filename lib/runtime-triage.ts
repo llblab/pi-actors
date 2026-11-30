@@ -47,32 +47,34 @@ function diagnostic(
   return { diagnostic: { reason, run } };
 }
 
+function selectRuntimeControlFields(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "invalid_record" as const;
+  const record = value as Record<string, unknown>;
+  const status = record.status as RunControlStatus;
+  const recordClass = classifyRunControlRecord(record);
+  if (!recordClass) return "invalid_status" as const;
+  if (typeof record.id !== "string" || !record.id) return "invalid_control_id" as const;
+  if (typeof record.action !== "string" || !record.action) return "invalid_action" as const;
+  if (typeof record.run_instance_id !== "string" || !record.run_instance_id) return "invalid_generation" as const;
+  const timestamp = runControlStatusTimestamp(record, status);
+  const timestampMs = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
+  return Number.isFinite(timestampMs) ? { record, recordClass, status, timestampMs } : "invalid_status_timestamp" as const;
+}
+
+/** Recorded-row validation only; no assumed Run status, clock sample or staleness. */
+export function runtimeControlRecordDiagnostic(value: unknown): RuntimeControlDiagnostic["reason"] | undefined {
+  const fields = selectRuntimeControlFields(value);
+  return typeof fields === "string" ? fields : undefined;
+}
+
 export function classifyRuntimeControl(
   run: RuntimeTriageRun,
   value: unknown,
   nowMs: number,
 ): RuntimeControlClassification {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return diagnostic(run.run, "invalid_record");
-  }
-  const record = value as Record<string, unknown>;
-  const status = record.status as RunControlStatus;
-  const recordClass = classifyRunControlRecord(record);
-  if (!recordClass) return diagnostic(run.run, "invalid_status");
-  if (typeof record.id !== "string" || !record.id) {
-    return diagnostic(run.run, "invalid_control_id");
-  }
-  if (typeof record.action !== "string" || !record.action) {
-    return diagnostic(run.run, "invalid_action");
-  }
-  if (typeof record.run_instance_id !== "string" || !record.run_instance_id) {
-    return diagnostic(run.run, "invalid_generation");
-  }
-  const timestamp = runControlStatusTimestamp(record, status);
-  const timestampMs = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
-  if (!Number.isFinite(timestampMs)) {
-    return diagnostic(run.run, "invalid_status_timestamp");
-  }
+  const checked = selectRuntimeControlFields(value);
+  if (typeof checked === "string") return diagnostic(run.run, checked);
+  const { record, recordClass, status, timestampMs } = checked;
   if (recordClass === "terminal") return {};
   const ageMs = Math.max(0, Math.floor(nowMs - timestampMs));
   const staleReason: RuntimePendingControl["reason"] | undefined =

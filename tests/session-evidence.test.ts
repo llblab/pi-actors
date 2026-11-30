@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import * as SessionEvidence from "../lib/session-evidence.ts";
+import { SESSION_EVIDENCE_MAX_BYTES, SESSION_EVIDENCE_MAX_TURNS } from "../lib/limits.ts";
 
 import {
   inspectBoundedActiveSessionEntries,
-  readSessionEvidence,
   redactSessionEvidenceValue,
 } from "../lib/session-evidence.ts";
 
@@ -15,150 +12,145 @@ function entry(value: unknown): string {
   return JSON.stringify(value);
 }
 
-test("Session chronology retains only bounded metadata before the visible turn tail", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-session-chronology-"));
-  const file = join(root, "session.jsonl");
-  const source = (count: number, sessionId = "session", privateId = false, validTime = true) => [
-    entry({ type: "session", version: 3, id: sessionId }),
-    ...Array.from({ length: count }, (_, index) => entry({ type: "message", id: privateId ? "token=HIDDEN" : `entry-${index}`,
-      parentId: index ? `entry-${index - 1}` : null, timestamp: validTime ? new Date(index).toISOString() : "unknown",
-      message: { role: "assistant", content: "BODY_CANARY_NEVER_IN_METADATA" } }))
-  ].join("\n") + "\n";
-  try {
-    await writeFile(file, source(101));
-    const evidence = readSessionEvidence(file);
-    const frame = evidence[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY];
-    assert.ok(frame);
-    assert.equal(frame.state, "available");
-    assert.equal(frame.basis, "recorded_branch_metadata");
-    assert.equal(frame.entries.length, 101);
-    assert.equal(evidence.turns.length, 100);
-    assert.equal(evidence.turns[0].index, 2);
-    assert.equal(frame.entries[0].ordinal, 1);
-    assert.equal(frame.entries[100].ordinal, 101);
-    assert.equal(frame.entries[1].identity, evidence.turns[0][SessionEvidence.SESSION_TURN_IDENTITY]);
-    assert.doesNotMatch(JSON.stringify(frame), /BODY_CANARY|assistantText|userText|thinking|toolCalls|usage/);
-    assert.doesNotMatch(JSON.stringify(evidence), /recorded_branch_metadata/);
-    assert.equal(Object.getOwnPropertyDescriptor(evidence, SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY)?.enumerable, false);
-    assert.ok(Object.isFrozen(frame) && Object.isFrozen(frame.entries) && Object.isFrozen(frame.entries[0]));
-    assert.equal(readSessionEvidence(file, { maxTurns: 1 })[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY]?.entries.length, 101);
-    for (const [text, reason] of [[source(1, "session", true), "identity_unavailable"], [source(1, "session", false, false), "timestamp_unavailable"],
-      [source(1100, "s".repeat(4000)), "metadata_too_large"], [source(520, "🌍".repeat(2000)), "metadata_too_large"],
-      ["malformed JSON\n", "source_unavailable"]] as const) {
-      await writeFile(file, text);
-      const result = readSessionEvidence(file);
-      const unavailable = result[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY]!;
-      assert.equal(unavailable.state, "unavailable");
-      if (unavailable.state === "unavailable") assert.equal(unavailable.reason, reason);
-      assert.deepEqual(unavailable.entries, []);
-      if (reason === "metadata_too_large") assert.equal(result.turns.length, 100, "Metadata budget is not a body/work quota");
+test("Recorded agent anchors require the actual v3 branch and exact safe identity and time", () => {
+  const at = "2026-02-01T00:00:00.000Z";
+  const header = { type: "session", version: 3, id: "native-session" };
+  const message = (id: string, parentId: string | null, role = "assistant", timestamp = at) =>
+    ({ type: "message", id, parentId, timestamp, message: { role, content: "private-body" } });
+  const abandoned = message("unselected", "missing-on-abandoned-branch");
+  const exact = message("assistant", "user"), secret = message("private-id", "assistant");
+  const rows = [header, abandoned, message("user", null, "user"), exact, secret, message("bad-time", "private-id", "assistant", "unknown"),
+    message("pending-user", "bad-time", "user")];
+  const encode = (data: unknown[]) => data.map(entry).join("\n") + "\n";
+  const projected = SessionEvidence.projectRecordedAgentMetadata(encode(rows), value => !JSON.stringify(value).includes("private-id"));
+  assert.deepEqual(projected, { assistantTurns: 3, turns: [{ ordinal: 1, timestamp: at,
+    identity: { basis: "entry", sessionId: "native-session", entryId: "assistant", role: "assistant" } }] });
+  assert.deepEqual(projected?.[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY], {
+    state: "unavailable", basis: "recorded_branch_metadata", reason: "identity_unavailable", entries: [],
+  });
+  for (const invalid of [[...rows, exact], [header, message("broken", "missing")], [{ ...header, version: 2 }, exact], [header, null],
+    [exact], [header, header, exact], [header, message("", null)], [header, { ...exact, id: undefined }],
+    [header, message("cycle-a", "cycle-b"), message("cycle-b", "cycle-a")]]) {
+    assert.equal(SessionEvidence.projectRecordedAgentMetadata(encode(invalid), () => true), undefined);
+  }
+  assert.equal(SessionEvidence.projectRecordedAgentMetadata("malformed JSON\n" + encode(rows), () => true), undefined);
+  const pending = SessionEvidence.projectRecordedAgentMetadata(encode([header, message("user", null, "user")]), () => true);
+  assert.deepEqual(pending, { assistantTurns: 0, turns: [] });
+  const badTime = SessionEvidence.projectRecordedAgentMetadata(encode([header, message("bad", null, "assistant", "unknown")]), () => true);
+  assert.deepEqual(badTime?.[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY], {
+    state: "unavailable", basis: "recorded_branch_metadata", reason: "timestamp_unavailable", entries: [],
+  });
+  assert.deepEqual(badTime, { assistantTurns: 1, turns: [] });
+  for (const hidden of ["hidden-key", "hidden-key".repeat(500)]) {
+    const policy = (value: object) => !JSON.stringify(value).includes("hidden-key");
+    for (const input of [[{ ...header, id: hidden }, message("a", null)], [header, message(hidden, null)]]) {
+      const selected = SessionEvidence.projectRecordedAgentMetadata(encode(input), policy);
+      assert.deepEqual(selected?.turns ?? [], [], "Unadmitted native keys do not become displayed digests");
+      assert.doesNotMatch(JSON.stringify(selected) ?? "", /hidden-key/);
     }
-  } finally { await rm(root, { force: true, recursive: true }); }
-});
-
-test("session evidence follows the latest active branch and correlates tools", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-session-evidence-"));
-  const file = join(root, "session.jsonl");
-  try {
-    await writeFile(
-      file,
-      [
-        entry({ type: "session", version: 3, id: "session", cwd: "/repo" }),
-        entry({ type: "message", id: "u1", parentId: null, timestamp: "1", message: { role: "user", content: "review" } }),
-        entry({ type: "message", id: "old", parentId: "u1", timestamp: "2", message: { role: "assistant", content: [{ type: "text", text: "discarded branch" }] } }),
-        entry({ type: "message", id: "old-user", parentId: "old", timestamp: "3", message: { role: "user", content: "discarded" } }),
-        entry({
-          type: "message",
-          id: "a1",
-          parentId: "u1",
-          timestamp: "4",
-          message: {
-            role: "assistant",
-            provider: "test",
-            model: "model",
-            stopReason: "toolUse",
-            usage: { totalTokens: 12 },
-            content: [
-              { type: "thinking", thinking: "host-visible thought" },
-              { type: "text", text: "checking" },
-              { type: "toolCall", id: "call-a", name: "read", arguments: { path: "a", token: "hide" } },
-              { type: "toolCall", id: "call-b", name: "bash", arguments: { command: "echo ok" } },
-            ],
-          },
-        }),
-        entry({ type: "message", id: "r-b", parentId: "a1", timestamp: "5", message: { role: "toolResult", toolCallId: "call-b", toolName: "bash", content: [{ type: "text", text: "b" }], isError: false } }),
-        entry({ type: "message", id: "r-a", parentId: "r-b", timestamp: "6", message: { role: "toolResult", toolCallId: "call-a", toolName: "read", content: [{ type: "text", text: "token=secret-value" }], isError: true } }),
-        entry({ type: "message", id: "orphan", parentId: "r-a", timestamp: "7", message: { role: "toolResult", toolCallId: "missing", toolName: "read", content: [], isError: false } }),
-        "{malformed",
-      ].join("\n"),
-    );
-    const evidence = readSessionEvidence(file);
-    assert.equal(evidence.activeLeafId, "orphan");
-    assert.equal(evidence.totalTurns, 1);
-    assert.equal(evidence.turns[0].userText, "review");
-    assert.equal(evidence.turns[0].assistantText, "checking");
-    assert.equal(evidence.turns[0].thinking, "host-visible thought");
-    assert.equal(evidence.turns[0].provider, "test");
-    assert.equal(evidence.turns[0].model, "model");
-    assert.equal(evidence.turns[0].toolCalls[0].name, "read");
-    assert.deepEqual(evidence.turns[0].toolCalls[0].arguments, {
-      path: "a",
-      token: "[REDACTED]",
-    });
-    assert.deepEqual(evidence.turns[0].toolCalls[0].result, [
-      { type: "text", text: "token=[REDACTED]" },
-    ]);
-    assert.equal(evidence.turns[0].toolCalls[0].resultError, true);
-    assert.equal(evidence.turns[0].toolCalls[1].resultError, false);
-    assert.equal(evidence.turns[0].unmatchedToolResults, 1);
-    assert.equal(evidence.diagnostics.length, 1);
-    assert.doesNotMatch(JSON.stringify(evidence), /discarded branch/);
-  } finally {
-    await rm(root, { recursive: true, force: true });
   }
 });
 
-test("session evidence remains bounded and reports incomplete parent chains", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-session-bounds-"));
-  const file = join(root, "session.jsonl");
-  try {
-    await writeFile(
-      file,
-      [
-        entry({ type: "session", version: 3, id: "session" }),
-        entry({ type: "message", id: "u1", parentId: "missing", message: { role: "user", content: "first secret=hidden" } }),
-        entry({ type: "message", id: "a1", parentId: "u1", message: { role: "assistant", content: [{ type: "text", text: "123456789" }] } }),
-        entry({ type: "message", id: "u2", parentId: "a1", message: { role: "user", content: "second" } }),
-      ].join("\n"),
-    );
-    const evidence = readSessionEvidence(file, { maxTextChars: 5, maxTurns: 1 });
-    assert.equal(evidence.totalTurns, 2);
-    assert.equal(evidence.truncated, true);
-    assert.equal(evidence.turns.length, 1);
-    assert.equal(evidence.turns[0].index, 2);
-    assert.equal(evidence.turns[0].userText, "seco…");
-    assert.match(evidence.diagnostics[0].message, /missing parent/);
-  } finally {
-    await rm(root, { recursive: true, force: true });
+test("Recorded turn detail selects one assistant branch anchor and correlates only unambiguous tool results", () => {
+  const timestamp = "2026-02-01T00:00:00.000Z", sessionId = "native";
+  const message = (id: string, parentId: string | null, role: string, fields: object = {}) =>
+    ({ type: "message", id, parentId, timestamp, message: { role, ...fields } });
+  const source = [{ type: "session", version: 3, id: sessionId }, message("outside", null, "assistant", { content: "unselected branch text" }),
+    message("user", null, "user", { content: "selected user" }), message("answer", "user", "assistant", { content: [
+      { type: "text", text: "selected assistant" }, { type: "thinking", thinking: "selected deliberation" },
+      { type: "toolCall", id: "ambiguous", name: "local_tool", arguments: { text: "safe" } },
+      { type: "toolCall", id: "dup", name: "local_tool" }, { type: "toolCall", id: "dup", name: "local_tool" },
+    ] }), message("result-1", "answer", "toolResult", { toolCallId: "ambiguous", content: "first rival" }),
+    message("result-2", "result-1", "toolResult", { toolCallId: "ambiguous", content: "second rival" }),
+    message("unmatched", "result-2", "toolResult", { toolCallId: "dup", content: "duplicate body" }),
+    message("following-turn", "unmatched", "assistant", { content: "later text" }),
+    message("late", "following-turn", "toolResult", { toolCallId: "ambiguous", content: "too late" })]
+    .map(entry).join("\n") + "\n";
+  const policy = { metadataUnredacted: () => true, redactText: (text: string) => text, redactData: (value: unknown) => value };
+  const anchor = { ordinal: 1, timestamp, identity: { basis: "entry", role: "assistant", sessionId, entryId: "answer" } } as const;
+  assert.deepEqual(SessionEvidence.projectRecordedAgentTurn(source, anchor, policy), { state: "available", detail: {
+    content_scope: "selected_recorded_turn", privacy_basis: "observed_run_metadata", assistantText: "selected assistant", userText: "selected user",
+    thinking: "selected deliberation", toolCalls: [{ id: "ambiguous", name: "local_tool", arguments: { text: "safe" }, result_state: "ambiguous" }],
+    unmatchedToolResults: 1, omitted_tool_calls: 2,
+  } });
+  for (const changed of [{ ...anchor, ordinal: 2 }, { ...anchor, timestamp: "2026-03-01T00:00:00.000Z" },
+    { ...anchor, identity: { ...anchor.identity, sessionId: "foreign" } }]) {
+    assert.deepEqual(SessionEvidence.projectRecordedAgentTurn(source, changed, policy), { state: "unavailable", reason: "turn_unavailable" });
   }
 });
 
-test("session evidence rejects oversized files before materializing JSONL", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-session-oversized-"));
-  const file = join(root, "session.jsonl");
-  try {
-    await writeFile(
-      file,
-      `${entry({ type: "session", version: 3, id: "session" })}\n${"x".repeat(4_096)}`,
-    );
-    const evidence = readSessionEvidence(file, { maxBytes: 128 });
-    assert.equal(evidence.truncated, true);
-    assert.equal(evidence.totalTurns, 0);
-    assert.deepEqual(evidence.turns, []);
-    assert.match(evidence.diagnostics[0].message, /exceeds bounded read limit/);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+test("Recorded assistant chronology retains safe pre-tail keys under an independent encoded-byte budget", () => {
+  const timestamp = "2026-02-01T00:00:00.000Z", sessionId = "界".repeat(160);
+  const count = 7500, window = SESSION_EVIDENCE_MAX_TURNS + 1;
+  const header = entry({ type: "session", version: 3, id: sessionId });
+  const rows = Array.from({ length: count }, (_, index) => entry({ type: "message", id: `turn-${index}`,
+    parentId: index ? `turn-${index - 1}` : null, timestamp, message: { role: "assistant", content: "unselected message text" } }));
+  const budget = Array.from({ length: count }, (_, index) => Buffer.byteLength(JSON.stringify({ ordinal: index + 1, timestamp,
+    identity: { basis: "entry", sessionId, entryId: `turn-${index}`, role: "assistant" } }))).reduce((sum, size) => sum + size, 0);
+  const input = [header, ...rows].join("\n");
+  assert.ok(Buffer.byteLength(input) < SESSION_EVIDENCE_MAX_BYTES && budget > SESSION_EVIDENCE_MAX_BYTES,
+    "the metadata frame overflows while the decoded input still fits");
+  const selected = SessionEvidence.projectRecordedAgentMetadata([header, ...rows.slice(0, window)].join("\n"), () => true);
+  const admitted = selected?.[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY];
+  assert.equal(selected?.turns.length, SESSION_EVIDENCE_MAX_TURNS);
+  assert.equal(selected?.turns[0].ordinal, 2);
+  assert.equal(admitted?.state, "available");
+  assert.equal(admitted?.entries.length, window);
+  assert.equal(admitted?.entries[0].identity.entryId, "turn-0");
+  assert.ok(Object.isFrozen(admitted) && Object.isFrozen(admitted?.entries) && Object.isFrozen(admitted?.entries[0].identity));
+  assert.equal(admitted?.entries[1].identity, selected?.turns[0].identity);
+  assert.equal(Object.getOwnPropertyDescriptor(selected, SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY)?.enumerable, false);
+  assert.doesNotMatch(JSON.stringify(selected), /turn-0|unselected message text|recorded_branch_metadata/);
+  const privateOlder = SessionEvidence.projectRecordedAgentMetadata([header, ...rows.slice(0, window)].join("\n"),
+    candidate => (candidate as { entryId: string }).entryId !== "turn-0");
+  assert.deepEqual(privateOlder?.turns, selected?.turns, "A private pre-tail key must not affect visible rows");
+  assert.deepEqual(privateOlder?.[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY], {
+    state: "unavailable", basis: "recorded_branch_metadata", reason: "identity_unavailable", entries: [],
+  });
+  const withheld = SessionEvidence.projectRecordedAgentMetadata(input, () => true);
+  assert.equal(withheld?.turns.length, SESSION_EVIDENCE_MAX_TURNS);
+  assert.equal(withheld?.assistantTurns, count);
+  assert.deepEqual(withheld?.[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY], {
+    state: "unavailable", basis: "recorded_branch_metadata", reason: "metadata_too_large", entries: [],
+  });
+});
+
+test("Recorded turn detail follows the last branch and correlates redacted results by call ID", () => {
+  const timestamp = "2026-02-01T00:00:00.000Z", sessionId = "session";
+  const message = (id: string, parentId: string | null, role: string, fields: object) =>
+    ({ type: "message", id, parentId, timestamp, message: { role, ...fields } });
+  const source = [
+    { type: "session", version: 3, id: sessionId, cwd: "/repo" },
+    message("u1", null, "user", { content: "review" }),
+    message("old", "u1", "assistant", { content: "discarded branch" }),
+    message("old-user", "old", "user", { content: "discarded" }),
+    message("a1", "u1", "assistant", {
+      provider: "provider-canary", model: "model-canary", stopReason: "stop-canary", usage: { totalTokens: 12 },
+      content: [
+        { type: "thinking", thinking: "host-visible thought" },
+        { type: "text", text: "checking" },
+        { type: "toolCall", id: "call-a", name: "read", arguments: { path: "a", token: "hide" } },
+        { type: "toolCall", id: "call-b", name: "bash", arguments: { command: "echo ok" } },
+      ],
+    }),
+    message("r-b", "a1", "toolResult", { toolCallId: "call-b", content: [{ type: "text", text: "b" }], isError: false }),
+    message("r-a", "r-b", "toolResult", { toolCallId: "call-a", content: [{ type: "text", text: "token=secret-value" }], isError: true }),
+    message("orphan", "r-a", "toolResult", { toolCallId: "missing", content: [], isError: false }),
+  ].map(entry).join("\n") + "\n";
+  const policy = { metadataUnredacted: () => true, redactText: (text: string) => redactSessionEvidenceValue(text) as string, redactData: redactSessionEvidenceValue };
+  const metadata = SessionEvidence.projectRecordedAgentMetadata(source, policy.metadataUnredacted);
+  assert.equal(metadata?.assistantTurns, 1);
+  assert.equal(metadata?.turns[0].identity.entryId, "a1");
+  const turn = SessionEvidence.projectRecordedAgentTurn(source, metadata!.turns[0], policy);
+  assert.deepEqual(turn, { state: "available", detail: {
+    content_scope: "selected_recorded_turn", privacy_basis: "observed_run_metadata",
+    userText: "review", assistantText: "checking", thinking: "host-visible thought", unmatchedToolResults: 1,
+    toolCalls: [
+      { id: "call-a", name: "read", arguments: { path: "a", token: "[REDACTED]" }, resultError: true, result: [{ type: "text", text: "token=[REDACTED]" }] },
+      { id: "call-b", name: "bash", arguments: { command: "echo ok" }, resultError: false, result: [{ type: "text", text: "b" }] },
+    ],
+  } });
+  assert.equal(SessionEvidence.projectRecordedAgentMetadata(source + "{malformed", policy.metadataUnredacted), undefined);
 });
 
 test("bounded active session evidence distinguishes presence absence and uncertainty", () => {
@@ -212,4 +204,13 @@ test("session evidence redaction handles nested values and circular objects", ()
     serialized: '{"token":"[REDACTED]"}',
     self: "[CIRCULAR]",
   });
+
+  const prefix = '{"note":"' + "x".repeat(13);
+  for (const start of ["x".repeat(prefix.length), prefix]) {
+    const tail = start === prefix ? '"}' : "";
+    const value = start + "🌍tail" + tail;
+    assert.equal(redactSessionEvidenceValue(value, start.length + 2), start + "…");
+    assert.equal(redactSessionEvidenceValue(value, start.length + 3), start + "🌍…");
+    assert.equal(redactSessionEvidenceValue(value, value.length), value);
+  }
 });

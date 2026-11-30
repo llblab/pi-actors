@@ -35,66 +35,6 @@ export interface ParentRunTeardownResult {
   attempts: ParentRunTeardownAttempt[];
 }
 
-export interface ParentRunTeardownSummary extends ParentRunTeardownResult {
-  attemptsOmitted: number;
-  discoveryFailuresOmitted: number;
-  ownerId: string;
-  trigger: string;
-  ts: string;
-  version: 1;
-}
-
-const SUMMARY_ENTRY_LIMIT = 200;
-const SUMMARY_TEXT_LIMIT = 500;
-
-function boundedSummaryText(value: string): string {
-  return value.length > SUMMARY_TEXT_LIMIT
-    ? `${value.slice(0, SUMMARY_TEXT_LIMIT - 1)}…`
-    : value;
-}
-
-export function buildBoundedParentTeardownSummary(
-  result: ParentRunTeardownResult,
-  ownerId: string,
-  trigger: string,
-  ts: string,
-): ParentRunTeardownSummary {
-  const attempts = result.attempts.slice(0, SUMMARY_ENTRY_LIMIT).map((attempt) => ({
-    ownerId: boundedSummaryText(attempt.ownerId),
-    outcome: attempt.outcome,
-    ...(attempt.reason ? { reason: boundedSummaryText(attempt.reason) } : {}),
-    run: boundedSummaryText(attempt.run),
-    ...(attempt.runInstanceId
-      ? { runInstanceId: boundedSummaryText(attempt.runInstanceId) }
-      : {}),
-    stateDir: boundedSummaryText(attempt.stateDir),
-  }));
-  const discoveryFailures = result.discoveryFailures
-    .slice(0, SUMMARY_ENTRY_LIMIT)
-    .map((failure) => ({
-      path: boundedSummaryText(failure.path),
-      reason: boundedSummaryText(failure.reason),
-    }));
-  return {
-    attempted: result.attempted,
-    attempts,
-    attemptsOmitted: Math.max(0, result.attempts.length - attempts.length),
-    discoveryFailed: result.discoveryFailed,
-    discoveryFailures,
-    discoveryFailuresOmitted: Math.max(
-      0,
-      result.discoveryFailures.length - discoveryFailures.length,
-    ),
-    failed: result.failed,
-    killed: result.killed,
-    ownerId: boundedSummaryText(ownerId),
-    skipped: result.skipped,
-    trigger: boundedSummaryText(trigger),
-    ts: boundedSummaryText(ts),
-    version: 1,
-  };
-}
-
 export interface ParentRunTeardownDeps {
   getRunStatus: (stateDir: string) => Record<string, unknown>;
   killRun: (

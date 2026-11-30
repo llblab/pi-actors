@@ -1,43 +1,37 @@
 /**
  * Command-template async run lifecycle facade.
- * Owns: launch, state observation, listing, message/control facade methods, and retention while runs-* subdomains own narrower run internals.
+ * Owns: launch, state observation, listing, and message/control facade methods while runs-* subdomains own narrower run internals.
  */
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync, } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeFileSync, } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual, types as UtilTypes } from "node:util";
-import { acquireFileMutationLock, writeJsonAtomic } from "./file-state.js";
+import { isDeepStrictEqual } from "node:util";
+import { Document } from "yaml";
+import { acquireFileMutationLock, mutationLockPath, withFileMutationLock, writeJsonAtomic, writeTextAtomic } from "./file-state.js";
 import { CURRENT_MODEL_VALUE_KEY, CURRENT_THINKING_VALUE_KEY, describeCurrentPolicyProvenance, } from "./model-context.js";
+import { RUN_LAUNCH_REQUEST_BODY_MAX_BYTES, RUN_LAUNCH_REQUEST_MAX, RUN_RECORD_READ_MAX_BYTES } from "./limits.js";
 import * as Paths from "./paths.js";
+import { encodeEmptyRunDeliveryJournal, observeDirectOrdinaryRunDeliveryJournal } from "./run-delivery.js";
 import * as RunDeliveryLineage from "./run-delivery-lineage.js";
 import * as RecipesReferences from "./recipes-references.js";
-import * as RecipesUsage from "./recipes-usage.js";
 import * as Schema from "./schema.js";
-import { resolveArtifactPaths, shadowsCanonicalRunFile, } from "./runs-artifacts.js";
-import { runContextExportPaths } from "./runs-context-index.js";
-import { safeRunId } from "./runs-identity.js";
-import { recipeStem, rememberRunName, reserveRunName, RUN_NAME_LEDGER_DIR, sessionComponent } from "./runs-naming.js";
-import { recordRunDescendantLaunchIntentUnderLock, recordRunDescendantPreparationUnderLock, RUN_DESCENDANT_PREPARED_META_FILE } from "./runs-descendant-launches.js";
-import { RUN_OUTCOME_PROTOCOL, RUN_RETAINED_SOURCE_FILES } from "./runs-outcomes.js";
-import { buildTerminalProgress, markTerminalHandled, signalOwnedRunProcess, } from "./runs-control.js";
-import { assertDistinctRunStateDirectories, assertOwnedRunStateDirectory, claimRunStateDirectory } from "./runs-ownership.js";
-import { reportRunProducerCleanupFailure, revalidateRunWorkAdmission, withRunWorkAdmission } from "./runs-results.js";
-import { retainRun, } from "./runs-retention.js";
-import { captureSpawnedRunProcessIdentity, readProcessLiveness, verifyRunProcessIdentity, } from "./runs-process.js";
-import * as RuntimeIdentity from "./runtime-identity.js";
+import { isRunLaunchRequestFile, resolveArtifactPaths, runLaunchRequestFileName, shadowsCanonicalRunFile, } from "./runs-artifacts.js";
+import { observeNamedRunIdentity, readRunIdentity } from "./runs-identity.js";
+import { assertLaunchRunNameSyntax, encodeDirectRunNameLedger, isDirectRunName, observeDirectRunNameLedger, recipeStem, reserveDirectRunName } from "./runs-naming.js";
+import { RUN_OUTCOME_PROTOCOL } from "./runs-outcomes.js";
+import { markTerminalHandled, signalOwnedRunProcess, writeCheckedRunControlEvidence, } from "./runs-control.js";
+import { claimFreshDirectRunDirectory, observeDirectDirectoryFrame, observeDirectRunSessionDirectories, observeDirectRunSessionVacancy, observeOwnedRunStateDirectory } from "./runs-ownership.js";
+import { captureSpawnedRunProcessIdentity, verifyRunProcessIdentity } from "./runs-process.js";
 import * as RunsStart from "./runs-start.js";
-import { captureRunAdmissionSnapshotReferences } from "./runs-context-exports.js";
-import * as RunSupervision from "./run-supervision.js";
-import { appendRunTraceEvent } from "./runs-trace.js";
+import { appendGuardedRunKillTrace, appendGuardedRunTeardownTrace, appendRunTraceEvent, LAUNCH_REQUEST_EVENT_KIND, recordGuardedRunSteerPresentation } from "./runs-trace.js";
 import * as RunsIndex from "./runs-index.js";
 import * as RunsParentTeardown from "./runs-parent-teardown.js";
 import { deliverRunControl, } from "./runs-control-delivery.js";
-import { buildRunStatus, readRunInventoryStatuses, tailFile, } from "./runs-status.js";
-import { readJsonFileResilient } from "./state-readers.js";
-const RUNNER_IDENTITY_GRACE_MS = 5000;
-export function normalizeRunTransportContext(value) {
+import { buildRunStatus } from "./runs-status.js";
+import { observeOptionalStateJson, readJsonFileResilient } from "./state-readers.js";
+function normalizeRunTransportContext(value) {
     if (!value || typeof value !== "object" || Array.isArray(value))
         return undefined;
     const normalized = {};
@@ -58,8 +52,8 @@ export function normalizeRunTransportContext(value) {
     }
     return Object.keys(normalized).length ? normalized : undefined;
 }
-const DEFAULT_STATE_ROOT = Paths.getRunStateRoot();
-const DEFAULT_RECIPE_ROOT = Paths.getRecipeRoot();
+/** Recorded in `run.json`; names the Run-directory layout contract. */
+const RUN_STATE_SCHEMA = "run-kernel-v1";
 function packageRoot() {
     const moduleDir = dirname(fileURLToPath(import.meta.url));
     if (basename(moduleDir) === "lib" &&
@@ -75,11 +69,9 @@ function asyncRunnerArgv(stateDir) {
         ? [RUNNER_PATH, stateDir]
         : ["--experimental-strip-types", RUNNER_PATH, stateDir];
 }
-export { safeRunId } from "./runs-identity.js";
-export { resolveArtifactManifest } from "./runs-artifacts.js";
 function resolveRunTemplate(params) {
     if (!params.template)
-        throw new Error("spawn requires file or template.");
+        throw new Error("spawn requires recipe or template.");
     const envelope = {};
     for (const key of [
         "args",
@@ -112,127 +104,18 @@ function resolveRunTemplate(params) {
  * Only a caller-chosen name or a singleton identity is exact; a Recipe name is merely the stem of an
  * allocated `<stem>-<ordinal>` name, so two launches of one Recipe never share a Run address.
  */
-function allocateRunName(caller, resolved) {
-    if (resolved.state_dir)
-        return safeRunId(resolved.run_id);
-    const session = sessionComponent(resolved.ownerId);
+function launchNameIntent(caller, resolved) {
     const requested = typeof caller.run_id === "string" ? caller.run_id.trim() : "";
     const recipe = [resolved.file, resolved.name, requested, resolved.run_id]
         .find(value => typeof value === "string" && value.trim().length > 0) ?? "run";
-    const exact = safeRunId(requested || resolved.run_id);
-    const reservation = resolved.singleton === true || (requested.length > 0 && resolved.reenter === true)
-        ? rememberRunName(DEFAULT_STATE_ROOT, session, recipe, exact)
-        : requested.length > 0
-            ? reserveRunName(DEFAULT_STATE_ROOT, session, recipe, { kind: "explicit", name: exact })
-            : reserveRunName(DEFAULT_STATE_ROOT, session, recipe, { kind: "auto", stem: recipeStem(recipe) });
-    if (reservation.state === "refused") {
-        if (reservation.reason === "name_invalid" && (requested.length > 0 || resolved.singleton === true)) {
-            throw new Error(`Run name ${exact} is reserved by the runtime or not portable (archived, preserved-artifacts, device aliases and trailing dots are refused); choose another name.`);
-        }
-        if (reservation.reason !== "run_name_taken")
-            throw new Error(`Run name reservation failed: ${reservation.reason}`);
-        const earlierDirectory = join(DEFAULT_STATE_ROOT, session, exact);
-        let earlier;
-        try {
-            earlier = readJson(join(earlierDirectory, "run.json")) ? getRunStatus(earlierDirectory) : undefined;
-        }
-        catch {
-            earlier = undefined;
-        }
-        const facts = earlier
-            ? ` The earlier execution is still addressable as run:${exact} (${String(earlier.status ?? "unknown")}, generation ${String(earlier.run_instance_id ?? "unknown")}); inspect it before choosing another name.`
-            : "";
-        throw new Error(`Run name ${exact} was already used in this session; choose a new name or let the runtime allocate one.${facts}`);
-    }
-    return reservation.name;
-}
-function resolveStateDir(params, run) {
-    return resolve(params.state_dir || join(DEFAULT_STATE_ROOT, sessionComponent(params.ownerId), run));
-}
-/** The context-index export namespace is compiler-owned; a declared output may not occupy one of its paths. */
-const RUN_PUBLISHED_PATHS = [...runContextExportPaths(), ...RUN_RETAINED_SOURCE_FILES];
-function assertNoActiveRunState(stateDir) {
-    RunsStart.assertNoActiveRunState(stateDir, readJson, RUNNER_PATH);
-}
-/**
- * A singleton protects one service, not one directory. Session-scoped Run directories would otherwise let a
- * second session start a duplicate service under the same Recipe, so an active instance elsewhere refuses.
- */
-function assertSingletonNotOwnedByAnotherSession(startParams, stateDir) {
-    const recipeId = startParams.singleton_recipe_id;
-    if (!recipeId)
-        return;
-    const canonical = resolve(stateDir);
-    for (const directory of RunsIndex.listRunStateDirs(DEFAULT_STATE_ROOT)) {
-        if (resolve(directory) === canonical)
-            continue;
-        const meta = readJson(join(directory, "run.json"));
-        if (!meta || meta.singleton !== true || meta.singleton_recipe_id !== recipeId)
-            continue;
-        if (meta.ownerId === startParams.ownerId)
-            continue;
-        const progress = readJson(join(directory, "progress.json"));
-        if (String(meta.status ?? progress?.phase ?? "") !== "running")
-            continue;
-        // A recorded "running" phase whose runner is provably gone is stale evidence, not a live service; unknown stays refused.
-        if (readProcessLiveness(Number(meta.pid)) === "dead")
-            continue;
-        throw new Error(`Singleton Recipe ${recipeId} is already running for another logical session: ${String(meta.run ?? directory)}. `
-            + "Control it from its owning session or stop it before starting a second service.");
-    }
-}
-/**
- * Cross-session admission for one singleton Recipe. Session directories no longer share a start lock, so this
- * service-scoped lock spans the other-session check and publication; it is always taken before the directory lock.
- */
-function acquireSingletonAdmissionLock(startParams) {
-    const recipeId = startParams.singleton === true ? startParams.singleton_recipe_id : undefined;
-    if (!recipeId)
-        return undefined;
-    return acquireFileMutationLock(join(DEFAULT_STATE_ROOT, RUN_NAME_LEDGER_DIR, ".singleton", encodeURIComponent(recipeId)));
-}
-function reuseCompatibleSingletonRun(stateDir, startParams, singletonValues, supervisionPolicy) {
-    const existing = RunsStart.readActiveOwnedRunState(stateDir, readJson, RUNNER_PATH);
-    if (!existing)
-        return undefined;
-    const compatible = existing.singleton === true &&
-        existing.singleton_recipe_id === startParams.singleton_recipe_id &&
-        existing.ownerId === startParams.ownerId &&
-        isDeepStrictEqual(existing.singleton_values ?? {}, singletonValues) &&
-        isDeepStrictEqual(existing.control ?? [], startParams.control ?? []);
-    if (!compatible) {
-        throw new Error(`Active singleton Run ${String(existing.run ?? stateDir)} has incompatible Recipe identity, owner, startup values, or Control contract. Stop it before changing singleton configuration.`);
-    }
-    const clock = RunSupervision.readRunSupervisionClock(existing);
-    const existingPolicy = clock?.supervision ?? RunSupervision.resolveRunSupervisionPolicy();
-    if (!RunSupervision.sameRunSupervisionPolicy(existingPolicy, supervisionPolicy)) {
-        throw new Error(`Active singleton Run ${String(existing.run ?? stateDir)} has incompatible supervision policy. Stop it before changing singleton configuration.`);
-    }
-    return {
-        ...existing,
-        ...(startParams.launch_source
-            ? {
-                launch_kind: startParams.launch_source,
-                launch_source: startParams.launch_source,
-            }
-            : {}),
-        ...(startParams.launch_correlation
-            ? { launch_correlation: startParams.launch_correlation }
-            : {}),
-        reused: true,
-    };
+    assertLaunchRunNameSyntax(requested || resolved.run_id);
+    return { requested, recipe };
 }
 function resolveRecipeFile(file, cwd, options) {
     const path = RecipesReferences.resolveRecipeReferencePath(file, cwd, options.skillContext);
     if (path)
         return path;
     throw new Error(`Recipe reference not found. Use <skill>/<recipe> or an explicit .json/.md file path: ${file}`);
-}
-function isMutableUsageRecipeFile(file) {
-    const userRoot = resolve(DEFAULT_RECIPE_ROOT);
-    const resolved = resolve(file);
-    const relation = relative(userRoot, resolved);
-    return relation !== "" && !relation.startsWith("..") && !isAbsolute(relation);
 }
 function readRecipeFile(file, cwd, options) {
     const path = resolveRecipeFile(file, cwd, options);
@@ -365,54 +248,332 @@ function assertCurrentPlaceholderReferencesResolved(template, defaults, values, 
         throw Object.assign(new Error(`Template recipe requires the current Pi ${check.label} for inheritance, but no current ${check.label} was available. Pass explicit values or launch from a Pi session with a selected ${check.label}. unresolved=${refs.slice(0, 4).join(",")}`), { model_policy: modelPolicy });
     }
 }
-function acquireStateStartLock(stateDir, options = {}) {
-    return RunsStart.acquireStateStartLock(stateDir, options);
+/** Initial support bytes for the isolated layout. Inert data only: no reads, vacancy, writes or launch admission. */
+export function planDirectRunSessionSeed(root, ownerId) {
+    const paths = isAbsolute(root) && resolve(root) === root ? Paths.directRunSessionPaths(root, ownerId) : undefined;
+    if (!paths)
+        return undefined;
+    return Object.freeze({ directory: paths.directory, files: Object.freeze([
+            Object.freeze({ path: paths.ledgerPath, text: encodeDirectRunNameLedger(ownerId) }),
+            Object.freeze({ path: paths.deliveryPath, text: encodeEmptyRunDeliveryJournal(ownerId) }),
+        ]) });
 }
-function prepareStateDirForStart(stateDir) {
-    RunsStart.prepareStateDirForStart(stateDir, readJson, RUNNER_PATH);
-}
-export function startRun(params, cwd, options = {}) {
-    const meta = startRunInternal(params, cwd, options);
-    // Internal return includes lifecycle release. Catalog failure must not retry or undo the accepted launch/attachment.
-    delete meta.catalog_registration;
-    delete meta.catalog_registration_error;
+/** Admit an intact existing support set; never bootstrap or retain mutable support-file stamps as the session lifetime. */
+export function observeRetainedDirectRunSession(root, ownerId, sessionIsCurrent) {
     try {
-        RunsIndex.registerRunStateDirectory(DEFAULT_STATE_ROOT, meta.state_dir, meta);
+        if (sessionIsCurrent() !== true)
+            return undefined;
+        const directories = observeDirectRunSessionDirectories(root, ownerId);
+        if (directories.state !== "observed")
+            return undefined;
+        const { unchanged } = directories;
+        const current = () => sessionIsCurrent() === true && unchanged();
+        if (!current())
+            return undefined;
+        const names = observeDirectRunNameLedger(directories.paths.ledgerPath, ownerId);
+        if (!names || !current())
+            return undefined;
+        const delivery = observeDirectOrdinaryRunDeliveryJournal(root, ownerId, unchanged);
+        if (!delivery || !current())
+            return undefined;
+        const stillIntact = () => current() && names.unchanged() && delivery.unchanged() && unchanged();
+        return stillIntact() ? Object.freeze({ frame: unchanged, unchanged: stillIntact }) : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Cooperative first-use admission under the canonical root lock. The caller owns the original SDK lifetime. */
+export function admitDirectRunSession(root, ownerId, sessionIsCurrent) {
+    try {
+        if (sessionIsCurrent() !== true)
+            return undefined;
+        const seed = planDirectRunSessionSeed(root, ownerId);
+        const parent = seed && observeDirectDirectoryFrame(root);
+        if (!seed || !parent)
+            return undefined;
+        const current = () => sessionIsCurrent() === true && parent.unchanged();
+        const expectedLockPath = mutationLockPath(root);
+        if (!current())
+            return undefined;
+        const admitted = withFileMutationLock(root, () => {
+            if (!current())
+                return undefined;
+            const vacancy = observeDirectRunSessionVacancy(root, ownerId);
+            if (vacancy.state === "occupied")
+                return observeRetainedDirectRunSession(root, ownerId, current);
+            if (vacancy.state !== "absent" || !current() || !vacancy.unchanged())
+                return undefined;
+            mkdirSync(seed.directory);
+            if (!current())
+                return undefined;
+            const child = observeDirectDirectoryFrame(seed.directory);
+            if (!child)
+                return undefined;
+            const created = () => current() && child.unchanged();
+            for (const { path, text } of seed.files) {
+                if (!created())
+                    return undefined;
+                writeFileSync(path, text, { flag: "wx" });
+            }
+            return observeRetainedDirectRunSession(root, ownerId, created);
+        }, { expectedLockPath, onBeforeLockPublish() {
+                if (!current())
+                    throw new Error("Flat Run session changed before initialization lock publication");
+            } });
+        return current() && admitted?.unchanged() ? admitted : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function directLaunchLineage(ownerId) {
+    const lineage = RunDeliveryLineage.inheritedRunDeliveryLineage(ownerId);
+    if (!lineage || lineage.delivery_parent || lineage.delivery_owner_id !== ownerId) {
+        throw new Error("Flat Run launch cannot join inherited delivery lineage: this process runs inside an Actor, and only a coordinator Pi session can launch Runs. " +
+            "Do not retry; report the needed work to the coordinator.");
+    }
+    return lineage;
+}
+/**
+ * An Actor cannot launch Runs. Its valid request is recorded once on its own Run as an urgent checkpoint, which
+ * the coordinator receives and decides on. `undefined` means this process is not inside an Actor.
+ */
+export function forwardNestedLaunchRequest(ownerId, params, cwd, options = {}, toolValues) {
+    const lineage = RunDeliveryLineage.inheritedRunDeliveryLineage(ownerId);
+    const parent = lineage?.delivery_parent;
+    if (!lineage || !parent || lineage.delivery_owner_id === ownerId)
+        return undefined;
+    // The Actor's own mistakes come back to it; only a launchable request reaches the coordinator.
+    resolveRunTemplate(resolveStartParams(params, cwd, options));
+    if (params.file)
+        resolveRecipeFile(params.file, cwd, options);
+    const refuse = (reason) => {
+        throw new Error(`Launch request was not forwarded: ${reason} Nothing was started. ` +
+            "Do not retry; report the needed work in your final answer.");
+    };
+    const identity = observeNamedRunIdentity(parent.state_dir, parent.run, lineage.delivery_owner_id);
+    if (identity.state !== "available" || identity.identity.run_instance_id !== parent.run_instance_id) {
+        return refuse("this Actor's own Run could not be verified.");
+    }
+    if (identity.direct_attention !== "normal")
+        return refuse("this Actor's Run does not send checkpoints to its coordinator.");
+    // What the Actor asked for; runtime-injected model values would only repeat the Actor's own session.
+    const values = { ...(toolValues ?? params.values) };
+    delete values[CURRENT_MODEL_VALUE_KEY];
+    delete values[CURRENT_THINKING_VALUE_KEY];
+    const request = params.tool ? { tool: params.tool, as: params.run_id, values }
+        : { recipe: params.file, template: params.template, as: params.run_id, values, artifacts: params.artifacts };
+    const selected = Object.fromEntries(Object.entries(request).filter(([, value]) => value !== undefined &&
+        !(value && typeof value === "object" && Object.keys(value).length === 0)));
+    const content = `${JSON.stringify(selected, null, 2)}\n`;
+    const id = createHash("sha256").update(content).digest("hex").slice(0, 16);
+    const label = typeof selected.tool === "string" ? `tool ${selected.tool}`
+        : typeof selected.recipe === "string" ? `Recipe ${selected.recipe}` : "an inline template";
+    const receipt = (result) => ({ result, launched: false, request: label });
+    const path = join(parent.state_dir, runLaunchRequestFileName(id));
+    if (existsSync(path))
+        return receipt("already_forwarded");
+    if (readdirSync(parent.state_dir).filter(isRunLaunchRequestFile).length >= RUN_LAUNCH_REQUEST_MAX) {
+        return refuse(`this Run already forwarded ${RUN_LAUNCH_REQUEST_MAX} launch requests.`);
+    }
+    try {
+        writeFileSync(path, content, { flag: "wx" });
     }
     catch (error) {
-        meta.catalog_registration = Object.freeze({ state: "unavailable", reason: "catalog_registration_failed" });
-        Object.defineProperty(meta, "catalog_registration_error", { value: error, enumerable: false });
+        if (error.code === "EEXIST")
+            return receipt("already_forwarded");
+        throw error;
     }
-    return meta;
-}
-/** Kernel-only prepare path: real generation creation, but no native process, workload, launch receipt, or membership authority. */
-export function prepareDescendantRunGeneration(parentStateDir, producer, params, cwd, options = {}) {
-    return withRunWorkAdmission(parentStateDir, producer, () => {
-        const parent = Object.freeze({ run: producer.run, run_instance_id: producer.runInstanceId,
-            ...(producer.ownerId === undefined ? {} : { ownerId: producer.ownerId }),
-            state_dir: assertOwnedRunStateDirectory(parentStateDir, producer.run) });
-        return startRunInternal(params, cwd, options, {
-            parent, producer,
-            observe: (meta, preparation) => {
-                revalidateRunWorkAdmission(parentStateDir, producer);
-                return recordRunDescendantLaunchIntentUnderLock(parent.state_dir, producer, {
-                    run: meta.run, runInstanceId: meta.run_instance_id, ownerId: meta.ownerId, stateDir: meta.state_dir,
-                }, preparation);
-            },
-            onCleanupFailure: (error) => reportRunProducerCleanupFailure(producer, error),
+    try {
+        appendRunTraceEvent(parent.state_dir, {
+            kind: LAUNCH_REQUEST_EVENT_KIND,
+            attention: "steer",
+            summary: `This Actor asks to launch ${label}. Nothing was started; you decide whether to launch it.`,
+            data: { request: launchRequestPreview(selected), run_files: [path] },
         });
-    });
+    }
+    catch (error) {
+        // An unrecorded request must stay repeatable.
+        rmSync(path, { force: true });
+        throw error;
+    }
+    return receipt("forwarded_to_coordinator");
 }
-function startRunInternal(params, cwd, options, prepared) {
+/** The coordinator decides from the request itself: show as much of it as one checkpoint holds, with an exact gap. */
+function launchRequestPreview(request) {
+    let shown = "", bytes = 0, omitted = 0;
+    for (const point of new Document(request).toString({ lineWidth: 0 }).trimEnd().toWellFormed()) {
+        bytes += Buffer.byteLength(point);
+        if (bytes <= RUN_LAUNCH_REQUEST_BODY_MAX_BYTES)
+            shown += point;
+        else
+            omitted++;
+    }
+    return omitted ? `${shown}\n[${omitted} characters omitted]` : shown;
+}
+function reserveDirectLaunch(caller, resolved, direct) {
+    if (resolved.state_dir !== undefined || resolved.reenter === true ||
+        resolved.retire_when !== undefined || resolved.ownerId !== direct.ownerId) {
+        throw new Error("Flat Run launch requires an ordinary fresh Run in its bound session");
+    }
+    if (direct.sessionIsCurrent() !== true)
+        throw new Error("Flat Run launch session is unavailable or changed");
+    directLaunchLineage(direct.ownerId);
+    const directories = observeDirectRunSessionDirectories(direct.root, direct.ownerId);
+    if (directories.state !== "observed")
+        throw new Error("Flat Run launch session directories are unavailable");
+    const sessionIsCurrent = () => direct.sessionIsCurrent() === true && directories.unchanged();
+    const assertSession = () => { if (!sessionIsCurrent())
+        throw new Error("Flat Run launch session is unavailable or changed"); };
+    const { requested, recipe } = launchNameIntent(caller, resolved);
+    // A singleton keeps one address per session: its Recipe's name, taken over by each later execution.
+    const request = resolved.singleton === true
+        ? { kind: "reenter", name: resolved.singleton_run_id ?? recipeStem(recipe) }
+        : requested ? { kind: "explicit", name: requested } : { kind: "auto", stem: recipeStem(recipe) };
+    const reservation = reserveDirectRunName(direct.root, direct.ownerId, recipe, request, { sessionIsCurrent });
+    if (reservation.state === "refused") {
+        throw new Error(reservation.reason === "run_name_taken"
+            ? `Run name run:${requested} was already used in this session; choose another name or omit it.`
+            : `Flat Run name reservation failed: ${reservation.reason}`);
+    }
+    assertSession();
+    return { reservation, assertSession };
+}
+function spawnDirectRunner(stderr, recheck, launch) {
+    const fds = [], cleanupErrors = [];
+    let failed = false, failure;
+    try {
+        recheck();
+        fds.push(openSync(stderr, "ax"));
+        recheck();
+        return { child: launch(fds[0]), cleanupErrors };
+    }
+    catch (error) {
+        failed = true;
+        failure = error;
+        throw error;
+    }
+    finally {
+        for (const fd of fds) {
+            try {
+                closeSync(fd);
+            }
+            catch (error) {
+                cleanupErrors.push(error);
+            }
+        }
+        if (failed && cleanupErrors.length)
+            throw new AggregateError([failure, ...cleanupErrors], "Flat Run launch and capture cleanup failed", { cause: failure });
+    }
+}
+/** The slot must hold this session's own finished execution of the same singleton Recipe, or only its claim. */
+function assertReplaceableSingletonSlot(stateDir, run, startParams) {
+    const metaPath = join(stateDir, "run.json");
+    const meta = readJson(metaPath);
+    if (meta ? meta.ownerId !== startParams.ownerId || meta.run !== run || meta.singleton !== true ||
+        meta.singleton_recipe_id !== startParams.singleton_recipe_id : existsSync(metaPath)) {
+        throw new Error(`Singleton Recipe ${startParams.singleton_recipe_id} cannot start: run:${run} in this session holds another or unreadable Run.`);
+    }
+    RunsStart.assertNoActiveRunState(stateDir, readJson, RUNNER_PATH);
+}
+const FLAT_SINGLETON_EXECUTION_KEYS = ["run_id", "state_dir", "trace_file"];
+/** Values that identify a flat singleton's startup contract; per-execution address values never do. */
+function flatSingletonValues(startParams) {
+    const argSpec = Schema.parseToolArgDeclarationList(startParams.args ?? []);
+    if (argSpec.error)
+        throw new Error(argSpec.error);
+    const values = Schema.normalizeRuntimeValues({
+        ...argSpec.defaults, ...(startParams.defaults || {}), ...(startParams.values || {}),
+        run_id: "singleton-probe", state_dir: "singleton-probe", trace_file: "singleton-probe",
+    }, argSpec.argTypes);
+    return Object.fromEntries([...argSpec.args].filter(key => !FLAT_SINGLETON_EXECUTION_KEYS.includes(key)).map(key => [key, values[key]]));
+}
+/**
+ * Service-wide admission under one root-scoped lock: an active same-Recipe singleton elsewhere refuses, a compatible
+ * active one in this session is returned, anything else starts the next execution. Never claims a directory itself.
+ */
+function withFlatSingletonAdmission(resolved, direct, launch) {
+    const recipeId = resolved.singleton_recipe_id;
+    if (!recipeId)
+        throw new Error("singleton Recipes must resolve one active Skill-owned singleton identity");
+    if (direct.sessionIsCurrent() !== true)
+        throw new Error("Flat Run launch session is unavailable or changed");
+    const release = acquireFileMutationLock(join(direct.root, ".singleton", encodeURIComponent(recipeId)));
+    try {
+        const own = Paths.directRunSessionPaths(direct.root, direct.ownerId)?.directory;
+        let sessions;
+        try {
+            sessions = readdirSync(direct.root).filter(name => Paths.isDirectRunSessionKey(name)).sort();
+        }
+        catch (error) {
+            if (error?.code === "ENOENT")
+                sessions = [];
+            else
+                throw error;
+        }
+        for (const session of sessions) {
+            const directory = join(direct.root, session);
+            let runs;
+            try {
+                runs = readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isDirectory() && isDirectRunName(entry.name)).map(entry => entry.name).sort();
+            }
+            catch (error) {
+                if (error?.code === "ENOENT")
+                    continue;
+                throw error;
+            }
+            for (const run of runs) {
+                const stateDir = join(directory, run);
+                const meta = readJson(join(stateDir, "run.json"));
+                if (!meta || meta.singleton !== true || meta.singleton_recipe_id !== recipeId)
+                    continue;
+                // Pending stop, identity mismatch or an unreadable owner fail closed; a terminal or dead runner is not a live service.
+                const active = RunsStart.readActiveOwnedRunState(stateDir, readJson, RUNNER_PATH);
+                if (!active)
+                    continue;
+                if (directory !== own || active.ownerId !== direct.ownerId) {
+                    throw new Error(`Singleton Recipe ${recipeId} is already running for another logical session: ${String(active.run ?? run)}. `
+                        + "Control it from its owning session or stop it before starting a second service.");
+                }
+                if (!isDeepStrictEqual(active.singleton_values ?? {}, flatSingletonValues(resolved)) ||
+                    !isDeepStrictEqual(active.control ?? [], resolved.control ?? [])) {
+                    throw new Error(`Active singleton Run ${String(active.run ?? run)} has incompatible Recipe identity, owner, startup values or Control contract. `
+                        + "Stop it before changing singleton configuration.");
+                }
+                const slot = readRunIdentity(stateDir, { run, ownerId: direct.ownerId, run_instance_id: String(active.run_instance_id) });
+                if (slot.state !== "available" || active.run !== run || active.state_dir !== stateDir || direct.sessionIsCurrent() !== true || !slot.unchanged()) {
+                    throw new Error("Active singleton Run could not be bound to this session");
+                }
+                return { ...active,
+                    ...(resolved.launch_source ? { launch_kind: resolved.launch_source, launch_source: resolved.launch_source } : {}),
+                    ...(resolved.launch_correlation ? { launch_correlation: resolved.launch_correlation } : {}),
+                    reused: true };
+            }
+        }
+        return launch();
+    }
+    finally {
+        release();
+    }
+}
+/** Kernel-only launch into an admitted session. */
+export function startDirectSessionRun(params, cwd, direct, options = {}) {
+    if (direct.sessionIsCurrent() !== true || (params.ownerId !== undefined && params.ownerId !== direct.ownerId)) {
+        throw new Error("Flat Run launch session is unavailable or changed");
+    }
+    return startRunInternal({ ...params, ownerId: direct.ownerId }, cwd, options, direct);
+}
+function startRunInternal(params, cwd, options, direct) {
     const resolvedParams = resolveStartParams(params, cwd, options);
-    const startParams = { ...resolvedParams, run_id: allocateRunName(params, resolvedParams) };
-    // Policy ingress stays closed until runtime enforcement is implemented.
-    const supervisionPolicy = RunSupervision.resolveRunSupervisionPolicy();
+    const launch = () => startResolvedRun(resolvedParams, params, cwd, options, direct);
+    return resolvedParams.singleton === true ? withFlatSingletonAdmission(resolvedParams, direct, launch) : launch();
+}
+function startResolvedRun(resolvedParams, params, cwd, options, direct) {
+    const flat = reserveDirectLaunch(params, resolvedParams, direct);
+    const { name: run, state_dir: stateDir } = flat.reservation;
+    const startParams = { ...resolvedParams, run_id: run };
     const resolved = resolveRunTemplate(startParams);
-    const run = safeRunId(startParams.run_id);
-    const stateDir = resolveStateDir(startParams, run);
-    if (prepared)
-        assertDistinctRunStateDirectories(prepared.parent.state_dir, stateDir);
     const recipeFile = startParams.file
         ? resolveRecipeFile(startParams.file, cwd, options)
         : undefined;
@@ -449,56 +610,38 @@ function startRunInternal(params, cwd, options, prepared) {
         values: startParams.policy_values ?? startParams.values ?? {},
     });
     assertCurrentPlaceholderReferencesResolved(resolved.template, startParams.defaults, values, modelPolicy);
-    const singletonValues = Object.fromEntries([...declaredArgs].map((key) => [key, values[key]]));
-    if (startParams.singleton !== true || prepared)
-        assertNoActiveRunState(stateDir);
-    if (prepared)
-        RunsStart.assertFreshRunPreparationState(stateDir);
+    const singletonValues = Object.fromEntries([...declaredArgs].filter((key) => !FLAT_SINGLETON_EXECUTION_KEYS.includes(key)).map((key) => [key, values[key]]));
     const declaredArtifacts = resolveArtifactPaths(startParams.artifacts, { ...(startParams.defaults || {}), ...values });
     for (const declaration of Object.values(declaredArtifacts ?? {})) {
         const path = typeof declaration === "string" ? declaration : declaration.path;
-        if (shadowsCanonicalRunFile(path, stateDir, cwd, RUN_PUBLISHED_PATHS)) {
+        if (shadowsCanonicalRunFile(path, stateDir, cwd)) {
             throw new Error(`Run artifact declaration shadows a canonical Run file: ${path}`);
         }
     }
-    mkdirSync(stateDir, { recursive: true });
-    const releaseSingletonLock = acquireSingletonAdmissionLock(startParams);
-    let releaseStartLock;
+    flat.assertSession();
+    const releaseStartLock = RunsStart.acquireStateStartLock(stateDir, {
+        onContention: startParams.lifecycleHooks?.onLockContention,
+    });
     try {
-        releaseStartLock = acquireStateStartLock(stateDir, {
-            onContention: startParams.lifecycleHooks?.onLockContention,
-        });
-    }
-    catch (error) {
-        releaseSingletonLock?.();
-        throw error;
-    }
-    try {
-        claimRunStateDirectory(stateDir, run);
-        if (prepared)
-            RunsStart.assertFreshRunPreparationState(stateDir);
-        if (!prepared && recipeFile &&
-            isMutableUsageRecipeFile(recipeFile) &&
-            !RecipesUsage.recordRecipeLaunch(recipeFile, new Date(), startParams.launch_source === "tool" ? "tool" : "spawn")) {
-            throw new Error(`Recipe launch rejected because its source changed during activation: ${recipeFile}. Reload recipe tools and retry.`);
-        }
-        if (startParams.singleton === true) {
-            const existing = reuseCompatibleSingletonRun(stateDir, startParams, singletonValues, supervisionPolicy);
-            if (existing) {
-                if (prepared)
-                    throw new Error("Run descendant preparation requires a new generation, not singleton attachment.");
-                return existing;
-            }
-            assertSingletonNotOwnedByAnotherSession(startParams, stateDir);
-        }
-        else
-            assertNoActiveRunState(stateDir);
-        const clockObserver = prepared ? undefined : options.onSupervisionClockCaptured;
-        const timeOrigin = clockObserver ? RunSupervision.captureRunSupervisionTimeOrigin() : undefined;
-        const capturedGeneration = timeOrigin ? randomUUID() : undefined;
-        const clock = RunSupervision.createRunSupervisionClock(supervisionPolicy, timeOrigin?.wall_ms ?? Date.now());
-        const stdout = join(stateDir, "stdout.log");
-        const stderr = join(stateDir, "stderr.log");
+        // Only a singleton returns to an existing slot; service state it keeps there survives the next execution.
+        const retained = startParams.singleton === true && existsSync(stateDir);
+        if (retained)
+            assertReplaceableSingletonSlot(stateDir, run, startParams);
+        // Serialize birth (but not the runner launch) with empty-session expiry. The slot lock is already held.
+        const directDirectory = retained
+            ? observeOwnedRunStateDirectory(stateDir, run, flat.assertSession)
+            : withFileMutationLock(direct.root, () => claimFreshDirectRunDirectory(stateDir, run, flat.assertSession), { expectedLockPath: mutationLockPath(direct.root) });
+        const assertDirectFrame = () => {
+            if (!directDirectory())
+                throw new Error("Flat Run launch directory or session changed");
+        };
+        const writeState = (path, value, exclusive = true) => {
+            const content = `${JSON.stringify(value, null, 2)}\n`;
+            assertDirectFrame();
+            writeTextAtomic(path, content, { createParent: false, exclusive, onBeforeReplace: assertDirectFrame });
+        };
+        // The runner process itself prints only diagnostics; both of its streams go to the error file.
+        const stderr = join(stateDir, "stderr.txt");
         const recipe = startParams.name || getRunIdFromFile(recipeFile);
         const includeActorRecipeContext = startParams.actor_context !== false &&
             startParams.actor_context !== "off";
@@ -514,19 +657,12 @@ function startRunInternal(params, cwd, options, prepared) {
                 : record)
             : undefined;
         const argv = asyncRunnerArgv(stateDir);
-        const outputValues = {
-            ...(startParams.defaults || {}),
-            ...values,
-        };
         const transportContext = normalizeRunTransportContext(startParams.transport_context);
         const artifacts = declaredArtifacts;
-        const runInstanceId = capturedGeneration ?? randomUUID();
-        const deliveryLineage = RunDeliveryLineage.inheritedRunDeliveryLineage(startParams.ownerId);
+        const runInstanceId = randomUUID();
+        const deliveryLineage = directLaunchLineage(direct.ownerId);
         const meta = {
-            argv: [process.execPath, ...argv],
-            createdAt: clock.started_at,
-            ...clock,
-            supervision_provenance: supervisionPolicy.provenance,
+            createdAt: new Date().toISOString(),
             cwd,
             ...(startParams.launch_source
                 ? {
@@ -543,7 +679,7 @@ function startRunInternal(params, cwd, options, prepared) {
             run,
             run_instance_id: runInstanceId,
             state_dir: stateDir,
-            state_schema: RuntimeIdentity.RUN_STATE_SCHEMA,
+            state_schema: RUN_STATE_SCHEMA,
             outcome_protocol: RUN_OUTCOME_PROTOCOL,
             status: "running",
             ...(startParams.tool ? { tool: startParams.tool } : {}),
@@ -555,15 +691,12 @@ function startRunInternal(params, cwd, options, prepared) {
             ...(startParams.control_endpoint
                 ? { control_endpoint: startParams.control_endpoint }
                 : {}),
-            ...(deliveryLineage ?? {}),
+            delivery_owner_id: deliveryLineage.delivery_owner_id,
             ...(startParams.notification_policy === "silent"
                 ? { notification_policy: "silent" }
                 : {}),
             ...(recipeContextRecords && recipeContextRecords.length > 0
                 ? { recipe_context_records: recipeContextRecords }
-                : {}),
-            ...(startParams.retire_when === "children_terminal"
-                ? { retire_when: "children_terminal" }
                 : {}),
             ...(startParams.singleton === true
                 ? {
@@ -575,62 +708,45 @@ function startRunInternal(params, cwd, options, prepared) {
             ...(transportContext
                 ? { transport_context: transportContext } : {}),
         };
-        // Finish fallible metadata assembly before handing off admission, clearing retained evidence or opening captures.
-        if (clockObserver && timeOrigin && capturedGeneration) {
-            const observation = Object.freeze({ kind: "run_clock_origin_captured", visibility: "kernel_only",
-                publication: "unpublished", work_started: false, state_dir: stateDir,
-                identity: Object.freeze({ run, run_instance_id: capturedGeneration, ...(startParams.ownerId ? { ownerId: startParams.ownerId } : {}) }),
-                clock: Object.freeze({ started_at: clock.started_at, supervision: Object.freeze({ ...clock.supervision }) }), origin: timeOrigin,
-                snapshot_references: captureRunAdmissionSnapshotReferences(stateDir, meta, timeOrigin) });
-            const returned = clockObserver.call(options, observation);
-            if (UtilTypes.isPromise(returned)) {
-                // Unsupported async retention may already have started; settle rejection without awaiting it under the lock.
-                void Promise.prototype.then.call(returned, undefined, () => undefined);
-                throw new Error("Run supervision admission observer must complete synchronously.");
-            }
-            if (returned && (typeof returned === "object" || typeof returned === "function") && "then" in returned) {
-                throw new Error("Run supervision admission observer must complete synchronously.");
-            }
+        // Finish fallible metadata assembly before clearing retained evidence or opening captures.
+        if (options.captureDraftRecipe) {
+            meta.draft_recipe = options.captureDraftRecipe({ run, values, ...(artifacts ? { artifacts } : {}) });
         }
-        if (!prepared)
-            prepareStateDirForStart(stateDir);
-        const captureFds = prepared ? undefined : [openSync(stdout, "a"), openSync(stderr, "a")];
-        writeJsonAtomic(join(stateDir, prepared ? RUN_DESCENDANT_PREPARED_META_FILE : "run.json"), meta);
-        if (prepared) {
-            const target = Object.freeze({ run: meta.run, run_instance_id: meta.run_instance_id,
-                ...(meta.ownerId === undefined ? {} : { ownerId: meta.ownerId }), state_dir: meta.state_dir });
-            const preparation = recordRunDescendantPreparationUnderLock(stateDir, target, prepared.parent, prepared.producer);
-            return prepared.observe(meta, preparation);
-        }
-        writeJsonAtomic(join(stateDir, "progress.json"), {
+        directLaunchLineage(direct.ownerId);
+        assertDirectFrame();
+        if (retained)
+            RunsStart.prepareStateDirForStart(stateDir, readJson, RUNNER_PATH);
+        // A retained singleton slot replaces the finished generation's record; every other launch creates it.
+        writeState(join(stateDir, "run.json"), meta, !retained);
+        writeState(join(stateDir, "steps.json"), {
+            version: 1,
+            run: meta.run,
+            run_instance_id: meta.run_instance_id,
+            status: "starting",
+            model_policy: modelPolicy,
+            active_subagents: 0,
             completed: 0,
             failures: [],
-            model_policy: modelPolicy,
-            phase: "starting",
-            updatedAt: new Date().toISOString(),
+            commands: [],
+            updated_at: new Date().toISOString(),
         });
-        const [outFd, errFd] = captureFds;
-        const child = spawn(process.execPath, argv, {
+        const launchRunner = (fd) => spawn(process.execPath, argv, {
             cwd,
             detached: true,
-            ...(deliveryLineage
-                ? {
-                    env: RunDeliveryLineage.runDeliveryChildEnv(deliveryLineage, {
-                        run,
-                        run_instance_id: runInstanceId,
-                        state_dir: stateDir,
-                    }),
-                }
-                : {}),
-            stdio: ["ignore", outFd, errFd],
+            env: RunDeliveryLineage.runDeliveryChildEnv(deliveryLineage, {
+                run,
+                run_instance_id: runInstanceId,
+                state_dir: stateDir,
+            }),
+            stdio: ["ignore", fd, fd],
         });
-        closeSync(outFd);
-        closeSync(errFd);
+        const flatSpawn = spawnDirectRunner(stderr, assertDirectFrame, launchRunner);
+        const child = flatSpawn.child;
         meta.pid = child.pid ?? 0;
         const processIdentity = captureSpawnedRunProcessIdentity(child, cwd, stateDir, RUNNER_PATH);
         if (processIdentity)
             meta.process_identity = processIdentity;
-        writeJsonAtomic(join(stateDir, "run.json"), meta);
+        writeState(join(stateDir, "run.json"), meta, false);
         appendRunTraceEvent(stateDir, {
             kind: "run.start",
             summary: `Run ${run} started`,
@@ -640,139 +756,97 @@ function startRunInternal(params, cwd, options, prepared) {
             },
         });
         child.unref();
+        const cleanup = flatSpawn.cleanupErrors;
+        if (cleanup.length === 1)
+            throw cleanup[0];
+        if (cleanup.length > 1)
+            throw new AggregateError(cleanup, "Flat Run capture cleanup failed after launch", { cause: cleanup[0] });
         return meta;
     }
     finally {
-        try {
-            if (prepared) {
-                try {
-                    releaseStartLock();
-                }
-                catch (error) {
-                    prepared.onCleanupFailure(error);
-                }
-            }
-            else
-                releaseStartLock();
-        }
-        finally {
-            releaseSingletonLock?.();
-        }
+        releaseStartLock();
     }
 }
-/** A bare name is meaningful only inside one logical session; a caller without one must pass an absolute path. */
-function resolveRunStateDir(runOrDir, session) {
-    if (/[\\/]/u.test(runOrDir))
-        return resolve(runOrDir);
-    const name = safeRunId(runOrDir);
-    const observed = typeof session === "function" ? session() : session;
-    if (observed === undefined) {
-        throw Object.assign(new Error(`Run name requires its owning session: ${name}`), { reason: "session_unavailable" });
-    }
-    return resolve(join(DEFAULT_STATE_ROOT, sessionComponent(observed), name));
-}
-export function getRunStatus(runOrDir, session) {
-    const stateDir = resolveRunStateDir(runOrDir, session);
+/** Status of the Run in an absolute Run directory. The caller owns session selection and source fences. */
+export function getRunStatus(stateDir) {
     const meta = readJson(join(stateDir, "run.json"));
     if (!meta)
-        throw new Error(`Run not found: ${runOrDir}`);
-    return buildRunStatus(stateDir, runOrDir, meta, readJson, RUNNER_PATH, RUNNER_IDENTITY_GRACE_MS);
+        throw new Error(`Run not found: ${stateDir}`);
+    return buildRunStatus(stateDir, meta, readJson);
 }
-/** Internal inventory acquisition; direct status and lifecycle readers remain independently scalar. */
-export function getRunInventoryStatuses(stateDirs) {
-    return readRunInventoryStatuses(stateDirs, readJson, getRunStatus);
+function recordParentTeardownAttempt(attempt, options, observe, isCurrent) {
+    const current = observe(attempt.stateDir);
+    if (!attempt.runInstanceId || current.run_instance_id !== attempt.runInstanceId) {
+        throw new Error("run generation changed before teardown evidence");
+    }
+    const input = {
+        summary: `Parent teardown ${attempt.outcome}`,
+        data: { outcome: attempt.outcome, owner_id: attempt.ownerId, reason: attempt.reason,
+            run: attempt.run, run_instance_id: attempt.runInstanceId, trigger: options.trigger ?? "parent_shutdown" },
+        ...(attempt.outcome === "failed" ? { level: "error" } : {}),
+    };
+    appendGuardedRunTeardownTrace(attempt.stateDir, input, isCurrent);
 }
-export function listRunStateDirs(stateRoot = DEFAULT_STATE_ROOT) {
-    return RunsIndex.listRunStateDirs(stateRoot);
-}
-export function rebuildRunStateIndex(stateRoot = DEFAULT_STATE_ROOT) {
-    return RunsIndex.rebuildRunStateIndex(stateRoot, getRunStatus);
-}
-export function readRunStateIndex(stateRoot = DEFAULT_STATE_ROOT) {
-    return RunsIndex.readRunStateIndex(stateRoot, readJson);
-}
-export function listRuns(stateRoot = DEFAULT_STATE_ROOT, statusFilter) {
-    return RunsIndex.listRuns(stateRoot, getRunStatus, readJson, statusFilter);
-}
-export function teardownRunsOwnedByParent(ownerId, stateRoot = DEFAULT_STATE_ROOT, options = {}) {
-    const result = RunsParentTeardown.teardownParentRuns(ownerId, {
-        getRunStatus,
-        killRun,
-        listRunStatuses: () => {
-            const discovered = RunsIndex.discoverRunStateDirs(stateRoot, Number.POSITIVE_INFINITY);
-            const failures = discovered.issues.map((issue) => ({
-                path: issue.path,
-                reason: issue.reason.replaceAll("_", " "),
-            }));
-            const statuses = discovered.stateDirs.flatMap((stateDir) => {
+/** Session shutdown; the caller consumes the exact session lifetime before invoking the canonical stop owner. */
+export function teardownDirectSessionRuns(root, ownerId, isCurrentShutdown, options = {}) {
+    const rows = new Map();
+    const assertScope = () => {
+        if (isCurrentShutdown() !== true)
+            throw new Error("Direct Run shutdown lifetime changed");
+    };
+    const assertCurrent = (stateDir) => {
+        assertScope();
+        const row = rows.get(stateDir);
+        if (!row || !row.unchanged())
+            throw new Error("Direct Run shutdown directory or generation changed");
+        assertScope();
+        return row;
+    };
+    const observe = (stateDir) => {
+        const row = assertCurrent(stateDir);
+        const status = getRunStatus(stateDir);
+        assertCurrent(stateDir);
+        if (status.state_dir !== row.state_dir || status.ownerId !== ownerId || status.run !== row.run || status.run_instance_id !== row.run_instance_id) {
+            throw new Error("Direct Run shutdown status identity changed");
+        }
+        return status;
+    };
+    return RunsParentTeardown.teardownParentRuns(ownerId, {
+        getRunStatus: observe,
+        killRun(stateDir, expected) {
+            const fence = () => { assertCurrent(stateDir); };
+            const result = stopRun(stateDir, "SIGKILL", "run.kill", { ...expected, onLocked: fence }, fence);
+            return Object.hasOwn(result, "stopped") ? { killed: result.stopped, ...result } : result;
+        },
+        listRunStatuses() {
+            assertScope();
+            const discovery = RunsIndex.discoverDirectRunSessionDirs(root, ownerId);
+            assertScope();
+            const failures = discovery.issues.map(issue => ({ path: issue.path, reason: issue.reason }));
+            const statuses = discovery.runs.flatMap(row => {
+                rows.set(row.state_dir, row);
                 try {
-                    return [getRunStatus(stateDir)];
+                    return [observe(row.state_dir)];
                 }
                 catch (error) {
-                    failures.push({
-                        path: stateDir,
-                        reason: error instanceof Error ? error.message : String(error),
-                    });
+                    failures.push({ path: row.state_dir, reason: error instanceof Error ? error.message : String(error) });
                     return [];
                 }
             });
             return { failures, statuses };
         },
-        recordAttempt: (attempt) => {
-            const current = getRunStatus(attempt.stateDir);
-            if (!attempt.runInstanceId ||
-                current.run_instance_id !== attempt.runInstanceId) {
-                throw new Error("run generation changed before teardown evidence");
-            }
-            appendRunTraceEvent(attempt.stateDir, {
-                kind: "run.parent_teardown",
-                summary: `Parent teardown ${attempt.outcome}`,
-                data: {
-                    outcome: attempt.outcome,
-                    owner_id: attempt.ownerId,
-                    reason: attempt.reason,
-                    run: attempt.run,
-                    run_instance_id: attempt.runInstanceId,
-                    trigger: options.trigger ?? "parent_shutdown",
-                },
-                ...(attempt.outcome === "failed" ? { level: "error" } : {}),
-            });
-        },
+        recordAttempt: attempt => recordParentTeardownAttempt(attempt, options, observe, () => {
+            const row = assertCurrent(attempt.stateDir);
+            return row.run_instance_id === attempt.runInstanceId && row.run === attempt.run && attempt.ownerId === ownerId;
+        }),
     });
-    const summaryPath = join(stateRoot, "teardown", `${Date.now()}-${randomUUID()}.json`);
-    try {
-        writeJsonAtomic(summaryPath, RunsParentTeardown.buildBoundedParentTeardownSummary(result, ownerId ?? "unknown", options.trigger ?? "parent_shutdown", new Date().toISOString()));
-        return { ...result, summaryPath };
-    }
-    catch (error) {
-        const failure = {
-            path: summaryPath,
-            reason: `summary: ${error instanceof Error ? error.message : String(error)}`,
-        };
-        return {
-            ...result,
-            discoveryFailed: result.discoveryFailed + 1,
-            discoveryFailures: [...result.discoveryFailures, failure],
-            failed: result.failed + 1,
-        };
-    }
 }
-export function tailRun(runOrDir, lines = 40, session) {
-    const status = getRunStatus(runOrDir, session);
-    const stateDir = String(status.state_dir);
-    const trace = tailFile(join(stateDir, "trace.jsonl"), lines);
-    if (trace)
-        return trace;
-    return (tailFile(join(stateDir, "stdout.log"), lines) ||
-        tailFile(join(stateDir, "stderr.log"), lines));
-}
-export async function sendRunControl(runOrDir, request, options = {}) {
-    const stateDir = resolveRunStateDir(runOrDir, () => options.ownerId);
+export async function sendRunControl(stateDir, request, options = {}) {
     const releaseControlLock = RunsStart.acquireStateStartLock(stateDir);
     let requestFailed = false, requestFailure;
     try {
         const status = getRunStatus(stateDir);
-        const run = String(status.run ?? runOrDir);
+        const run = String(status.run ?? stateDir);
         if (options.ownerId !== undefined && status.ownerId !== options.ownerId) {
             throw Object.assign(new Error(`Run ownership changed: ${run}`), {
                 reason: "owner_mismatch",
@@ -812,16 +886,34 @@ export async function sendRunControl(runOrDir, request, options = {}) {
     }
 }
 export { getRunProcessSignalPlan } from "./runs-control.js";
-function markTerminalProgress(stateDir, phase) {
-    const existing = readJson(join(stateDir, "progress.json"));
-    const progress = existing && typeof existing === "object" && !Array.isArray(existing)
-        ? existing
-        : undefined;
-    writeJsonAtomic(join(stateDir, "progress.json"), buildTerminalProgress(progress, phase));
+function readStopEvidence(path, isCurrent) {
+    if (!isCurrent)
+        return { value: readJson(path), write: (value) => writeJsonAtomic(path, value) };
+    if (isCurrent() !== true)
+        throw new Error("Direct Run stop selection changed");
+    const source = observeOptionalStateJson(path, RUN_RECORD_READ_MAX_BYTES);
+    if (isCurrent() !== true || !source.unchanged())
+        throw new Error("Direct Run stop source changed");
+    const data = source.state === "observed" ? source.value : undefined;
+    return { value: data,
+        write: (value) => writeCheckedRunControlEvidence(path, value, isCurrent, source.unchanged) };
 }
-function finalizeInterruptedExecution(stateDir, phase, signal) {
-    const executionPath = join(stateDir, "execution.json");
-    const manifest = readJson(executionPath);
+function checkedCaptureSize(file) {
+    try {
+        const stat = lstatSync(file);
+        if (!stat.isFile())
+            throw new Error("Direct Run capture evidence unavailable");
+        return stat.size;
+    }
+    catch (error) {
+        if (error?.code === "ENOENT")
+            return 0;
+        throw error;
+    }
+}
+function finalizeInterruptedExecution(stateDir, phase, signal, isCurrent) {
+    const execution = readStopEvidence(join(stateDir, "steps.json"), isCurrent);
+    const manifest = execution.value;
     if (!manifest || typeof manifest !== "object" || Array.isArray(manifest))
         return;
     const record = manifest;
@@ -836,28 +928,24 @@ function finalizeInterruptedExecution(stateDir, phase, signal) {
         const entry = command;
         if (entry.status !== "running" || typeof entry.id !== "string")
             return entry;
-        const captureDir = join(stateDir, "captures", entry.id);
-        const attempts = existsSync(captureDir)
-            ? readdirSync(captureDir)
-                .filter((name) => /^attempt-\d+$/.test(name))
-                .sort()
-                .map((name, index) => {
-                const attemptDir = join(captureDir, name);
-                const stdoutFile = join(attemptDir, "stdout.log");
-                const stderrFile = join(attemptDir, "stderr.log");
-                return {
-                    attempt: index + 1,
-                    stdout: {
-                        path: relative(stateDir, stdoutFile).replaceAll("\\", "/"),
-                        bytes: existsSync(stdoutFile) ? statSync(stdoutFile).size : 0,
-                    },
-                    stderr: {
-                        path: relative(stateDir, stderrFile).replaceAll("\\", "/"),
-                        bytes: existsSync(stderrFile) ? statSync(stderrFile).size : 0,
-                    },
-                };
-            })
-            : [];
+        if (isCurrent && (!/^command-[0-9]+$/u.test(entry.id) || isCurrent() !== true))
+            throw new Error("Direct Run execution evidence unavailable");
+        // Attempts are the step's flat capture files: the first has no suffix, later ones carry `.retry-<n>`.
+        const step = `step-${Number(entry.id.slice("command-".length))}`;
+        const retries = readdirSync(stateDir).flatMap((name) => {
+            const match = new RegExp(`^${step}(?:\\.retry-([1-9][0-9]*))?\\.(?:stdout|stderr)\\.txt$`, "u").exec(name);
+            return match ? [Number(match[1] ?? 0)] : [];
+        });
+        const attempts = [...new Set(retries)].sort((left, right) => left - right).map((retry, index) => {
+            const report = (stream) => {
+                const name = `${step}${retry ? `.retry-${retry}` : ""}.${stream}.txt`, file = join(stateDir, name);
+                return { path: name,
+                    bytes: isCurrent ? checkedCaptureSize(file) : existsSync(file) ? statSync(file).size : 0 };
+            };
+            if (isCurrent && !isCurrent())
+                throw new Error("Direct Run execution evidence unavailable");
+            return { attempt: index + 1, stdout: report("stdout"), stderr: report("stderr") };
+        });
         return {
             ...entry,
             status: phase,
@@ -870,19 +958,38 @@ function finalizeInterruptedExecution(stateDir, phase, signal) {
                 : {}),
         };
     });
-    writeJsonAtomic(executionPath, {
+    execution.write({
         ...record,
         status: phase,
+        active_subagents: 0,
+        completed: typeof record.completed === "number" ? record.completed : 0,
+        failures: Array.isArray(record.failures) ? record.failures : [],
         commands,
         updated_at: completedAt,
     });
 }
-function stopRun(runOrDir, signal, event, expected = {}) {
-    const stateDir = resolveRunStateDir(runOrDir, () => expected.ownerId);
-    const releaseControlLock = RunsStart.acquireStateStartLock(stateDir);
+function stopRun(stateDir, signal, event, expected = {}, shutdownFence, selection) {
+    const lifecycle = selection ? RunsStart.runLifecycleLockTarget(stateDir) : undefined;
+    const lockPath = lifecycle && mutationLockPath(lifecycle);
+    const isCurrent = selection && (() => mutationLockPath(lifecycle) === lockPath && selection.unchanged() === true);
+    const check = isCurrent && (() => { if (!isCurrent())
+        throw new Error("Direct Run stop selection changed"); });
+    check?.();
+    const releaseControlLock = selection ? RunsStart.acquireStateStartLock(stateDir, { expectedLockPath: lockPath })
+        : RunsStart.acquireStateStartLock(stateDir);
+    let stopFailed = false, stopFailure;
     try {
         expected.onLocked?.();
-        const status = getRunStatus(stateDir);
+        check?.();
+        const status = selection ? (() => {
+            const meta = readStopEvidence(join(stateDir, "run.json"), isCurrent).value;
+            if (!meta || typeof meta !== "object" || Array.isArray(meta) || meta.run !== selection.run ||
+                meta.ownerId !== selection.ownerId || meta.state_dir !== stateDir || meta.run_instance_id !== selection.runInstanceId) {
+                throw new Error("Direct Run stop identity changed");
+            }
+            return buildRunStatus(stateDir, meta, path => readStopEvidence(path, isCurrent).value, "none");
+        })() : getRunStatus(stateDir);
+        check?.();
         if (expected.ownerId !== undefined &&
             status.ownerId !== expected.ownerId) {
             return { stopped: false, reason: "ownership changed", status };
@@ -918,25 +1025,30 @@ function stopRun(runOrDir, signal, event, expected = {}) {
         }
         let signalResult;
         try {
-            signalResult = signalOwnedRunProcess(pid, signal, status.process_identity);
+            shutdownFence?.();
+            signalResult = signalOwnedRunProcess(pid, signal, status.process_identity, check ? { beforeDispatch: check } : undefined);
         }
         catch (error) {
             throw error;
         }
-        appendRunTraceEvent(stateDir, {
-            kind: event,
+        check?.();
+        const trace = {
             summary: `${event === "run.kill" ? "Killed" : "Cancelled"} Run process`,
             data: { pid, signal, ...signalResult },
-        });
-        markTerminalHandled(stateDir, { event, signal });
+        };
+        if (isCurrent)
+            appendGuardedRunKillTrace(stateDir, trace, isCurrent);
+        else
+            appendRunTraceEvent(stateDir, { kind: event, ...trace });
+        check?.();
+        markTerminalHandled(stateDir, { event, signal }, isCurrent);
         if (event === "run.kill") {
-            finalizeInterruptedExecution(stateDir, "killed", signal);
-            markTerminalProgress(stateDir, "killed");
+            finalizeInterruptedExecution(stateDir, "killed", signal, isCurrent);
         }
         if (event === "run.cancel") {
             finalizeInterruptedExecution(stateDir, "cancelled", signal);
-            markTerminalProgress(stateDir, "cancelled");
         }
+        check?.();
         return {
             stopped: true,
             pid,
@@ -945,67 +1057,74 @@ function stopRun(runOrDir, signal, event, expected = {}) {
             state_dir: stateDir,
         };
     }
+    catch (error) {
+        stopFailed = true;
+        stopFailure = error;
+        throw error;
+    }
     finally {
-        releaseControlLock();
+        try {
+            releaseControlLock();
+        }
+        catch (releaseError) {
+            if (stopFailed)
+                throw new AggregateError([stopFailure, releaseError], "Run stop and lifecycle release failed; effects may already exist.", { cause: stopFailure });
+            throw releaseError;
+        }
     }
 }
-export function markRunTerminalNotificationHandled(stateDir, status, expectedRunInstanceId) {
+export function markRunTerminalNotificationHandled(stateDir, status, expectedRunInstanceId, direct) {
+    if (!direct.isCurrent())
+        return false;
     const releaseLock = RunsStart.acquireStateStartLock(stateDir);
     try {
-        if (!existsSync(join(stateDir, "run.json")))
+        if (!direct.isCurrent() || !existsSync(join(stateDir, "run.json")))
             return false;
         const current = getRunStatus(stateDir);
-        if (current.run_instance_id !== expectedRunInstanceId ||
-            current.status !== status)
+        if (current.run_instance_id !== expectedRunInstanceId || current.status !== status ||
+            current.ownerId !== direct.ownerId || current.state_dir !== stateDir || !direct.isCurrent())
             return false;
         markTerminalHandled(stateDir, {
             event: "run.notification",
             run_instance_id: expectedRunInstanceId,
             status,
-        });
-        rmSync(join(stateDir, "terminal-delivery-failure.json"), { force: true });
-        return true;
+        }, direct.isCurrent);
+        return direct.isCurrent();
     }
     finally {
         releaseLock();
     }
 }
-export function markRunSteerPresentationHandled(stateDir, expectedRunInstanceId, eventId, steerId) {
+export function markRunSteerPresentationHandled(stateDir, expectedRunInstanceId, eventId, steerId, direct) {
+    if (!direct.isCurrent())
+        return false;
     const releaseLock = RunsStart.acquireStateStartLock(stateDir);
     try {
-        if (!existsSync(join(stateDir, "run.json")))
+        if (!direct.isCurrent())
             return false;
-        const current = getRunStatus(stateDir);
-        if (current.run_instance_id !== expectedRunInstanceId)
+        const identity = readRunIdentity(stateDir, { run: direct.run, ownerId: direct.ownerId, run_instance_id: expectedRunInstanceId });
+        if (identity.state !== "available" || identity.local_path !== stateDir || !identity.unchanged() || !direct.isCurrent())
             return false;
-        appendRunTraceEvent(stateDir, {
-            data: {
-                event_id: eventId,
-                run_instance_id: expectedRunInstanceId,
-                steer_id: steerId,
-            },
-            kind: "delivery.steer_presented",
-        });
+        recordGuardedRunSteerPresentation(stateDir, { event_id: eventId, run_instance_id: expectedRunInstanceId, steer_id: steerId }, () => direct.isCurrent() && identity.unchanged() && direct.isCurrent());
         return true;
     }
     finally {
         releaseLock();
     }
 }
-export function cancelRun(runOrDir, expected = {}) {
-    const result = stopRun(runOrDir, "SIGTERM", "run.cancel", expected);
-    return Object.hasOwn(result, "stopped")
-        ? { cancelled: result.stopped, ...result }
-        : result;
+/** Internal flat Inspector stop port. No name resolution, replay, or whole-scope closure claim. */
+export function killDirectRun(selection) {
+    const { stateDir, run, ownerId, runInstanceId } = selection;
+    if (!isAbsolute(stateDir) || !runInstanceId || !isDirectRunName(run) ||
+        Paths.directRunSessionPaths(dirname(dirname(stateDir)), ownerId)?.directory !== dirname(stateDir) ||
+        stateDir !== join(dirname(stateDir), run) || selection.unchanged() !== true) {
+        throw new Error("Direct Run stop selection unavailable");
+    }
+    const result = stopRun(stateDir, "SIGKILL", "run.kill", { ownerId, runInstanceId }, undefined, selection);
+    return { killed: result.stopped === true, ...(result.stopped === true ? result : { reason: result.reason }) };
 }
-export function archiveRun(runOrDir, expected = {}) {
-    return retainRun(resolveRunStateDir(runOrDir, () => expected.ownerId), "archive", expected, getRunStatus);
-}
-export function pruneRun(runOrDir, options = {}, expected = {}) {
-    return retainRun(resolveRunStateDir(runOrDir, () => expected.ownerId), "prune", expected, getRunStatus, options);
-}
-export function killRun(runOrDir, expected = {}) {
-    const result = stopRun(runOrDir, "SIGKILL", "run.kill", expected);
+export function killRun(stateDir, expected = {}) {
+    const result = stopRun(stateDir, "SIGKILL", "run.kill", expected);
     return Object.hasOwn(result, "stopped")
         ? { killed: result.stopped, ...result }
         : result;

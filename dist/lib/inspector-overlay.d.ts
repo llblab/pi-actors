@@ -6,29 +6,20 @@
 import { type Theme } from "@earendil-works/pi-coding-agent";
 import { type TUI } from "@earendil-works/pi-tui";
 import * as ActorInspector from "./inspector.ts";
-import * as TraceProjection from "./trace-projection.ts";
-export type ActorInspectorTab = "recipe" | "trace" | "control";
+export type ActorInspectorTab = "recipe" | "trace" | "status";
 export interface ActorInspectorActionResult {
     ok: boolean;
     message: string;
 }
-export interface ActorInspectorOverlayOptions {
+export type ActorInspectorOverlayOptions = {
+    direct: ActorInspector.DirectActorInspectorAccess;
     done: () => void;
-    killRun?: (run: string, runInstanceId: string) => ActorInspectorActionResult;
-    ownerId: string;
-    readRuns?: typeof ActorInspector.readActorInspectorRuns;
-    readTrace?: typeof TraceProjection.projectRunTrace;
-    stateRoot: string;
     theme: Theme;
     tui: TUI;
-}
+};
 export declare class ActorInspectorOverlay {
     private readonly done;
-    private readonly killRun?;
-    private readonly ownerId;
-    private readonly readRuns;
-    private readonly readTrace;
-    private readonly stateRoot;
+    private readonly direct;
     private readonly theme;
     private readonly tui;
     private readonly refreshTimer;
@@ -47,9 +38,11 @@ export declare class ActorInspectorOverlay {
     private killDialogScroll;
     private killDialogPageRows;
     private rowIndex;
-    private runCache?;
+    private directList?;
+    private renderedDirectRun?;
     private selectedTraceId?;
     private controlCache?;
+    private directControlRun?;
     private controlSelection?;
     private runIndex;
     private selectorIndex;
@@ -57,6 +50,7 @@ export declare class ActorInspectorOverlay {
     private tabIndex;
     private traceCache?;
     private traceDetail?;
+    private directTraceDetail?;
     private traceSourceIndex;
     constructor(options: ActorInspectorOverlayOptions);
     dispose(): void;
@@ -66,6 +60,8 @@ export declare class ActorInspectorOverlay {
     private renderInspector;
     private get tab();
     private runs;
+    private directSelection;
+    private stillSelected;
     private contentViewportRows;
     private resetContentPosition;
     private cycleRun;
@@ -79,6 +75,7 @@ export declare class ActorInspectorOverlay {
     private renderKillDialog;
     private renderRunControl;
     private renderTabs;
+    private canShowStatusKill;
     private renderContent;
     private modalUnderlay;
     private compositePopup;
@@ -94,10 +91,9 @@ export declare class ActorInspectorOverlay {
     private agentDetailSegments;
     private metadataText;
     private agentDetailProjection;
-    private controlDocument;
-    /** Every evidence read for a listed Run resolves inside the owner's session namespace. */
-    private runStateDir;
     private controlObservation;
+    private statusOverview;
+    private directControlObservation;
     private selectedControl;
     private openControlList;
     private handleControlInput;
@@ -106,10 +102,10 @@ export declare class ActorInspectorOverlay {
     private traceSources;
     private traceSource;
     private traceItems;
-    private readRunMeta;
     private documentProjection;
     private wrapDocument;
     private keyHints;
+    private statusKillHint;
     private renderKeyHints;
     private statusColor;
     private footerBorder;

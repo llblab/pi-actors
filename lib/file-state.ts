@@ -82,6 +82,8 @@ function lockOwnerStatus(lockPath: string): "alive" | "dead" | "unknown" {
 }
 
 export interface FileMutationLockOptions {
+  /** Optional comparison of the actual computed key before staging or waiting; never an alternate lock address. */
+  expectedLockPath?: string;
   onBeforeLockPublish?(): void;
   onBeforeReclaimRemove?(): void;
   onContention?(): void;
@@ -196,6 +198,10 @@ export function acquireFileMutationLock(
 ): () => void {
   mkdirSync(FILE_MUTATION_LOCK_ROOT, { recursive: true });
   const lockPath = mutationLockPath(path);
+  const expectedLockPath = options.expectedLockPath;
+  if (expectedLockPath !== undefined && expectedLockPath !== lockPath) {
+    throw new Error("File mutation lock address changed before acquisition.");
+  }
   const deadline = Date.now() + FILE_MUTATION_LOCK_TIMEOUT_MS;
   const token = randomUUID();
   const pendingPath = prepareLockBoundary(lockPath, token, options.onBeforeLockPublish);
@@ -297,10 +303,15 @@ function replaceFileWithRetry(source: string, target: string): void {
 export function writeTextAtomic(
   path: string,
   content: string,
-  options: { exclusive?: boolean; onBeforeReplace?(): void } = {},
+  options: { exclusive?: boolean; createParent?: boolean; retryReplacement?: false; stagingParentUnchanged?(): boolean;
+    onBeforeReplace?(): void } = {},
 ): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tempPath = `${path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+  if (options.createParent !== false) mkdirSync(dirname(path), { recursive: true });
+  const parentUnchanged = options.stagingParentUnchanged;
+  if (parentUnchanged && parentUnchanged() !== true) throw new Error("Atomic write staging parent changed.");
+  // Stage beside the target without overflowing a common filesystem component limit.
+  const suffix = `.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+  const tempPath = Buffer.byteLength(basename(path) + suffix) <= 255 ? path + suffix : join(dirname(path), suffix);
   try {
     writeFileSync(tempPath, content, "utf8");
     options.onBeforeReplace?.();
@@ -308,10 +319,12 @@ export function writeTextAtomic(
       // Publish a complete new file atomically without clobbering an uncooperative creator.
       linkSync(tempPath, path);
       unlinkSync(tempPath);
-    } else replaceFileWithRetry(tempPath, path);
+    } else if (options.retryReplacement === false) renameSync(tempPath, path);
+    else replaceFileWithRetry(tempPath, path);
   } catch (error) {
     try {
-      unlinkSync(tempPath);
+      // Do not unlink through a known replacement of the originally selected parent.
+      if (!parentUnchanged || parentUnchanged() === true) unlinkSync(tempPath);
     } catch {
       /* best effort */
     }

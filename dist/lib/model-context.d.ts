@@ -31,16 +31,6 @@ export interface CurrentPolicyProvenance {
     model: CurrentPolicyAxisProvenance;
     thinking: CurrentPolicyAxisProvenance;
 }
-export interface CurrentPolicyRecipeSummary {
-    model?: {
-        inherited_defaults?: string[];
-        public_args?: string[];
-    };
-    thinking?: {
-        inherited_defaults?: string[];
-        public_args?: string[];
-    };
-}
 export declare function getCurrentModelPattern(ctx: CurrentModelContext | undefined): string | undefined;
 export declare function getCurrentThinkingLevel(ctx: CurrentModelContext | undefined): string | undefined;
 export declare function withCurrentModelValues<T extends Record<string, unknown>>(values: T, ctx: CurrentModelContext | undefined): T & Record<string, unknown>;
@@ -49,8 +39,3 @@ export declare function describeCurrentPolicyProvenance(input: {
     template: unknown;
     values?: Record<string, unknown>;
 }): CurrentPolicyProvenance;
-export declare function describeRecipeCurrentPolicy(input: {
-    args?: unknown;
-    defaults?: Record<string, unknown>;
-    template: unknown;
-}): CurrentPolicyRecipeSummary | undefined;

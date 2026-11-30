@@ -13,12 +13,10 @@ import { join } from "node:path";
 import test from "node:test";
 
 import type { RegisteredTool } from "../lib/config.ts";
-import { getRunStateRoot } from "../lib/paths.ts";
 import { createRecipeResolutionContext } from "../lib/recipes-context.ts";
 import { executeRegisterTool } from "../lib/registry.ts";
 import {
   createActiveSkillRecipeContext,
-  inventoryActiveSkillRecipeComponents,
   readResolvedRecipeConfig,
 } from "../lib/recipes-references.ts";
 import {
@@ -26,14 +24,13 @@ import {
   discoverRecipeSources,
   toRegisteredTool,
 } from "../lib/recipes-discovery.ts";
-import { readRecipeUsage } from "../lib/recipes-usage.ts";
 import {
   createAutoToolsRuntime,
   createRecipeToolReloadWatcher,
 } from "../lib/runtime.ts";
-import { createInspectToolDefinition } from "../lib/tools-inspect.ts";
 import { createRuntimeToolDefinition } from "../lib/tools-local.ts";
 import { createSpawnToolDefinition } from "../lib/tools-spawn.ts";
+import { fixtureFlatLaunchContext } from "./fixtures/flat-launch.ts";
 import { observeFixtureBirth, captureFixtureBirths, bindFixtureBirth, joinFixtureRunners, requireFreshFixtureAbsence, throwFixtureErrors, type FixtureBirth } from "./fixtures/runner-completion.ts";
 
 test("Normalized foreign host collisions refuse registration, update and discovery without migrating saved Recipe identities", async () => {
@@ -192,9 +189,6 @@ async function writeSkillRecipe(
 
 test("0.46.1 registration truth journey closes the live Skill-wrapper contradiction", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-registration-truth-"));
-  const timingModule = "./fixtures/windows-native-timing.mjs";
-  const { enrollTiming, markTiming } = await import(timingModule);
-  const timing = enrollTiming(root, "registration", true);
   const errors: unknown[] = [];
   const capture = captureFixtureBirths(t);
   const joins: { birth: FixtureBirth; path: string }[] = [];
@@ -205,7 +199,6 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
   const launchDirs: string[] = [];
   let dispatchEntered = false, cleanupProven = false;
   try {
-    markTiming("registration_launch");
     const skillsRoot = join(root, "skills");
     const recipeRoot = join(root, "user-recipes");
     const mediaDir = await writeSkillRecipe(
@@ -238,6 +231,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
       root,
       skillContext,
     );
+    const launch = { ...fixtureFlatLaunchContext(join(root, "runs-flat"), "registration-truth-session", root), recipeResolutionContext };
     dispatchEntered = true;
     const spawnResult = await createSpawnToolDefinition().execute(
       "registration-truth-spawn",
@@ -248,7 +242,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
       },
       undefined,
       undefined,
-      { recipeResolutionContext, cwd: root },
+      launch,
     );
     launchDirs.push(String(spawnResult.details.state_dir));
     joins.push({ birth: bindFixtureBirth(capture.births, spawnResult.details.pid), path: join(String(spawnResult.details.state_dir), "result.json") });
@@ -324,7 +318,6 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
     ]);
     assert.deepEqual(registration.details.next_actions, [
       "call tool music_player",
-      "actors_inspect target=tool:music_player view=status",
     ]);
     assert.equal("config" in registration.details, false);
     assert.equal("template" in registration.details, false);
@@ -358,7 +351,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
       {
         root: recipeRoot,
         defaultTool: true,
-        mutableUsage: true,
+        userRegistry: true,
         resolutionContext: recipeResolutionContext,
       },
     ]);
@@ -374,16 +367,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
       discoveredTool,
       async () => ({ code: 0, killed: false, stderr: "", stdout: "" }),
     );
-    const inspectedTool = await createInspectToolDefinition({
-      getTool: (name) => (name === "music_player" ? toolDefinition : undefined),
-    }).execute(
-      "inspect-music-player",
-      { target: "tool:music_player", view: "schema" },
-      undefined,
-      undefined,
-      {},
-    );
-    const properties = inspectedTool.details.parameters.properties as Record<
+    const properties = toolDefinition.parameters.properties as Record<
       string,
       Record<string, unknown>
     >;
@@ -405,12 +389,12 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
       "registration-truth-wrapper-spawn",
       {
         as: `run:${wrapperRunId}`,
-        file: wrapperPath,
+        recipe: wrapperPath,
         values: { command: "status" },
       },
       undefined,
       undefined,
-      { recipeResolutionContext, cwd: root },
+      launch,
     );
     launchDirs.push(String(wrapperSpawn.details.state_dir));
     joins.push({ birth: bindFixtureBirth(capture.births, wrapperSpawn.details.pid), path: join(String(wrapperSpawn.details.state_dir), "result.json") });
@@ -419,11 +403,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
       { command: "status", run_id: toolRunId },
       undefined,
       undefined,
-      {
-        cwd: root,
-        recipeResolutionContext,
-        sessionManager: { getSessionId: () => "registration-truth-session" },
-      },
+      launch,
     );
     launchDirs.push(String(toolInvocation.details.state_dir));
     joins.push({ birth: bindFixtureBirth(capture.births, toolInvocation.details.pid), path: join(String(toolInvocation.details.state_dir), "result.json") });
@@ -431,9 +411,6 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
     assert.equal(new Set(joins.map(({ birth }) => birth)).size, 3);
     assert.equal(wrapperSpawn.details.launch_kind, "spawn");
     assert.equal(toolInvocation.details.launch_kind, "tool");
-    const usage = readRecipeUsage(wrapperPath);
-    assert.equal(usage?.launch_kind, "tool");
-    assert.equal(usage?.tool_calls, 1);
     await assert.rejects(
       executeRegisterTool(
         {
@@ -455,19 +432,12 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
           setActiveTools: () => undefined,
         },
       ),
-      /missing\/task.*validation failed.*diagnostics_summary: "Active Skill Recipe not found: missing\/task.*active_skills_summary: "music-player, stale".*instruction: "actors_inspect target=recipes view=doctor identity=missing\/task/s,
+      /missing\/task.*validation failed.*diagnostics_summary: "Active Skill Recipe not found: missing\/task.*active_skills_summary: "music-player, stale"/s,
     );
     await assert.rejects(
       readFile(join(recipeRoot, "missing_tool.json"), "utf8"),
     );
 
-    const inventory = inventoryActiveSkillRecipeComponents(skillContext);
-    assert.equal(inventory.partial, true);
-    assert.equal(
-      inventory.components.some((component) => component.identity === "music-player/playback"),
-      true,
-    );
-    assert.match(inventory.rejected[0].reason, /Recipe\.name was removed/);
     assert.equal(
       readResolvedRecipeConfig(join(mediaDir, "recipes", "playback.json"), [], {
         skillContext,
@@ -479,10 +449,8 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
   finally {
     // Birth-time listeners record close during the independent journey. All joins
     // now share one deliberately amended 10s acceptance-phase watchdog.
-    try { markTiming("result_wait"); } catch (error) { errors.push(error); }
     try { await joinFixtureRunners(joins); cleanupProven = joins.length === 3; } catch (error) { errors.push(error); }
     try { capture.restore(); } catch (error) { errors.push(error); }
-    try { timing.finish(); } catch (error) { errors.push(error); }
     if (errors.length === 0 && (!dispatchEntered || cleanupProven)) {
       try {
         for (const [index, { birth }] of joins.entries()) {
@@ -596,7 +564,7 @@ test("registration truth rejects inactive, malformed, mistyped, and ambiguous wr
     assert.equal(inactive.validated, false);
     assert.match(
       inactive.diagnostics[0],
-      /Active Skill Recipe not found: music-player\/playback.*Owning Skill "music-player" is not active.*Next: activate Skill music-player.*actors_inspect target=recipes view=doctor identity=music-player\/playback/s,
+      /Active Skill Recipe not found: music-player\/playback.*Owning Skill "music-player" is not active.*Activate Skill music-player\./s,
     );
 
     const liveContext = createRecipeResolutionContext(
@@ -633,7 +601,7 @@ test("registration truth rejects inactive, malformed, mistyped, and ambiguous wr
     assert.equal(ambiguous.validated, false);
     assert.match(
       ambiguous.diagnostics[0],
-      /Duplicate active Skill identity music-player \(2 active definitions\).*Next: actors_inspect target=recipes view=doctor identity=music-player\/playback/s,
+      /Duplicate active Skill identity music-player \(2 active definitions\).*Keep one active definition/s,
     );
     assert.doesNotMatch(ambiguous.diagnostics[0], new RegExp(root));
   } finally {

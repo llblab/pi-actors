@@ -12,13 +12,12 @@ import * as Control from "./control.ts";
 import { acquireFileMutationLock, writeTextAtomic } from "./file-state.ts";
 import * as Limits from "./limits.ts";
 import {
-  classifyRunControlRecord, computeRunControlCapacity, decideRunControlAdmission,
+  classifyRunControlRecord, classifyRunControlStatus, computeRunControlCapacity, decideRunControlAdmission,
   runControlStatusTimestamp, type RunControlAdmissionErrorDetails,
   type RunControlAdmissionIntegrity, type RunControlStatus,
 } from "./run-evidence-policy.ts";
-import type { JsonlReadResult, StateReadDiagnostic } from "./state-readers.ts";
+import { observeOptionalStateJsonl, type JsonlReadResult, type StateReadDiagnostic } from "./state-readers.ts";
 
-export { RUN_CONTROL_TERMINAL_LIMIT } from "./limits.ts";
 export type { RunControlStatus } from "./run-evidence-policy.ts";
 export interface RunControlRecord {
   id: string;
@@ -42,9 +41,6 @@ function admissionError(details: RunControlAdmissionErrorDetails): Error {
     : `Run Control journal integrity failed: ${details.integrity_reason ?? "unknown"}`), details);
 }
 
-const STATUSES = new Set<RunControlStatus>([
-  "queued", "delivered", "claimed", "handled", "failed",
-]);
 export function runControlsFile(stateDir: string): string {
   return join(stateDir, "controls.jsonl");
 }
@@ -83,9 +79,11 @@ export function readRunControlJournalFromStateDir(stateDir: string): JsonlReadRe
     return { diagnostics: [{ message: String(error), path }], records: [] };
   } finally { closeSync(fd); }
 }
-export function readRunControlsFromStateDir(stateDir: string): RunControlRecord[] {
-  return readRunControlJournalFromStateDir(stateDir).records as RunControlRecord[];
+/** Checked local journal observation; raw records stay inside their consuming projection. */
+export function observeRunControlJournal(stateDir: string) {
+  return observeOptionalStateJsonl(runControlsFile(stateDir), Limits.RUN_CONTROL_JOURNAL_MAX_BYTES);
 }
+
 function acquireRunControlsLock(stateDir: string): () => void {
   return acquireFileMutationLock(runControlsFile(stateDir));
 }
@@ -133,7 +131,7 @@ function controlIntegrity(value: unknown, runInstanceId: string): RunControlAdmi
   const record = value as Record<string, unknown>;
   if (typeof record.id !== "string" || !record.id ||
       typeof record.run_instance_id !== "string" || !record.run_instance_id ||
-      typeof record.status !== "string" || !STATUSES.has(record.status as RunControlStatus) ||
+      typeof record.status !== "string" || classifyRunControlStatus(record.status) === undefined ||
       (record.error !== undefined && typeof record.error !== "string")) return "invalid_record";
   try {
     Control.normalizeControlAction(record.action);

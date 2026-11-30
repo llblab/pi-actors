@@ -2,6 +2,13 @@
 
 A Recipe is a reusable executable definition. Address a maintained component as `<active-skill>/<direct-filename-stem>` or use an explicit `.json` / `.md` path. Recipe files do not declare their own top-level `name`.
 
+## Write and prove a Recipe
+
+1. Name the reusable outcome and its caller inputs. Put the definition in an explicit project file while testing; move it into the owning Skill's `recipes/` only if the Skill should ship it. A JSON Recipe holds the definition directly. A Markdown Recipe can put fields in YAML frontmatter and the command in a `template` fence.
+2. Give it a short `description`, typed `args` such as `text:string` and `report:path`, and `defaults` only for declared inputs. Use placeholders for values, not shell interpolation: commands run without a shell. Start with one command; use an ordered array for a pipeline and named imports for maintained steps. Use `{skill_dir}` for a helper shipped by the owning Skill, not an installed absolute path.
+3. Choose the execution boundary. `actors_spawn` runs either kind as a Run. Set `async: true` when a future registered tool needs to return a Run receipt rather than wait inline. Declare `artifacts` only for files the workload is meant to write; a declaration alone does not create one. Give outputs their own path, not a runtime record such as `steps.json`, `endpoint.json`, `controls.jsonl` or `launch-request-<digest>.json` at the Run root.
+4. Spawn the explicit file with small inputs and a disposable output path. Read the completion, then verify the artifact or refusal you expected. A validation pass alone does not execute the workload. Register or publish only if requested.
+
 ## Direct delegation
 
 Use direct delegation when the root remains fundamentally the same capability under a different persistent name, description, or caller default:
@@ -21,20 +28,30 @@ The delegated root inherits async behavior, args and types, defaults, artifacts,
 
 ## Named import composition
 
-Use imports when authoring a graph with reusable named nodes:
+Use imports when authoring a graph with reusable named steps. In a sequence, a step can read the preceding step's output on stdin. The Run can also pass evidence references with that text. Save this example as `save-message.json` in a scratch directory; it needs Node.js and the active `actors` Skill but no model call.
 
 ```json
 {
-  "imports": {
-    "review": "swarm/quorum-review",
-    "report": "artifacts/report"
-  },
+  "description": "Save a message and its Run evidence reference to a new file",
+  "async": true,
+  "imports": { "save": "actors/file-write" },
+  "args": ["text:string", "report:path"],
+  "defaults": { "text": "Hello from a Recipe." },
+  "artifacts": { "report": "{report}" },
   "template": [
-    { "name": "review" },
-    { "name": "report" }
+    "node -e \"process.stdout.write(process.argv[1])\" {text}",
+    { "name": "save", "failure": "root", "values": { "path": "{report}" } }
   ]
 }
 ```
+
+```text
+actors_spawn recipe=./save-message.json values={"report":"./message.txt"}
+```
+
+Wait for successful completion and check `message.txt` for `Hello from a Recipe.` followed by a line starting with `ACTOR_EVIDENCE_REF:` naming the source step in this Run's `steps.json`. A second call with the same path must fail without replacing the file: `failure: "root"` makes this required step's refusal fail the whole Run.
+
+`actors/file-write` writes its stdin as received, in `create` (default; fails if the file exists), `overwrite` or `append` mode, creates parent directories and prints the path and byte count, which becomes the Run's output. Use it for a file that must live at your path or outlast the Run; every Run already keeps its own output.
 
 Imports are local definitions inside one execution graph. An imported child does not automatically make its Control contract the root Run's Control contract. Do not use imports merely to wrap one Recipe with defaults.
 
@@ -42,10 +59,16 @@ Imports are local definitions inside one execution graph. An imported child does
 
 Callers provide only the effective public args. The runtime owns Recipe/Skill location, Run state, Trace, generation, owner/session, and related execution origins. Never declare, default, or override runtime-owned inputs.
 
-Keep selected model, thinking, mission, concurrency, quorum, and timeout caller-owned unless the capability Skill documents stable policy.
+Default every `model` and `thinking` argument to `{current_model}` and `{current_thinking}` so a launch uses the coordinator's own unless told otherwise; a `pi -p` command that names neither gets them too. Implicit flags are added per command, including print input from `@file` or stdin, and need not appear in the launch receipt. For a plain print command whose inherited settings should be visible in the receipt, declare them with `--model {current_model} --thinking {current_thinking}`. Keep mission, concurrency, quorum, and timeout caller-owned unless the capability Skill documents stable policy.
+
+A word that expands to empty is omitted from argv, even when quoted. Put optional positional values last or give them nonempty defaults. Use `{all?--all:}` for a standalone optional flag; `--name {value}` leaves `--name` behind if `value` is empty.
+
+For a long-lived helper that consumes Controls, use [controlled-service authoring](./services.md). Omit Control for one-shot Runs.
+
+For Run diagnostics, use the maintained `actors/run-summary`, `actors/run-state-files`, or `actors/run-ops-snapshot` Recipe. Pass the intended `state_root` when not using the Recipe default. For the two reports, this is the **parent of session directories**: they select `<state_root>/<session>/<run>/run.json`, not root-level or pre-session records. These reports cover the supplied tree, not the current Pi session; supplying a session directory does not change their two-level selection. The default names `~/.pi/agent/tmp/pi-actors`, not a host-selected custom root. `run-state-files` is a recursive filename search, not an ownership check; supply an absolute `state_root` rather than relying on shell expansion. For same-session evidence, use `actors_inspect` and ordinary file reads. In `run-ops-snapshot`, use an exact `<session>/<run>` label or a unique bare name from that report. `trace_unavailable` means the report could not select a row, not that the Trace was empty or the Run does not exist. A selector is not a Trace file path. Treat report recommendations as observations from that tree: `running-stale` means an old selected timestamp with reported running status, not confirmed activity, stale Control, or permission to act. Recheck the exact owned Run with `actors_inspect` before using a recommendation.
 
 ## Resolution behavior
 
-Exact resolution uses the current immutable session Skill context. An invalid unrelated component may make catalog inventory partial, but it must not block an unrelated exact valid identity. A disabled, missing, ambiguous, or changed target fails closed without ambient fallback.
+Exact resolution uses the current immutable session Skill context. An invalid unrelated component never blocks an exact valid identity. A disabled, missing, ambiguous, or changed target fails closed without ambient fallback.
 
 If direct spawn and persistent admission disagree for the same identity, stop and diagnose. Do not switch to an absolute helper path, copy the source contract, or execute the helper directly.

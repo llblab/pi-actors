@@ -37,7 +37,6 @@ export interface TemplateRecipeDefinition {
     recover?: CommandTemplateValue;
     repeat?: number;
     values?: Record<string, unknown>;
-    usage?: Record<string, unknown>;
 }
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
     name?: string;
@@ -80,30 +79,12 @@ export interface ActiveSkillRecipeContext {
 export declare function createActiveSkillRecipeContext(skills: ActiveSkillRecipeSource[]): ActiveSkillRecipeContext;
 export declare const EMPTY_ACTIVE_SKILL_RECIPE_CONTEXT: ActiveSkillRecipeContext;
 export declare function getActiveSkillRecipeNamespaces(context: ActiveSkillRecipeContext): Record<string, string[]>;
-export interface ActiveSkillRecipeComponent {
-    file: string;
-    identity: string;
-    imports: Record<string, string>;
-    skill: string;
-    stem: string;
-}
-export interface SkillRecipeComponentDiagnostic {
-    file?: string;
-    reason: string;
-    skill: string;
-    stem?: string;
-}
-export interface SkillRecipeComponentInventory {
-    components: ActiveSkillRecipeComponent[];
-    partial: boolean;
-    rejected: SkillRecipeComponentDiagnostic[];
-}
-export declare function inventoryActiveSkillRecipeComponents(context: ActiveSkillRecipeContext): SkillRecipeComponentInventory;
-export declare function listActiveSkillRecipeComponents(context: ActiveSkillRecipeContext): ActiveSkillRecipeComponent[];
 export declare function resolveRecipePath(value: string, baseDir?: string): string;
 export declare function resolveRecipeReferencePath(value: unknown, baseDir?: string, context?: ActiveSkillRecipeContext): string | undefined;
 export declare function getRecipePath(value: unknown, baseDir?: string, context?: ActiveSkillRecipeContext): string | undefined;
 export declare function diagnoseRawRecipeConfigFailure(path: string): string | undefined;
+/** Decode already selected text with the raw Recipe grammar; performs no path lookup or admission. */
+export declare function parseRawRecipeConfigText(path: string, content: string): Record<string, unknown> | undefined;
 export declare function readRawRecipeConfig(path: string): Record<string, unknown> | undefined;
 export declare function getRecipeIdFromPath(file: string): string;
 export declare function readResolvedRecipeConfig(file: string, stack?: string[], options?: ReadResolvedRecipeConfigOptions): TemplateRecipeConfig | undefined;

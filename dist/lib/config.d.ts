@@ -18,17 +18,8 @@ export interface RegisteredTool {
     storedDefaults?: Record<string, string>;
     sourcePath?: string;
 }
-export interface LoadConfigResult {
-    tools: Map<string, RegisteredTool>;
-    warnings: string[];
-    changed: boolean;
-}
-export declare function serializeTools(source: Map<string, RegisteredTool>): Record<string, unknown>;
-export declare function saveTools(path: string, source: Map<string, RegisteredTool>): string | undefined;
-export declare function getStoredEntries(raw: unknown): Array<[string | undefined, unknown]>;
 export declare function normalizeStoredTool(key: string | undefined, value: unknown, reservedToolNames: Set<string>): {
     cfg?: RegisteredTool;
     changed: boolean;
     warning?: string;
 };
-export declare function loadToolConfig(path: string, reservedToolNames: Set<string>): LoadConfigResult;

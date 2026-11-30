@@ -42,17 +42,6 @@ export interface CurrentPolicyProvenance {
   thinking: CurrentPolicyAxisProvenance;
 }
 
-export interface CurrentPolicyRecipeSummary {
-  model?: {
-    inherited_defaults?: string[];
-    public_args?: string[];
-  };
-  thinking?: {
-    inherited_defaults?: string[];
-    public_args?: string[];
-  };
-}
-
 export function getCurrentModelPattern(
   ctx: CurrentModelContext | undefined,
 ): string | undefined {
@@ -126,11 +115,6 @@ function modelPolicyKeyMatches(key: string): boolean {
 
 function thinkingPolicyKeyMatches(key: string): boolean {
   return /(^|_)(thinking|thinking_level)$/.test(key);
-}
-
-function argName(token: unknown): string | undefined {
-  if (typeof token !== "string") return undefined;
-  return token.split(":")[0]?.trim() || undefined;
 }
 
 function collectPolicyDefaults(
@@ -303,57 +287,5 @@ export function describeCurrentPolicyProvenance(input: {
         "current_thinking",
       ),
     }),
-  };
-}
-
-function publicPolicyArgs(
-  args: unknown,
-  matches: (key: string) => boolean,
-): string[] {
-  return Array.isArray(args)
-    ? args
-        .map(argName)
-        .filter((key): key is string => Boolean(key && matches(key)))
-        .sort()
-    : [];
-}
-
-function nonEmptyAxisRecipeSummary(
-  inheritedDefaults: string[],
-  publicArgs: string[],
-): { inherited_defaults?: string[]; public_args?: string[] } | undefined {
-  if (inheritedDefaults.length === 0 && publicArgs.length === 0)
-    return undefined;
-  return {
-    ...(inheritedDefaults.length
-      ? { inherited_defaults: inheritedDefaults }
-      : {}),
-    ...(publicArgs.length ? { public_args: publicArgs } : {}),
-  };
-}
-
-export function describeRecipeCurrentPolicy(input: {
-  args?: unknown;
-  defaults?: Record<string, unknown>;
-  template: unknown;
-}): CurrentPolicyRecipeSummary | undefined {
-  const templateAndDefaults = [
-    input.defaults ? { defaults: input.defaults } : {},
-    input.template,
-  ];
-  const model = nonEmptyAxisRecipeSummary(
-    [...collectPolicyDefaultsAcross(templateAndDefaults, "current_model")].sort(),
-    publicPolicyArgs(input.args, modelPolicyKeyMatches),
-  );
-  const thinking = nonEmptyAxisRecipeSummary(
-    [
-      ...collectPolicyDefaultsAcross(templateAndDefaults, "current_thinking"),
-    ].sort(),
-    publicPolicyArgs(input.args, thinkingPolicyKeyMatches),
-  );
-  if (!model && !thinking) return undefined;
-  return {
-    ...(model ? { model } : {}),
-    ...(thinking ? { thinking } : {}),
   };
 }

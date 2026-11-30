@@ -13,16 +13,16 @@ When a Telegram-originated turn or explicit Telegram-control question makes repe
 
 ## Playback
 
-`music-player/playback` is a singleton async controlled service with the canonical address `run:music-player`. The Recipe is the sole lifecycle owner: it starts the service, supervises it, and stops playback when the Run closes. The service owns queue, backend, checkpoint, and playback state. `scripts/playback.mjs` owns both foreground playback and the bounded control CLI. Its `control <state-dir> <action> [percent]` entrypoint observes or controls an existing owner without starting, adopting, or supervising it. Explicit foreground `serve` supports a caller-owned standalone host without importing the Actor runtime; Actor and standalone ownership of one state directory are mutually exclusive.
+`music-player/playback` is a singleton async controlled service at the fixed address `run:music-player`. The Recipe is the sole lifecycle owner: it starts the service, supervises it, and stops playback when the Run closes. The service owns queue, backend, checkpoint, and playback state. `scripts/playback.mjs` owns both foreground playback and the bounded control CLI. Its `control <state-dir> <action> [percent]` entrypoint observes or controls an existing owner without starting, adopting, or supervising it. Explicit foreground `serve` supports a caller-owned standalone host without importing the Actor runtime; Actor and standalone ownership of one state directory are mutually exclusive.
 
 ```text
-actors_run_spawn recipe=music-player/playback values={"source":"~/Music","player":"auto"}
+actors_spawn recipe=music-player/playback values={"source":"~/Music","player":"auto"}
 actors_control_apply target=run:music-player action=pause
 actors_control_apply target=run:music-player action=next
-actors_inspect target=run:music-player view=control
+actors_inspect run=music-player
 ```
 
-A repeated compatible spawn returns the healthy active singleton instead of launching a second player. A terminal or dead singleton restarts under the same Run id with a fresh fenced generation and restores its validated playback checkpoint when the source and configuration still match.
+A repeated compatible spawn in the same session returns the running player (`reused`) instead of starting a second one; another session is refused. After the player ends, spawning again restarts `run:music-player` and restores its validated playback checkpoint when the source and configuration still match. Restart supervision is not provided: a dead player stays dead until you spawn again.
 
 ## Controls
 
@@ -42,7 +42,7 @@ External local views use `playback.mjs control <state-dir> <action> [percent]`. 
 > [!NOTE]
 > This Skill includes a ready Music Player Generative App at `genapps/music-player.mjs`. When `telegram_bind` is available and Telegram interaction is relevant, use it to copy and install the app as `music-player`; hot replacement keeps the same app name with `replace: true`.
 
-Bind with absolute `control` (the `scripts/playback.mjs` path), `stateDir`, and `node` arguments. Take `stateDir` from the playback Run's own receipt or `actors_inspect target=run:music-player`; it is session-scoped (`…/runs/<session>/music-player`), so never construct it from the Run name. While playback runs for one Pi session, a launch from another session is refused rather than starting a second player. This maintained adapter targets Actor-owned playback and uses the unified `control` entrypoint above for status and mutation; it displays controls only when `actor_available` is true. Exact terminal Control evidence remains visible in the Run inspector and failures reach Telegram. The adapter neither imports extension internals nor starts playback. Its stopped-state Start button returns to Pi so the composition root can spawn `music-player/playback`, while active controls remain deterministic Generative App actions that bypass the model. `pi-telegram` owns only the generic Generative App runtime.
+Bind with absolute `control` (the `scripts/playback.mjs` path), `stateDir`, and `node` arguments. Take `stateDir` from the playback Run's own receipt or `actors_inspect run=music-player`; do not construct it from a Run name. A singleton restart in the same session keeps that directory but replaces its generation. Check the receipt when launching again, and rebind if you are switching to a different Run directory. This maintained adapter targets Actor-owned playback and uses the unified `control` entrypoint above for status and mutation; it displays controls only when `actor_available` is true. Exact terminal Control evidence remains visible in the Run inspector and failures reach Telegram. The adapter neither imports extension internals nor starts playback. Its stopped-state Start button returns to Pi so the composition root can spawn `music-player/playback`, while active controls remain deterministic Generative App actions that bypass the model. `pi-telegram` owns only the generic Generative App runtime.
 
 ## Sources And Backends
 

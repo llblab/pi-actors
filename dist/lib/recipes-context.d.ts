@@ -24,6 +24,11 @@ export declare function piPrintResponseMode(command: string, args: string[]): "t
 export declare function markRecipeContextRecords(records: TemplateRecipeContextRecord[], context?: CommandTemplateActorRecipeContext): MarkedRecipeContextRecord[];
 export declare function formatRecipeContextJsonl(records: TemplateRecipeContextRecord[], context?: CommandTemplateActorRecipeContext): string;
 export declare function buildRecipeContextPromptBlock(records: TemplateRecipeContextRecord[], context?: CommandTemplateActorRecipeContext): string;
+/**
+ * A Pi print launch that names no model or thinking level runs on the coordinator's current ones.
+ * Anything the command names itself stays as written.
+ */
+export declare function inheritPiModelArgs(command: string, args: string[], current: Readonly<Record<string, unknown>> | undefined): string[];
 export declare function appendRecipeContextToPiArgs(command: string, args: string[], records: TemplateRecipeContextRecord[] | undefined, context?: CommandTemplateActorRecipeContext): string[];
 export interface ManagedPiSessionArgs {
     args: string[];

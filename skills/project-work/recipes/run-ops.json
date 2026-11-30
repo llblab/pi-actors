@@ -2,32 +2,30 @@
   "async": true,
   "imports": {
     "snapshot": "actors/run-ops-snapshot",
-    "normalizer": "swarm/subagent-normalize",
-    "artifact": "artifacts/report"
+    "normalizer": "swarm/subagent-normalize"
   },
   "args": [
     "state_root:path",
-    "run_id:string",
+    "run:string",
     "lines:int",
     "stale_minutes:int",
-    "artifact_path:path",
     "model:string",
     "tools:string"
   ],
   "defaults": {
-    "state_root": "~/.pi/agent/tmp/pi-actors/runs",
-    "run_id": "music",
+    "state_root": "~/.pi/agent/tmp/pi-actors",
+    "run": "",
     "lines": "80",
     "stale_minutes": "60",
-    "artifact_path": "./async-run-ops.md",
-    "tools": ""
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": [
     {
       "name": "snapshot",
       "values": {
         "state_root": "{state_root}",
-        "run_id": "{run_id}",
+        "run": "{run}",
         "lines": "{lines}",
         "stale_minutes": "{stale_minutes}"
       }
@@ -35,19 +33,8 @@
     {
       "name": "normalizer",
       "values": {
-        "input": "Use actor run operations snapshot JSON from stdin. State root: {state_root}. Inspected run: {run_id}.",
-        "format": "Markdown sections: Active Runs, Terminal Runs, Recent Actor Messages, Stale/Risky Runs, Recommended Controls, Follow-up Needed.",
-        "model": "{model}",
-        "thinking": "off",
-        "tools": "{tools}"
-      }
-    },
-    {
-      "name": "artifact",
-      "values": {
-        "input": "Use normalized async-run operations report from stdin.",
-        "artifact_path": "{artifact_path}",
-        "artifact_format": "Markdown sections: Status, Actor Messages, Risks, Recommended Actions.",
+        "input": "Use actor run operations snapshot JSON from stdin. State root: {state_root}. Selected Run, if any: {run}",
+        "format": "Markdown sections: Active Runs, Terminal Runs, Recent Events, Stale/Risky Runs, Recommended Actions, Follow-up Needed.",
         "model": "{model}",
         "tools": "{tools}"
       }

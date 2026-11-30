@@ -9,29 +9,34 @@ export const RUNTIME_CONTROL_STALE_AFTER_MS = 5 * 60 * 1_000;
 function diagnostic(run, reason) {
     return { diagnostic: { reason, run } };
 }
-export function classifyRuntimeControl(run, value, nowMs) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-        return diagnostic(run.run, "invalid_record");
-    }
+function selectRuntimeControlFields(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return "invalid_record";
     const record = value;
     const status = record.status;
     const recordClass = classifyRunControlRecord(record);
     if (!recordClass)
-        return diagnostic(run.run, "invalid_status");
-    if (typeof record.id !== "string" || !record.id) {
-        return diagnostic(run.run, "invalid_control_id");
-    }
-    if (typeof record.action !== "string" || !record.action) {
-        return diagnostic(run.run, "invalid_action");
-    }
-    if (typeof record.run_instance_id !== "string" || !record.run_instance_id) {
-        return diagnostic(run.run, "invalid_generation");
-    }
+        return "invalid_status";
+    if (typeof record.id !== "string" || !record.id)
+        return "invalid_control_id";
+    if (typeof record.action !== "string" || !record.action)
+        return "invalid_action";
+    if (typeof record.run_instance_id !== "string" || !record.run_instance_id)
+        return "invalid_generation";
     const timestamp = runControlStatusTimestamp(record, status);
     const timestampMs = typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
-    if (!Number.isFinite(timestampMs)) {
-        return diagnostic(run.run, "invalid_status_timestamp");
-    }
+    return Number.isFinite(timestampMs) ? { record, recordClass, status, timestampMs } : "invalid_status_timestamp";
+}
+/** Recorded-row validation only; no assumed Run status, clock sample or staleness. */
+export function runtimeControlRecordDiagnostic(value) {
+    const fields = selectRuntimeControlFields(value);
+    return typeof fields === "string" ? fields : undefined;
+}
+export function classifyRuntimeControl(run, value, nowMs) {
+    const checked = selectRuntimeControlFields(value);
+    if (typeof checked === "string")
+        return diagnostic(run.run, checked);
+    const { record, recordClass, status, timestampMs } = checked;
     if (recordClass === "terminal")
         return {};
     const ageMs = Math.max(0, Math.floor(nowMs - timestampMs));

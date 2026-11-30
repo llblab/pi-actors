@@ -64,11 +64,6 @@ function modelPolicyKeyMatches(key) {
 function thinkingPolicyKeyMatches(key) {
     return /(^|_)(thinking|thinking_level)$/.test(key);
 }
-function argName(token) {
-    if (typeof token !== "string")
-        return undefined;
-    return token.split(":")[0]?.trim() || undefined;
-}
 function collectPolicyDefaults(value, placeholder, path = "template", keys = new Set()) {
     if (Array.isArray(value)) {
         value.forEach((item, index) => collectPolicyDefaults(item, placeholder, `${path}[${index}]`, keys));
@@ -182,39 +177,5 @@ export function describeCurrentPolicyProvenance(input) {
             explicitValues,
             inheritedDefaultKeys: collectPolicyDefaultsAcross(templateAndDefaults, "current_thinking"),
         }),
-    };
-}
-function publicPolicyArgs(args, matches) {
-    return Array.isArray(args)
-        ? args
-            .map(argName)
-            .filter((key) => Boolean(key && matches(key)))
-            .sort()
-        : [];
-}
-function nonEmptyAxisRecipeSummary(inheritedDefaults, publicArgs) {
-    if (inheritedDefaults.length === 0 && publicArgs.length === 0)
-        return undefined;
-    return {
-        ...(inheritedDefaults.length
-            ? { inherited_defaults: inheritedDefaults }
-            : {}),
-        ...(publicArgs.length ? { public_args: publicArgs } : {}),
-    };
-}
-export function describeRecipeCurrentPolicy(input) {
-    const templateAndDefaults = [
-        input.defaults ? { defaults: input.defaults } : {},
-        input.template,
-    ];
-    const model = nonEmptyAxisRecipeSummary([...collectPolicyDefaultsAcross(templateAndDefaults, "current_model")].sort(), publicPolicyArgs(input.args, modelPolicyKeyMatches));
-    const thinking = nonEmptyAxisRecipeSummary([
-        ...collectPolicyDefaultsAcross(templateAndDefaults, "current_thinking"),
-    ].sort(), publicPolicyArgs(input.args, thinkingPolicyKeyMatches));
-    if (!model && !thinking)
-        return undefined;
-    return {
-        ...(model ? { model } : {}),
-        ...(thinking ? { thinking } : {}),
     };
 }

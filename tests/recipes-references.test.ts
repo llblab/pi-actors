@@ -10,13 +10,12 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { listSkillRecipes } from "./fixtures/skill-recipes.ts";
 import {
   buildRecipeContextRecords,
   createActiveSkillRecipeContext,
   getActiveSkillRecipeNamespaces,
   getRecipeIdFromPath,
-  inventoryActiveSkillRecipeComponents,
-  listActiveSkillRecipeComponents,
   readResolvedRecipeConfig,
   resolveRecipePath,
   resolveRecipeReferencePath,
@@ -25,7 +24,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const packageRoot = join(__dirname, "..");
 const packageSkillContext = createActiveSkillRecipeContext(
-  ["actors", "artifacts", "music-player", "project-work", "recipe-memory", "swarm"].map(
+  ["actors", "artifacts", "music-player", "project-work", "swarm"].map(
     (name) => ({ name, baseDir: join(packageRoot, "skills", name) }),
   ),
 );
@@ -223,26 +222,17 @@ test("Skill and file Recipe references resolve without ambient fallback", async 
     assert.deepEqual(getActiveSkillRecipeNamespaces(skillContext), {
       sample: [recipeDir],
     });
-    assert.deepEqual(listActiveSkillRecipeComponents(skillContext), [
-      {
-        file: join(recipeDir, "task.json"),
-        identity: "sample/task",
-        imports: {},
-        skill: "sample",
-        stem: "task",
-      },
-    ]);
     assert.equal(
       resolveRecipeReferencePath("./parent.json", root, skillContext),
       parent,
     );
     assert.throws(
       () => resolveRecipeReferencePath("std:task"),
-      /std: Recipe references were removed in pi-actors 0\.46\..*Next: actors_inspect target=recipes view=status/,
+      /std: Recipe references were removed in pi-actors 0\.46\./,
     );
     assert.throws(
       () => resolveRecipeReferencePath("skill:sample/task"),
-      /skill: Recipe references were removed in pi-actors 0\.46\..*Next: actors_inspect target=recipes view=doctor identity=sample\/task/,
+      /skill: Recipe references were removed in pi-actors 0\.46\./,
     );
     assert.throws(
       () => readResolvedRecipeConfig(parent),
@@ -282,16 +272,12 @@ test("Nested and colliding active-Skill Recipe stems fail closed", async () => {
       )[0].source_kind,
       "explicit_file_recipe",
     );
-    assert.throws(
-      () => listActiveSkillRecipeComponents(skillContext),
-      /Nested Skill Recipe file is not addressable/,
-    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("Active-Skill inventory quarantines invalid components while exact resolution stays independent", async () => {
+test("An invalid Skill Recipe elsewhere leaves exact resolution independent", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-skill-inventory-"));
   try {
     const validSkill = join(root, "valid");
@@ -316,21 +302,13 @@ test("Active-Skill inventory quarantines invalid components while exact resoluti
       { name: "valid", baseDir: validSkill },
       { name: "broken", baseDir: brokenSkill },
     ]);
-    const inventory = inventoryActiveSkillRecipeComponents(context);
-    assert.equal(inventory.partial, true);
-    assert.deepEqual(
-      inventory.components.map((component) => component.identity),
-      ["valid/task"],
-    );
-    assert.equal(inventory.rejected.length, 2);
-    assert.equal(inventory.rejected.every((item) => item.skill === "broken"), true);
     assert.equal(
       resolveRecipeReferencePath("valid/task", root, context),
       validRecipe,
     );
     assert.throws(
       () => resolveRecipeReferencePath("valid/missing", root, context),
-      /Skill Recipe component not found: valid\/missing; owning Skill "valid" is active.*Next: actors_inspect target=recipes view=doctor identity=valid\/missing/,
+      /Skill Recipe component not found: valid\/missing; owning Skill "valid" is active/,
     );
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -358,7 +336,7 @@ test("Duplicate active Skill names fail with deterministic ambiguity", async () 
         assert.ok(error instanceof Error);
         assert.match(
           error.message,
-          /Duplicate active Skill identity duplicate \(2 active definitions\).*Next: actors_inspect target=recipes view=doctor identity=duplicate\/task/,
+          /Duplicate active Skill identity duplicate \(2 active definitions\)/,
         );
         assert.doesNotMatch(error.message, new RegExp(root));
         return true;
@@ -989,7 +967,7 @@ test("Template recipes reject removed mailbox declarations", async () => {
 });
 
 test("Swarm capability pack exposes the exact migrated inventory", () => {
-  const identities = listActiveSkillRecipeComponents(packageSkillContext)
+  const identities = listSkillRecipes(packageSkillContext)
     .map((component) => component.identity)
     .filter((identity) => identity.startsWith("swarm/"));
   assert.deepEqual(identities, [
@@ -1023,14 +1001,13 @@ test("Swarm capability pack exposes the exact migrated inventory", () => {
   ]);
 });
 
-test("Actors and Recipe-memory capability packs expose the exact migrated inventory", () => {
-  const identities = listActiveSkillRecipeComponents(packageSkillContext)
+test("Actors capability pack exposes the exact migrated inventory", () => {
+  const identities = listSkillRecipes(packageSkillContext)
     .map((component) => component.identity)
-    .filter((identity) =>
-      identity.startsWith("actors/") || identity.startsWith("recipe-memory/"),
-    );
+    .filter((identity) => identity.startsWith("actors/"));
   assert.deepEqual(identities, [
     "actors/command-validate",
+    "actors/file-write",
     "actors/jsonl-tail",
     "actors/recipe-validate",
     "actors/resource-locker",
@@ -1038,14 +1015,12 @@ test("Actors and Recipe-memory capability packs expose the exact migrated invent
     "actors/run-ops-snapshot",
     "actors/run-state-files",
     "actors/run-summary",
-    "recipe-memory/draft-review",
-    "recipe-memory/tool-review",
   ]);
 });
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
-  const components = listActiveSkillRecipeComponents(packageSkillContext);
-  assert.equal(components.length, 55);
+  const components = listSkillRecipes(packageSkillContext);
+  assert.equal(components.length, 49);
   for (const component of components) {
     const config = readPackageRecipe(component.file);
     assert.ok(config, `${component.identity} should resolve`);
@@ -1059,30 +1034,31 @@ test("Packaged async-run operations recipes expose actor run args", () => {
     join(packageRoot, "skills", "project-work", "recipes", "run-ops.json"),
   ]) {
     const config = readPackageRecipe(file);
-    assert.ok(
-      config?.args?.includes("run_id:string"),
-      `${file} should expose run_id:string`,
-    );
-    assert.ok(
-      !config?.args?.some((arg) => arg.startsWith("message_file")),
-      `${file} should not expose message_file`,
-    );
-    assert.ok(
-      !config?.args?.some((arg) => arg.startsWith("event_file")),
-      `${file} should not expose event_file`,
-    );
+    assert.ok(config?.args?.includes("run:string"), `${file} should expose run:string`);
+    assert.equal(config?.defaults?.run, "", `${file} should select no Run by default`);
+    assert.ok(!config?.args?.some((arg) => arg.startsWith("run_id")), `${file} must leave the runtime-owned run_id alone`);
+    assert.ok(!config?.args?.some((arg) => arg.startsWith("message_file")), `${file} should not expose message_file`);
+    assert.ok(!config?.args?.some((arg) => arg.startsWith("event_file")), `${file} should not expose event_file`);
+  }
+});
+
+test("Release workflows require the version they check", () => {
+  for (const name of ["release-readiness", "release-summary", "changelog-section"]) {
+    const config = readPackageRecipe(join(packageRoot, "skills", "project-work", "recipes", `${name}.json`));
+    assert.ok(config?.args?.includes("version:string"), name);
+    assert.equal(config?.defaults?.version, undefined, `${name} must not check a default version`);
   }
 });
 
 test("Skill Recipes contain no removed mailbox declarations", async () => {
-  const components = listActiveSkillRecipeComponents(packageSkillContext);
+  const components = listSkillRecipes(packageSkillContext);
   for (const component of components) {
     assert.doesNotMatch(await readFile(component.file, "utf8"), /\"mailbox\"\s*:/);
   }
 });
 
 test("Skill Recipes do not ship concrete model-version defaults", () => {
-  const components = listActiveSkillRecipeComponents(packageSkillContext);
+  const components = listSkillRecipes(packageSkillContext);
   const modelLikeKey = /(^|_)models?$/;
   const concreteModelValue =
     /\b(openai|gpt|claude|deepseek|gemini|mistral|codex)\b/i;
@@ -1105,28 +1081,22 @@ test("Skill Recipes do not ship concrete model-version defaults", () => {
   }
 });
 
-test("Packaged review recipes inherit current model and thinking by default", () => {
-  const swarmDir = join(packageRoot, "skills", "swarm", "recipes");
-  const projectDir = join(packageRoot, "skills", "project-work", "recipes");
-  const expectedModelDefaults: Array<[string, string[]]> = [
-    [join(swarmDir, "lens-review.json"), ["model"]],
-    [join(swarmDir, "review-readiness.json"), ["reviewer_model", "verifier_model", "merger_model", "judge_model"]],
-    [join(projectDir, "release-readiness.json"), ["reviewer_model", "verifier_model", "merger_model", "judge_model"]],
-    [join(swarmDir, "subagent-review-coordinator.json"), ["reviewer_model", "verifier_model", "merger_model", "judge_model"]],
-    [join(swarmDir, "subagent-preflight.json"), ["model"]],
-    [join(swarmDir, "subagent-review.json"), ["model"]],
-    [join(swarmDir, "subagent-verify.json"), ["model"]],
-    [join(swarmDir, "subagent-merge.json"), ["model"]],
-    [join(swarmDir, "subagent-judge.json"), ["model"]],
-    [join(swarmDir, "subagent-normalize.json"), ["model"]],
-  ];
-  for (const [file, keys] of expectedModelDefaults) {
-    const config = readPackageRecipe(file);
-    for (const key of keys) {
-      assert.equal(config?.defaults?.[key], "{current_model}", `${file}:${key}`);
+test("Every packaged model and thinking argument inherits the coordinator's by default", () => {
+  let models = 0, thinking = 0;
+  const pinned = (node: unknown): string[] => Array.isArray(node) ? node.flatMap(pinned) : !node || typeof node !== "object" ? []
+    : Object.entries(node).flatMap(([key, value]) => key === "thinking" && typeof value === "string" && !value.startsWith("{") ? [value] : pinned(value));
+  for (const component of listSkillRecipes(packageSkillContext)) {
+    const config = readPackageRecipe(component.file);
+    for (const declared of config?.args ?? []) {
+      const [name, type] = String(declared).split(":");
+      // A list of models is the caller's comparison set; there is no single current value to offer.
+      if (type !== "string") continue;
+      if (/(^|_)models?$/.test(name!)) { models++; assert.equal(config?.defaults?.[name!], "{current_model}", `${component.identity}:${name}`); }
+      if (name === "thinking") { thinking++; assert.equal(config?.defaults?.thinking, "{current_thinking}", `${component.identity}:thinking`); }
     }
-    assert.equal(config?.defaults?.thinking, "{current_thinking}", `${file}:thinking`);
+    assert.deepEqual(pinned(config?.template), [], `${component.identity} must not pin a stage thinking level`);
   }
+  assert.ok(models > 30 && thinking > 20, `${models} ${thinking}`);
 });
 
 test("Packaged review stages require marked semantic evidence", () => {

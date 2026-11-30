@@ -5,7 +5,6 @@
  */
 import * as Registry from "./registry.ts";
 import * as Schema from "./schema.ts";
-export type RegisterToolInput = Registry.RegisterToolInput;
 export type RegisterToolRuntimeDeps<TContext> = Registry.RegisterToolRuntimeDeps<TContext>;
 export declare function createRegisterToolDefinition<TContext>(deps: RegisterToolRuntimeDeps<TContext>): {
     name: string;

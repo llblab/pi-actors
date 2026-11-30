@@ -5,28 +5,19 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
 
-import * as ControlProjection from "./control-projection.ts";
-import * as ExecutionSessions from "./execution-sessions.ts";
+import type * as ControlProjection from "./control-projection.ts";
+import { EXECUTION_RUNNER_STREAMS, type ExecutionRunnerStream, type ExecutionRunnerStreamMetadata } from "./execution-files.ts";
+import type * as ExecutionSessions from "./execution-sessions.ts";
 import * as Limits from "./limits.ts";
-import { createRunRecipeEvidenceRedactor } from "./recipe-projection.ts";
-import {
-  describeRunArtifactReferences,
-  observeRunArtifactReference,
-  type RunArtifactDeclaration,
-} from "./runs-artifacts.ts";
-import * as RunsControls from "./runs-controls.ts";
-import { isRunStopResultCapture } from "./runs-outcomes.ts";
+import { createRunRecipeEvidenceRedactor, createRunRecipeTextRedactor } from "./recipe-projection.ts";
+import { classifyRunControlStatus } from "./run-evidence-policy.ts";
+import type { RunArtifactObservation } from "./runs-artifacts.ts";
+import type { RunOutcomeMetadata } from "./runs-outcomes.ts";
 import type { RunControlRecord } from "./runs-controls.ts";
-import { tailFile } from "./runs-status.ts";
 import * as RunsTrace from "./runs-trace.ts";
 import * as SessionEvidence from "./session-evidence.ts";
-import {
-  readJsonFileResilient,
-  type StateReadDiagnostic,
-} from "./state-readers.ts";
+import type { StateReadDiagnostic } from "./state-readers.ts";
 
 export type TraceSource =
   | "lifecycle"
@@ -37,9 +28,11 @@ export type TraceSource =
   | "runtime";
 
 export type TraceSourceFilter = TraceSource | "all";
+export type CanonicalTraceSource = Extract<TraceSource, "lifecycle" | "runtime">;
 
 export const TRACE_ITEM_SEQUENCE = Symbol("trace-item-sequence");
 export const TRACE_ITEM_CHRONOLOGY = Symbol("trace-item-chronology");
+export const TRACE_ITEM_AGENT_ANCHOR = Symbol("trace-item-agent-anchor");
 export type TraceChronologyReason = "history_incomplete" | "control_history_unproven" | "metadata_unavailable" | "metadata_private" | "metadata_too_large" | "metadata_ambiguous" | "timestamp_unavailable";
 export type TraceChronology = Readonly<{ basis: "recorded_observations" } & (
   { state: "available"; ordinal: number; total: number } | { state: "unavailable"; reason: TraceChronologyReason }
@@ -50,6 +43,7 @@ export interface TraceItem {
   ts: string;
   [TRACE_ITEM_SEQUENCE]?: number;
   [TRACE_ITEM_CHRONOLOGY]?: TraceChronology;
+  [TRACE_ITEM_AGENT_ANCHOR]?: Readonly<ExecutionSessions.ExecutionChronologyEntry>;
   source: TraceSource;
   kind: string;
   summary: string;
@@ -65,7 +59,7 @@ interface OrderedTraceKey {
 interface OrderedTraceItem extends OrderedTraceKey { item: TraceItem }
 
 const LIFECYCLE_PREFIXES = ["run.", "command."];
-const SOURCE_LIMIT = 100;
+export const TRACE_SOURCE_ROW_LIMIT = 100;
 const SOURCE_RANK: Record<TraceSource, number> = {
   lifecycle: 6,
   control: 5,
@@ -95,6 +89,10 @@ function ordered(
   return { item, ordinal, sourceKey };
 }
 
+function compareTraceRankIdentity(left: OrderedTraceKey, right: OrderedTraceKey): number {
+  return SOURCE_RANK[right.item.source] - SOURCE_RANK[left.item.source] || right.item.id.localeCompare(left.item.id);
+}
+
 function compareTraceItems(left: OrderedTraceKey, right: OrderedTraceKey): number {
   const timestamp = right.item.ts.localeCompare(left.item.ts);
   if (timestamp) return timestamp;
@@ -102,8 +100,25 @@ function compareTraceItems(left: OrderedTraceKey, right: OrderedTraceKey): numbe
     const ordinal = right.ordinal - left.ordinal;
     if (ordinal) return ordinal;
   }
-  return SOURCE_RANK[right.item.source] - SOURCE_RANK[left.item.source] ||
-    right.item.id.localeCompare(left.item.id);
+  return compareTraceRankIdentity(left, right);
+}
+
+/** Prove the sorted order respects every equal-time pair, not just the pairs visited by Array.sort. */
+function hasStrictChronologyOrder(entries: readonly OrderedTraceKey[]): boolean {
+  // Source keys are closed compiler groups. Keep one ordinal and worst rank/id witness per group.
+  const seen = new Map<string, { last: OrderedTraceKey; weakest: OrderedTraceKey }>();
+  let timestamp: string | undefined;
+  for (const entry of entries) {
+    if (entry.item.ts !== timestamp) { timestamp = entry.item.ts; seen.clear(); }
+    const previous = seen.get(entry.sourceKey);
+    if (previous && previous.last.ordinal <= entry.ordinal) return false;
+    for (const [key, { weakest }] of seen) {
+      if (key !== entry.sourceKey && compareTraceRankIdentity(weakest, entry) >= 0) return false;
+    }
+    seen.set(entry.sourceKey, { last: entry,
+      weakest: previous && compareTraceRankIdentity(previous.weakest, entry) > 0 ? previous.weakest : entry });
+  }
+  return true;
 }
 
 // Read-local metadata only; availability is not an original-history, issuer or work capability.
@@ -111,7 +126,15 @@ class TraceChronologyBuilder {
   private entries: OrderedTraceKey[] = [];
   private bytes = 2;
   private reason?: TraceChronologyReason;
+  private readonly metadataUnredacted?: (fields: object) => boolean;
+  constructor(metadataUnredacted?: (fields: object) => boolean) { this.metadataUnredacted = metadataUnredacted; }
   unavailable(reason: TraceChronologyReason): void { this.reason ??= reason; this.entries.length = 0; }
+  checkFields(fields: object): void {
+    if (!this.reason && this.metadataUnredacted) {
+      try { if (!this.metadataUnredacted(fields)) this.unavailable("metadata_private"); }
+      catch { this.unavailable("metadata_unavailable"); }
+    }
+  }
   add(item: Pick<TraceItem, "id" | "ts" | "source">, sourceKey: string, ordinal: number): void {
     if (this.reason) return;
     if (typeof item.id !== "string" || !item.id) { this.unavailable("metadata_unavailable"); return; }
@@ -129,6 +152,7 @@ class TraceChronologyBuilder {
     const ranks = new Map<string, { key: OrderedTraceKey; ordinal: number }>();
     if (!this.reason) {
       this.entries.sort(compareTraceItems);
+      if (!hasStrictChronologyOrder(this.entries)) this.unavailable("metadata_ambiguous");
       for (const [index, key] of this.entries.entries()) {
         if (ranks.has(key.item.id)) { this.unavailable("metadata_ambiguous"); break; }
         ranks.set(key.item.id, { key, ordinal: this.entries.length - index });
@@ -163,7 +187,7 @@ function latestControlTimestamp(control: RunControlRecord): string {
 }
 
 function diagnosticItems(diagnostics: StateReadDiagnostic[]): TraceItem[] {
-  return diagnostics.slice(-SOURCE_LIMIT).map((diagnostic, index) => ({
+  return diagnostics.slice(-TRACE_SOURCE_ROW_LIMIT).map((diagnostic, index) => ({
     id: `diagnostic:${diagnostic.path}:${diagnostic.line ?? 0}:${index}`,
     ts: new Date(0).toISOString(),
     source: "runtime",
@@ -174,37 +198,19 @@ function diagnosticItems(diagnostics: StateReadDiagnostic[]): TraceItem[] {
   }));
 }
 
-function controlDiagnosticItems(
-  diagnostics: StateReadDiagnostic[],
-): TraceItem[] {
-  return diagnostics.slice(-SOURCE_LIMIT).map((diagnostic, index) => ({
-    id: `control-diagnostic:${diagnostic.line ?? 0}:${index}`,
-    ts: new Date(0).toISOString(),
-    source: "runtime",
-    kind: "state.read_error",
-    summary: "Malformed or unreadable Control evidence",
-    level: "warning",
-    detail: {
-      ...(diagnostic.line === undefined ? {} : { line: diagnostic.line }),
-      reason: diagnostic.line === undefined
-        ? "unreadable_control_journal"
-        : "invalid_control_json",
-    },
-  }));
-}
-
 function traceEventItems(read: RunsTrace.RunTraceJournalRead, recipe?: Record<string, unknown>,
   projectEvidence: (value: unknown) => unknown = recipe ? createRunRecipeEvidenceRedactor(recipe) : redact,
-  chronology?: TraceChronologyBuilder): OrderedTraceItem[] {
+  chronology?: TraceChronologyBuilder, source?: CanonicalTraceSource): OrderedTraceItem[] {
   const summary = RunsTrace.summarizeRunTraceJournal(read);
   if (!summary.history_complete) chronology?.unavailable("history_incomplete");
   if (chronology) for (const { event, ordinal } of read.events) {
     if (redact(event.kind) !== event.kind) chronology.unavailable("metadata_private");
+    chronology.checkFields({ id: event.id, ts: event.ts, kind: event.kind });
     chronology.add({ id: event.id, ts: event.ts, source: sourceForEvent(event) }, "trace", ordinal);
   }
   const sequenceOffset = summary.dropped_events + Math.max(0, summary.compactions_total - 1);
-  const retained = read.events.slice(-SOURCE_LIMIT);
-  const projected = retained.map(({ event, ordinal }) => ordered({
+  const retained = read.events.slice(-TRACE_SOURCE_ROW_LIMIT);
+  const projected = (source ? retained.filter(({ event }) => sourceForEvent(event) === source) : retained).map(({ event, ordinal }) => ordered({
     id: event.id,
     ts: event.ts,
     source: sourceForEvent(event),
@@ -216,6 +222,8 @@ function traceEventItems(read: RunsTrace.RunTraceJournalRead, recipe?: Record<st
       ...(event.data !== undefined ? { data: event.data } : {}),
     }),
   }, "trace", ordinal, sequenceOffset + Math.max(0, ordinal - 1)));
+  // Scoped canonical rows are recorded events only. The caller reports completeness from the entire checked journal.
+  if (source) return projected;
   const diagnostics = diagnosticItems(read.diagnostics).map((item, index) =>
     ordered(item, "trace", read.events.length + index + 1)
   );
@@ -240,47 +248,20 @@ function traceEventItems(read: RunsTrace.RunTraceJournalRead, recipe?: Record<st
   return [...projected, ...diagnostics];
 }
 
-function controlItems(stateDir: string, chronology?: TraceChronologyBuilder): OrderedTraceItem[] {
-  const read = RunsControls.readRunControlJournalFromStateDir(stateDir);
-  if (read.diagnostics.length) chronology?.unavailable("metadata_unavailable");
-  let terminal = 0;
-  if (chronology) for (const [index, raw] of read.records.entries()) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) { chronology.unavailable("metadata_unavailable"); continue; }
-    const record = raw as RunControlRecord;
-    if (![record.id, record.action, record.run_instance_id, record.queued_at].every(value => typeof value === "string") || !record.id || !record.run_instance_id ||
-      !["queued", "delivered", "claimed", "handled", "failed"].includes(record.status)) { chronology.unavailable("metadata_unavailable"); continue; }
-    if (record.status === "handled" || record.status === "failed") terminal++;
-    const metadata = { id: record.id, action: record.action, run_instance_id: record.run_instance_id, queued_at: record.queued_at, status: record.status,
-      ...Object.fromEntries(["failed_at", "handled_at", "claimed_at", "delivered_at"].flatMap(field =>
-        typeof (raw as Record<string, unknown>)[field] === "string" ? [[field, (raw as Record<string, unknown>)[field]]] : [])) };
-    const value = ControlProjection.projectRunControl(metadata);
-    if (value.id !== record.id || latestControlTimestamp(value) !== latestControlTimestamp(record)) chronology.unavailable("metadata_unavailable");
-    chronology.add({ id: `control:${value.id}`, ts: latestControlTimestamp(value), source: "control" }, "control", index + 1);
-  }
-  if (terminal >= Limits.RUN_CONTROL_TERMINAL_LIMIT) chronology?.unavailable("control_history_unproven");
-  const start = Math.max(0, read.records.length - SOURCE_LIMIT);
-  const projected = read.records.slice(start).map((control, index) => {
-    const value = ControlProjection.projectRunControl(control as RunControlRecord);
-    return ordered({
-      id: `control:${value.id}`,
-      ts: latestControlTimestamp(value),
-      source: "control",
-      kind: `control.${value.status}`,
-      summary: `${value.action} ${value.status}`,
-      ...(value.status === "failed" ? { level: "error" as const } : {}),
-      detail: value,
-    }, "control", start + index + 1, start + index);
-  });
-  return [
-    ...projected,
-    ...controlDiagnosticItems(read.diagnostics).map((item, index) =>
-      ordered(item, "control", read.records.length + index + 1)
-    ),
-  ];
+function controlTraceItem(value: ControlProjection.ProjectedRunControl, index: number): OrderedTraceItem {
+  return ordered({
+    id: `control:${value.id}`,
+    ts: latestControlTimestamp(value),
+    source: "control",
+    kind: `control.${value.status}`,
+    summary: `${value.action} ${value.status}`,
+    ...(value.status === "failed" ? { level: "error" as const } : {}),
+    detail: value,
+  }, "control", index + 1, index);
 }
 
 function agentIdentity(commandId: string, sessionFile: string, index: number,
-  admitted: SessionEvidence.SessionEvidenceTurn[typeof SessionEvidence.SESSION_TURN_IDENTITY]): string {
+  admitted: ExecutionSessions.ExecutionChronologyEntry["identity"]): string {
   const namespace = redact([commandId, sessionFile]) as unknown[];
   const identity = namespace[0] === commandId && namespace[1] === sessionFile ? admitted : undefined;
   const basis = identity?.basis ?? "legacy";
@@ -290,147 +271,152 @@ function agentIdentity(commandId: string, sessionFile: string, index: number,
   return `agent:${basis}:${key}`;
 }
 
-function agentItems(stateDir: string, chronology?: TraceChronologyBuilder): OrderedTraceItem[] {
-  const turns = ExecutionSessions.readExecutionTurns(stateDir);
-  const metadata = turns[ExecutionSessions.EXECUTION_CHRONOLOGY];
-  if (!metadata || metadata.state !== "available") chronology?.unavailable("metadata_unavailable");
-  else for (const entry of metadata.entries) chronology?.add({
-    id: agentIdentity(entry.commandId, entry.sessionFile, entry.ordinal, entry.identity), ts: entry.timestamp, source: "agent",
-  }, "agent", entry.ordinal);
-  return turns.slice(-SOURCE_LIMIT).map((turn) => {
-      const text = turn.assistantText ?? turn.userText ?? "Agent turn";
-      const compact = text.replaceAll(/\s+/g, " ").trim();
-      let summary = compact;
-      if (Buffer.from(compact).toString("utf8") !== compact) {
-        summary = "Agent turn [omitted: unknown] (malformed retained text)";
-      } else if (compact.length > 160) {
-        const last = compact.charCodeAt(159), next = compact.charCodeAt(160);
-        const end = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? 159 : 160;
-        // Only this normalized retained suffix supplies a count; upstream source loss stays unknown.
-        const omitted = Array.from(compact.slice(end)).length;
-        summary = `${compact.slice(0, end)}… [omitted: ${omitted} chars] from normalized retained turn; upstream [omitted: unknown]`;
-      }
-      return ordered({
-        id: agentIdentity(turn.commandId, turn.sessionFile, turn.index, turn[SessionEvidence.SESSION_TURN_IDENTITY]),
-        ts: turn.timestamp ?? new Date(0).toISOString(),
-        source: "agent",
-        kind: "agent.turn",
-        summary: summary || "Agent turn",
-        ...(turn.error ? { level: "error" as const } : {}),
-        detail: redact(turn),
-      }, "agent", turn.index);
-    });
-}
-
-function processItems(stateDir: string): OrderedTraceItem[] {
-  return ["stdout", "stderr"].flatMap((stream, index) => {
-    const path = join(stateDir, `${stream}.log`);
-    if (!existsSync(path)) return [];
-    const stat = statSync(path);
-    const tail = tailFile(path, Limits.DEFAULT_INSPECT_LINES);
-    if (!tail && stat.size === 0) return [];
-    return [ordered({
-      id: `process:${stream}`,
-      ts: stat.mtime.toISOString(),
-      source: "process",
-      kind: `process.${stream}`,
-      summary: `${stream} (${stat.size} bytes)`,
-      ...(stream === "stderr" ? { level: "warning" as const } : {}),
-      detail: redact({ bytes: stat.size, path, tail }),
-    }, `process:${stream}`, 1, index)];
-  });
-}
-
-function resultItems(stateDir: string): OrderedTraceItem[] {
-  const path = join(stateDir, "result.json");
-  const read = readJsonFileResilient<Record<string, unknown>>(path, {});
-  if (Object.keys(read.value).length === 0) {
-    return diagnosticItems(read.diagnostics).map((item, index) =>
-      ordered(item, "process:result", index)
-    );
+function addAgentChronology(chronology: TraceChronologyBuilder | undefined, metadata: ExecutionSessions.ExecutionChronology | undefined): void {
+  if (!chronology) return;
+  if (metadata?.state !== "available") { chronology.unavailable("metadata_unavailable"); return; }
+  for (const entry of metadata.entries) {
+    const id = agentIdentity(entry.commandId, entry.sessionFile, entry.ordinal, entry.identity);
+    if (!id.startsWith("agent:entry:")) { chronology.unavailable("metadata_unavailable"); return; }
+    chronology.add({ id, ts: entry.timestamp, source: "agent" }, "agent", entry.ordinal);
   }
-  const stat = statSync(path);
-  const failed = Number(read.value.code ?? 0) !== 0;
-  const captured = isRunStopResultCapture(read.value);
-  return [ordered({
-    id: "process:result",
-    ts: typeof read.value.completedAt === "string"
-      ? read.value.completedAt
-      : stat.mtime.toISOString(),
-    source: "process",
-    kind: captured ? "process.result_captured" : failed ? "process.failed" : "process.result",
-    summary: captured ? "Workload result captured while stopping" : failed ? "Run process failed" : "Run process completed",
-    ...(failed ? { level: "error" as const } : {}),
-    detail: redact(read.value),
-  }, "process:result", 1, 2), ...diagnosticItems(read.diagnostics).map(
-    (item, index) => ordered(item, "process:result", index + 2),
-  )];
 }
 
-function artifactItems(
-  stateDir: string,
-  declarations: Record<string, RunArtifactDeclaration> | undefined,
-  chronology?: TraceChronologyBuilder,
-): OrderedTraceItem[] {
-  const described = describeRunArtifactReferences(declarations, process.cwd());
-  if (described.state !== "available") { if (declarations) chronology?.unavailable("metadata_unavailable"); return []; }
-  if (described.references.length > SOURCE_LIMIT) chronology?.unavailable("metadata_unavailable");
-  return described.references.slice(0, SOURCE_LIMIT).map((reference, index) => {
-    const artifact = observeRunArtifactReference(reference);
-    const exists = artifact.availability === "available";
-    if (!artifact.modified_at) chronology?.unavailable("timestamp_unavailable");
-    return ordered({
-      id: `artifact:${artifact.name}`,
-      ts: artifact.modified_at ?? new Date(0).toISOString(),
-      source: "artifact",
-      kind: exists ? "artifact.ready" : artifact.availability === "missing" ? "artifact.missing" : "artifact.unavailable",
-      summary: redact(`${artifact.name}: ${exists ? "ready" : artifact.availability}`) as string,
-      ...(artifact.required && !exists ? { level: "warning" as const } : {}),
-      detail: redact({
-        ...(artifact.availability !== "unavailable" ? { exists } : {}),
-        availability: artifact.availability,
-        path: relative(stateDir, artifact.path).replaceAll("\\", "/"),
-        required: artifact.required,
-        ...(artifact.bytes_total !== undefined ? { size: artifact.bytes_total } : {}),
-        ...(artifact.reason ? { reason: artifact.reason } : {}),
-      }),
-    }, "artifact", index + 1, index);
-  });
+function processTraceItem(stream: ExecutionRunnerStream, bytes: number, ts: string, detail: unknown): OrderedTraceItem {
+  return ordered({
+    id: `process:${stream}`,
+    ts,
+    source: "process",
+    kind: `process.${stream}`,
+    summary: `${stream} (${bytes} bytes)`,
+    ...(stream === "stderr" ? { level: "warning" as const } : {}),
+    detail,
+  }, `process:${stream}`, 1, EXECUTION_RUNNER_STREAMS.indexOf(stream));
+}
+
+/** Explicit Inspector preview from checked input. This per-read policy is not original-producer privacy. */
+export function projectRunnerTracePreview(text: string, metadata: Record<string, unknown>) {
+  const projected = createRunRecipeTextRedactor(metadata)(text);
+  if (Buffer.from(projected).toString("utf8") !== projected) return undefined;
+  let start = Math.max(0, projected.length - Limits.SESSION_EVIDENCE_TEXT_CHARS);
+  let lines = 0;
+  for (let i = projected.length - (projected.endsWith("\n") ? 2 : 1); i >= start; i--) {
+    if (projected[i] === "\n" && ++lines >= Limits.DEFAULT_INSPECT_LINES) { start = i + 1; break; }
+  }
+  if (start > 0 && (/^[\uDC00-\uDFFF]$/u.test(projected[start] ?? "") ||
+    (projected[start] === "\n" && projected[start - 1] === "\r"))) start++;
+  let omitted = 0;
+  for (let i = 0; i < start; i++, omitted++) if (projected.codePointAt(i)! > 0xffff) i++;
+  return Object.freeze({ state: "available" as const, tail: projected.slice(start), privacy_basis: "observed_run_metadata" as const,
+    capture_completeness: "not_asserted" as const, ...(omitted ? { omitted_chars: omitted } : {}) });
+}
+
+function resultTraceItem(input: { ts: string; failed: boolean; detail: unknown; summary?: string }): OrderedTraceItem {
+  const { ts, failed, detail } = input;
+  return ordered({
+    id: "process:result",
+    ts,
+    source: "process",
+    kind: failed ? "process.failed" : "process.result",
+    summary: input.summary ?? (failed ? "Run process failed" : "Run process completed"),
+    ...(failed ? { level: "error" as const } : {}),
+    detail,
+  }, "process:result", 1, 2);
+}
+
+function artifactTraceItem(artifact: RunArtifactObservation, index: number): OrderedTraceItem {
+  const exists = artifact.availability === "available";
+  return ordered({
+    id: `artifact:${artifact.name}`,
+    ts: artifact.modified_at ?? new Date(0).toISOString(),
+    source: "artifact",
+    kind: `artifact.${artifact.availability}`,
+    summary: `${artifact.name}: ${artifact.availability}`,
+    ...(artifact.required && !exists ? { level: "warning" as const } : {}),
+    detail: {
+      ...(artifact.availability !== "unavailable" ? { exists } : {}),
+      availability: artifact.availability, path: artifact.path,
+      ...(artifact.required !== undefined ? { required: artifact.required } : {}),
+      ...(artifact.bytes_total !== undefined ? { size: artifact.bytes_total } : {}),
+      ...(artifact.reason ? { reason: artifact.reason } : {}),
+      ...(artifact.modified_at ? { modified_at: artifact.modified_at } : {}),
+      body: "not_read", production: "not_asserted",
+    },
+  }, "artifact", index + 1, index);
+}
+
+function selectTraceDisplay(entries: OrderedTraceItem[], limit?: number): TraceItem[] {
+  return entries.sort(compareTraceItems).slice(0, Math.max(1, Math.min(limit ?? 100, 200))).map(({ item }) => item);
+}
+
+export type SelectedTraceChronology = Readonly<
+  | { state: "covered"; metadataUnredacted(fields: object): boolean }
+  | { state: "unavailable"; reason: TraceChronologyReason }
+>;
+
+/** Data-only join. A separate caller-owned coverage observation is required to attempt ranking. */
+export function projectSelectedRunTrace({ journal, control, result, streams, agents, artifacts, chronology }: {
+  journal?: RunsTrace.RunTraceJournalRead;
+  control?: Readonly<{ parsedCount: number; rows: readonly Readonly<{ value: ControlProjection.ProjectedRunControl; parsedIndex: number }>[] }>;
+  result?: RunOutcomeMetadata;
+  streams?: Readonly<Partial<Record<ExecutionRunnerStream, ExecutionRunnerStreamMetadata>>>;
+  agents?: Readonly<{ turns: readonly Readonly<ExecutionSessions.ExecutionChronologyEntry>[]; chronology?: ExecutionSessions.ExecutionChronology }>;
+  artifacts?: readonly Readonly<{ artifact: RunArtifactObservation; index: number }>[];
+  chronology?: SelectedTraceChronology;
+}): TraceItem[] {
+  const ranks = chronology && new TraceChronologyBuilder(chronology.state === "covered" ? chronology.metadataUnredacted : undefined);
+  if (chronology?.state === "unavailable") ranks?.unavailable(chronology.reason);
+  const entries = journal ? traceEventItems(journal, undefined, undefined, ranks) : [];
+  const addSnapshot = (entry: OrderedTraceItem, selected: object) => {
+    ranks?.checkFields(selected);
+    ranks?.add(entry.item, entry.sourceKey, entry.ordinal);
+    entries.push(entry);
+  };
+  if (control) {
+    if (ranks) {
+      if (control.rows.length !== control.parsedCount) ranks.unavailable("metadata_unavailable");
+      if (control.rows.filter(({ value }) => classifyRunControlStatus(value.status) === "terminal").length >= Limits.RUN_CONTROL_TERMINAL_LIMIT) {
+        ranks.unavailable("control_history_unproven");
+      }
+    }
+    for (const { value, parsedIndex } of control.rows) {
+      if (ranks) {
+        const ts = latestControlTimestamp(value);
+        ranks.checkFields({ id: value.id, ts });
+        ranks.add({ id: `control:${value.id}`, ts, source: "control" }, "control", parsedIndex + 1);
+      }
+      if (parsedIndex >= control.parsedCount - TRACE_SOURCE_ROW_LIMIT) entries.push(controlTraceItem(value, parsedIndex));
+    }
+  }
+  if (result) addSnapshot(resultTraceItem({ ts: result.recorded_at, failed: result.code !== 0, detail: result,
+    summary: `Natural Run result accepted: ${result.terminal_status}` }), { ts: result.recorded_at });
+  if (streams) for (const stream of EXECUTION_RUNNER_STREAMS) {
+    const file = streams[stream];
+    if (file && file.bytes_total > 0) addSnapshot(processTraceItem(stream, file.bytes_total, file.modified_at,
+      { bytes: file.bytes_total, path: `${stream}.txt`, modified_at: file.modified_at, text: "not_read" }), { ts: file.modified_at });
+  }
+  if (agents) {
+    addAgentChronology(ranks, agents.chronology);
+    for (const turn of agents.turns.slice(-TRACE_SOURCE_ROW_LIMIT)) {
+      const entry = ordered({ id: agentIdentity(turn.commandId, turn.sessionFile, turn.ordinal, turn.identity),
+        ts: turn.timestamp, source: "agent", kind: "agent.turn", summary: "Recorded agent turn",
+        detail: { command_id: turn.commandId, content_scope: "recorded_turn_metadata", text: "not_included" },
+      }, "agent", turn.ordinal);
+      Object.defineProperty(entry.item, TRACE_ITEM_AGENT_ANCHOR, { value: turn });
+      entries.push(entry);
+    }
+  }
+  if (artifacts) for (const { artifact, index } of artifacts) {
+    if (!artifact.modified_at) ranks?.unavailable("timestamp_unavailable");
+    addSnapshot(artifactTraceItem(artifact, index), { ts: artifact.modified_at });
+  }
+  ranks?.finish(entries);
+  return selectTraceDisplay(entries);
 }
 
 /** Data-only canonical-journal projection; captured Recipe context supplies privacy, never lifecycle/work authority. */
 export function projectRunTraceJournal(
   read: RunsTrace.RunTraceJournalRead,
-  options: { limit?: number; recipe?: Record<string, unknown>; redactEvidence?: (value: unknown) => unknown } = {},
+  options: { limit?: number; recipe?: Record<string, unknown>; redactEvidence?: (value: unknown) => unknown; source?: CanonicalTraceSource } = {},
 ): TraceItem[] {
-  return traceEventItems(read, options.recipe, options.redactEvidence).sort(compareTraceItems)
-    .slice(0, Math.max(1, Math.min(options.limit ?? 100, 200))).map(({ item }) => item);
-}
-
-export function projectRunTrace(
-  stateDir: string,
-  options: {
-    artifacts?: Record<string, RunArtifactDeclaration>;
-    limit?: number;
-    source?: TraceSourceFilter;
-  } = {},
-): TraceItem[] {
-  const source = options.source ?? "all";
-  const chronology = new TraceChronologyBuilder();
-  const entries = [
-    ...traceEventItems(RunsTrace.readRunTraceJournal(stateDir), undefined, undefined, chronology),
-    ...controlItems(stateDir, chronology),
-    ...agentItems(stateDir, chronology),
-  ];
-  const snapshots = [...processItems(stateDir), ...resultItems(stateDir), ...artifactItems(stateDir, options.artifacts, chronology)];
-  for (const entry of snapshots) {
-    if (entry.item.kind === "state.read_error") chronology.unavailable("metadata_unavailable");
-    chronology.add(entry.item, entry.sourceKey, entry.ordinal);
-  }
-  const all = [...entries, ...snapshots];
-  chronology.finish(all);
-  const items = all.filter(({ item }) => source === "all" || item.source === source).sort(compareTraceItems);
-  return items
-    .slice(0, Math.max(1, Math.min(options.limit ?? 100, 200)))
-    .map(({ item }) => item);
+  return selectTraceDisplay(traceEventItems(read, options.recipe, options.redactEvidence, undefined, options.source), options.limit);
 }

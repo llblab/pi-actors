@@ -65,10 +65,6 @@ const runtimeSource = await readFile(
   new URL("../lib/runtime.ts", import.meta.url),
   "utf8",
 );
-const automaticReviewRuntimeSource = await readFile(
-  new URL("../lib/automatic-review-runtime.ts", import.meta.url),
-  "utf8",
-);
 const runUiRuntimeSource = await readFile(
   new URL("../lib/run-ui-runtime.ts", import.meta.url),
   "utf8",
@@ -97,10 +93,6 @@ const toolsMessageSource = await readFile(
   new URL("../lib/tools-message.ts", import.meta.url),
   "utf8",
 );
-const reviewControlSource = await readFile(
-  new URL("../lib/review-control.ts", import.meta.url),
-  "utf8",
-);
 const packageJson = JSON.parse(
   await readFile(new URL("../package.json", import.meta.url), "utf8"),
 ) as {
@@ -116,16 +108,6 @@ const releaseWorkflowSource = normalizeNewlines(await readFile(
   new URL("../.github/workflows/release.yml", import.meta.url),
   "utf8",
 ));
-const automaticReviewerRecipes = await Promise.all(
-  ["draft-review.json", "tool-review.json"].map(async (name) => ({
-    name,
-    source: await readFile(
-      new URL(`../skills/recipe-memory/recipes/${name}`, import.meta.url),
-      "utf8",
-    ),
-  })),
-);
-
 test("Entrypoint imports local domains through namespace imports", () => {
   const localImports = [
     ...indexSource.matchAll(/^import\s+(.+?)\s+from\s+"\.\/lib\//gm),
@@ -169,25 +151,22 @@ test("Session shutdown delegates captured-parent teardown through the run UI run
   assert.match(indexSource, /runtime\.onSessionShutdown\(event\.reason, ctx\)/);
   assert.match(
     extensionRuntimeSource,
-    /runUiRuntime\.shutdown\(reason, scope\.ownerId, ctx\)/,
+    /runUiRuntime\.shutdown\(reason, ctx, options =>\s*teardownDirectSessionRuns\(directRunSessionRoot, scope\.ownerId,/,
   );
   assert.match(
     extensionRuntimeSource,
     /const known = parentSessionsByContext\.get\(ctx\)/,
   );
-  assert.match(runUiRuntimeSource, /AsyncRuns\.teardownRunsOwnedByParent/);
+  assert.doesNotMatch(runUiRuntimeSource, /teardownRunsOwnedByParent|getRunStateRoot|runStateRoot/);
   assert.match(runUiRuntimeSource, /session_shutdown:\$\{eventReason\}/);
 });
 
-test("Entrypoint waits for settled Pi lifecycle before automatic reviews", () => {
+test("Entrypoint waits for settled Pi lifecycle before completion flush", () => {
   assert.match(indexSource, /pi\.on\("agent_settled"/);
   assert.match(indexSource, /runtime\.onAgentSettled\(ctx\)/);
   assert.doesNotMatch(indexSource, /pi\.on\("agent_end"/);
   assert.match(extensionRuntimeSource, /onAgentSettled\(ctx\)/);
-  assert.match(
-    extensionRuntimeSource,
-    /if \(!runUiRuntime\.flushCompletionBatch\(ctx\)\) automaticReview\.schedule\(\)/,
-  );
+  assert.match(extensionRuntimeSource, /runUiRuntime\.flushCompletionBatch\(ctx\)/);
 });
 
 test("Entrypoint delegates active completion boundaries without owning delivery policy", () => {
@@ -200,7 +179,7 @@ test("Entrypoint delegates model-bound completion presentation", () => {
   assert.match(indexSource, /pi\.on\("context"/);
   assert.match(indexSource, /runtime\.onContext\(event\.messages, ctx\)/);
   assert.match(extensionRuntimeSource, /runUiRuntime\.projectContext\(messages, ctx\)/);
-  assert.match(runUiRuntimeSource, /markRunCompletionBatchPresented/);
+  assert.match(runUiRuntimeSource, /advanceDirectRunCompletionBatch/);
   assert.doesNotMatch(runUiRuntimeSource, /deliverRunTransitionNotifications/);
   assert.doesNotMatch(observabilitySource, /deliverRunTransitionNotifications/);
 });
@@ -208,8 +187,8 @@ test("Entrypoint delegates model-bound completion presentation", () => {
 test("Urgent steer remains explicit durable and safe-boundary delivered", () => {
   assert.match(runsTraceSource, /"notify" \| "followup" \| "steer"/);
   assert.match(piSource, /deliverAs: "steer"/);
-  assert.match(runUiRuntimeSource, /admitRunSteerEnvelope/);
-  assert.match(runUiRuntimeSource, /markRunSteerPresented/);
+  assert.match(runUiRuntimeSource, /admitDirectRunSteerEnvelope/);
+  assert.match(runUiRuntimeSource, /advanceDirectRunSteer/);
   assert.match(runUiRuntimeSource, /markRunSteerPresentationHandled/);
   assert.match(observabilitySource, /if \(event\.kind === "command\.done"\) return false/);
   assert.doesNotMatch(observabilitySource, /exit.*steer|steer.*exit/i);
@@ -223,44 +202,35 @@ test("Package requires the settled Pi host baseline", () => {
 });
 
 test("Entrypoint delegates low-level review and run lifecycle operations", () => {
-  assert.match(extensionRuntimeSource, /AutomaticReviewRuntime\.createAutomaticReviewRuntime/);
   assert.match(extensionRuntimeSource, /RunUiRuntime\.createRunUiRuntime/);
   assert.doesNotMatch(indexSource, /AutomaticReviewRuntime|RunUiRuntime|ToolsResponse/);
   assert.doesNotMatch(indexSource, /AsyncRuns\.(?:startRun|listRuns|cancelRun|killRun)/);
   assert.doesNotMatch(indexSource, /create(?:DraftSleep|ToolReview)Scheduler/);
   assert.doesNotMatch(indexSource, /createRunStateWatcher|createRunTerminalReconciliationLoop/);
-  assert.match(automaticReviewRuntimeSource, /DraftSleep\.createDraftSleepScheduler/);
-  assert.match(automaticReviewRuntimeSource, /ToolReviewScheduler\.createToolReviewScheduler/);
 });
 
 test("Internal runtime input adapters use only Control terminology", () => {
   const sources = [
     indexSource,
     extensionRuntimeSource,
-    automaticReviewRuntimeSource,
     toolsSource,
     toolsMessageSource,
-    reviewControlSource,
   ].join("\n");
   assert.doesNotMatch(sources, /handleRuntimeMessage|handleMessage/);
-  assert.match(sources, /handleRuntimeControl/);
-  assert.match(sources, /handleControl/);
+  assert.doesNotMatch(sources, /handleRuntimeControl|handleControl\(/);
   assert.doesNotMatch(toolsMessageSource, /\bgetTool\b/);
-  assert.doesNotMatch(reviewControlSource, /\bsent\s*:/);
 });
 
-test("Recipe installation guidance excludes internal reviewers from bulk install", () => {
+test("Recipe installation guidance excludes bulk install", () => {
   const content = readFileSync("docs/recipe-library.md", "utf8");
   assert.doesNotMatch(content, /cp\s+[^\n]*recipes\/\*\.json/);
   assert.match(content, /Do not bulk-copy bundled Recipes/);
-  assert.match(content, /`recipe-memory\/draft-review` and `recipe-memory\/tool-review`/);
-  assert.match(content, /must not become user-installed callable tools/);
 });
 
 test("README first-run actor uses a shell-free command template", () => {
   const readme = readFileSync("README.md", "utf8");
-  assert.match(readme, /actors_run_spawn template="sleep 30" as=run:demo/);
-  assert.doesNotMatch(readme, /actors_run_spawn template="[^"]*(?:&&|\|\||[|<>])[^"]*" as=run:demo/);
+  assert.match(readme, /actors_spawn template="sleep 30" as=run:demo/);
+  assert.doesNotMatch(readme, /actors_spawn template="[^"]*(?:&&|\|\||[|<>])[^"]*" as=run:demo/);
 });
 
 test("Public guidance preserves monotonic Run completion projection", () => {
@@ -375,8 +345,7 @@ test("CI runs normal product validation without project-policy gates", async () 
     assert.equal(validateWorkflowSource.split(`run: npm run ${command}`).length - 1, 1);
     assert.ok(validateWorkflowSource.includes(`if: matrix.shard == 'installed'\n        run: npm run ${command}`));
   }
-  assert.match(validateWorkflowSource, /run: npm run test:shard -- \$\{\{ matrix\.shard \}\}/);
-  assert.match(validateWorkflowSource, /PI_ACTORS_WINDOWS_BOUNDARY_TIMING: \$\{\{ matrix\.os == 'windows-latest' && '1' \|\| '0' \}\}/);
+  assert.match(validateWorkflowSource, /- name: Run product test shard\n        run: npm run test:shard -- \$\{\{ matrix\.shard \}\}/);
   assert.doesNotMatch(validateWorkflowSource, /continue-on-error|always\(\)|cancel-in-progress|run: npm run validate\s*\n/);
   assert.doesNotMatch(validateWorkflowSource, /release:validate|release-gates|domain-dag/);
   assert.doesNotMatch(releaseWorkflowSource, /release:validate|release-gates|domain-dag/);
@@ -468,19 +437,10 @@ test("Release publishes through tokenless npm Trusted Publisher before GitHub Re
   assert.ok(githubRelease > npmVerification);
 });
 
-test("Automatic recipe reviewers have no general filesystem tools", () => {
-  for (const recipe of automaticReviewerRecipes) {
-    const parsed = JSON.parse(recipe.source) as { template?: string };
-    assert.match(parsed.template ?? "", /--no-tools/);
-    assert.doesNotMatch(parsed.template ?? "", /--tools\s+read/);
-    assert.match(parsed.template ?? "", /@\{input_path\}/);
-  }
-});
-
 test("Music player helper uses only Control and Trace state", () => {
   const script = readFileSync("skills/music-player/scripts/playback.mjs", "utf8");
   assert.match(script, /controls\.jsonl/);
-  assert.match(script, /control-endpoint\.json/);
+  assert.match(script, /endpoint\.json/);
   assert.doesNotMatch(script, /inbox\.jsonl|outbox\.jsonl|message to=|player\.<command>/);
 });
 

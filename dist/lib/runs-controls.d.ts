@@ -4,8 +4,7 @@
  * Owns Run-local Control persistence; lifecycle authorization and transport stay in adapters.
  */
 import { type RunControlStatus } from "./run-evidence-policy.ts";
-import type { JsonlReadResult } from "./state-readers.ts";
-export { RUN_CONTROL_TERMINAL_LIMIT } from "./limits.ts";
+import { type JsonlReadResult } from "./state-readers.ts";
 export type { RunControlStatus } from "./run-evidence-policy.ts";
 export interface RunControlRecord {
     id: string;
@@ -27,7 +26,18 @@ export interface ProcessRunControlsResult {
 }
 export declare function runControlsFile(stateDir: string): string;
 export declare function readRunControlJournalFromStateDir(stateDir: string): JsonlReadResult<unknown>;
-export declare function readRunControlsFromStateDir(stateDir: string): RunControlRecord[];
+/** Checked local journal observation; raw records stay inside their consuming projection. */
+export declare function observeRunControlJournal(stateDir: string): Readonly<{
+    state: "absent";
+} & {
+    unchanged(): boolean;
+}> | Readonly<{
+    state: "observed";
+    value: JsonlReadResult<unknown>;
+    bytes: number;
+} & {
+    unchanged(): boolean;
+}>;
 export declare function appendRunControlInStateDir(stateDir: string, request: {
     run_instance_id: string;
     action: string;

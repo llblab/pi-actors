@@ -26,15 +26,6 @@ export interface ParentRunTeardownResult {
     skipped: number;
     attempts: ParentRunTeardownAttempt[];
 }
-export interface ParentRunTeardownSummary extends ParentRunTeardownResult {
-    attemptsOmitted: number;
-    discoveryFailuresOmitted: number;
-    ownerId: string;
-    trigger: string;
-    ts: string;
-    version: 1;
-}
-export declare function buildBoundedParentTeardownSummary(result: ParentRunTeardownResult, ownerId: string, trigger: string, ts: string): ParentRunTeardownSummary;
 export interface ParentRunTeardownDeps {
     getRunStatus: (stateDir: string) => Record<string, unknown>;
     killRun: (stateDir: string, expected: {

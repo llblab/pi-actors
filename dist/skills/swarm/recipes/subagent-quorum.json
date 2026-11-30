@@ -11,7 +11,7 @@
     "output_format:string"
   ],
   "defaults": {
-    "thinking": "off",
+    "thinking": "{current_thinking}",
     "tools": "",
     "output_format": "Vote-style Markdown: Verdict, Rationale, Evidence, Confidence."
   },

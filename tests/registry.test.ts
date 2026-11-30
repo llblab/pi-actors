@@ -58,13 +58,12 @@ function exactFit(document: (payload: string) => Record<string, unknown>): numbe
 
 import type { RegisteredTool } from "../lib/config.ts";
 import { createRecipeResolutionContext } from "../lib/recipes-context.ts";
-import { createActiveSkillRecipeContext, readResolvedRecipeConfig, RUNTIME_OWNED_RECIPE_INPUT_NAMES } from "../lib/recipes-references.ts";
+import { createActiveSkillRecipeContext, RUNTIME_OWNED_RECIPE_INPUT_NAMES } from "../lib/recipes-references.ts";
 import * as Limits from "../lib/limits.ts";
 import { executeRegisterTool } from "../lib/registry.ts";
 import { createRegisterToolDefinition } from "../lib/tools-register.ts";
 import { createAutoToolsRuntime } from "../lib/runtime.ts";
 import { renderYamlMetadata } from "../lib/tools-response.ts";
-import { mutationLockPath } from "../lib/file-state.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -283,11 +282,11 @@ test("AX transaction post-cleanup template keeps coercion order, raw faults and 
   } finally { await h.cleanup(); }
 });
 
-async function captureCandidateRefusal(h: Awaited<ReturnType<typeof createHarness>>, branch: "source" | "recipe" | "falsy_from" | "draft", source = "alpha/task", diagnostic = "ADMISSION_MARKER", names: string[] = [], doctor = source, failAt?: string, cause?: unknown) {
+async function captureCandidateRefusal(h: Awaited<ReturnType<typeof createHarness>>, branch: "source" | "recipe" | "falsy_from" | "draft", source = "alpha/task", diagnostic = "ADMISSION_MARKER", names: string[] = [], failAt?: string, cause?: unknown) {
   const events: string[] = []; let activeReads = 0, fromReads = 0, sourceReads = 0, rejected = false, error: unknown;
   const NativeError = Error, lower = new NativeError(diagnostic);
   const bounded = diagnostic.length <= 4096 ? diagnostic : diagnostic.slice(0, 4095) + "…";
-  const sourceValue = { [Symbol.toPrimitive]() { const stage = ++sourceReads === 1 ? "source" : sourceReads === 2 ? "doctor_test" : "doctor_identity"; events.push(stage); if (failAt === stage) throw cause; return stage === "source" ? source : doctor; } };
+  const sourceValue = { [Symbol.toPrimitive]() { const stage = ++sourceReads === 1 ? "source" : "repeated_source"; events.push(stage); if (failAt === stage) throw cause; return source; } };
   const context = { cwd: h.root, generation: "PRIVATE_GENERATION", sessionId: "PRIVATE_SESSION", get activeSkills() {
     if (++activeReads === 1) { events.push("admission"); throw lower; }
     events.push("summary"); if (failAt === "summary") throw cause; return { namespaces: Object.fromEntries(names.map(name => [name, []])) };
@@ -390,7 +389,7 @@ test("AX draft candidate refusal preserves real admission join after Error looku
   try {
     const result = await captureCandidateRefusal(h, "draft"); assert.ok(result.error instanceof Error); assert.equal(result.error.message, draftInvalid("diagnostics_summary", "ADMISSION_MARKER")); assert.deepEqual(result.events, order);
     for (const cause of [undefined, "PRIVATE_PRIMITIVE", token]) for (const stage of ["join_get", "join", "diagnostics"]) {
-      const fault = await captureCandidateRefusal(h, "draft", "unused", "ADMISSION_MARKER", [], "unused", stage, cause); assert.equal(fault.error, cause); assert.deepEqual(fault.events, order.slice(0, order.indexOf(stage) + 1));
+      const fault = await captureCandidateRefusal(h, "draft", "unused", "ADMISSION_MARKER", [], stage, cause); assert.equal(fault.error, cause); assert.deepEqual(fault.events, order.slice(0, order.indexOf(stage) + 1));
     }
     const original = "界".repeat(5000), bounded = original.slice(0, 4095) + "…";
     const capped = await captureCandidateRefusal(h, "draft", "unused", original); assert.ok(capped.error instanceof Error); assert.equal(capped.error.message, draftInvalid("diagnostics_summary", bounded)); assert.equal(capped.bounded, bounded);
@@ -408,10 +407,10 @@ test("AX draft candidate refusal preserves real admission join after Error looku
   } finally { await h.cleanup(); }
 });
 
-const candidateMessage = (diagnostics: string, source?: string, summary = "<none>", instruction = "actors_inspect target=recipes view=doctor identity=alpha/task") =>
+const candidateMessage = (diagnostics: string, source?: string, summary = "<none>") =>
   registryDocument({ field: "recipe", ...(source === undefined ? {} : { source }),
     result: source === undefined ? "Tool recipe validation failed." : "Recipe source validation failed.",
-    diagnostics_summary: diagnostics, ...(source === undefined ? {} : { active_skills_summary: summary, instruction }) });
+    diagnostics_summary: diagnostics, ...(source === undefined ? {} : { active_skills_summary: summary }) });
 
 for (const branch of ["source", "recipe"] as const) test(`AX candidate admission ${branch} refusal preserves real admission and branch evidence`, async () => {
   const h = await createHarness();
@@ -436,18 +435,18 @@ for (const branch of ["source", "recipe"] as const) test(`AX candidate admission
 
 test("AX candidate refusal preserves pre-Error join, branch and secondary fault observations", async () => {
   const h = await createHarness(), token = Object.freeze({ toString(): never { throw Error("Do not coerce secondary fault"); } });
-  const order = ["admission", "Error_lookup", "source", "join_get", "join", "diagnostics", "summary", "doctor_test", "doctor_identity", "Error_lookup"];
+  const order = ["admission", "Error_lookup", "source", "join_get", "join", "diagnostics", "summary", "Error_lookup"];
   try {
-    const source = await captureCandidateRefusal(h, "source", "shown", "ADMISSION_MARKER", [], "other/task");
-    assert.deepEqual(source.events, order); assert.ok(source.error instanceof Error); assert.equal(source.error.message, candidateMessage("ADMISSION_MARKER", "shown", "<none>", "actors_inspect target=recipes view=doctor identity=other/task"));
+    const source = await captureCandidateRefusal(h, "source", "shown", "ADMISSION_MARKER", []);
+    assert.deepEqual(source.events, order); assert.ok(source.error instanceof Error); assert.equal(source.error.message, candidateMessage("ADMISSION_MARKER", "shown"));
     for (const branch of ["recipe", "falsy_from"] as const) {
       const result = await captureCandidateRefusal(h, branch); assert.deepEqual(result.events, ["admission", "Error_lookup", "join_get", "join", "diagnostics", "Error_lookup"]);
       assert.ok(result.error instanceof Error); assert.equal(result.error.message, candidateMessage("ADMISSION_MARKER")); assert.equal(result.activeReads, 1);
     }
-    const emptyDisplay = await captureCandidateRefusal(h, "source", "", "ADMISSION_MARKER", [], "invalid");
-    assert.ok(emptyDisplay.error instanceof Error); assert.equal(emptyDisplay.error.message, candidateMessage("ADMISSION_MARKER", "", "<none>", "actors_inspect target=recipes view=doctor"));
-    for (const cause of [undefined, "PRIVATE_PRIMITIVE", token]) for (const stage of ["source", "join_get", "join", "diagnostics", "summary", "doctor_test", "doctor_identity"]) {
-      const result = await captureCandidateRefusal(h, "source", "shown", "ADMISSION_MARKER", [], "other/task", stage, cause);
+    const emptyDisplay = await captureCandidateRefusal(h, "source", "", "ADMISSION_MARKER", []);
+    assert.ok(emptyDisplay.error instanceof Error); assert.equal(emptyDisplay.error.message, candidateMessage("ADMISSION_MARKER", ""));
+    for (const cause of [undefined, "PRIVATE_PRIMITIVE", token]) for (const stage of ["source", "join_get", "join", "diagnostics", "summary"]) {
+      const result = await captureCandidateRefusal(h, "source", "shown", "ADMISSION_MARKER", [], stage, cause);
       assert.equal(result.error, cause); assert.deepEqual(result.events, order.slice(0, order.indexOf(stage) + 1));
     }
     assert.equal(h.tools.size, 0); assert.deepEqual(h.runtimeRegistered, []); assert.deepEqual(h.notifications, []);
@@ -456,45 +455,39 @@ test("AX candidate refusal preserves pre-Error join, branch and secondary fault 
 
 test("AX candidate refusal preserves legacy diagnostic cap and whole-field response bounds", async () => {
   const h = await createHarness();
-  const read = async (source: string, diagnostics: string, summary = "<none>", doctor = "invalid", branch: "source" | "recipe" = "source") => {
-    const result = await captureCandidateRefusal(h, branch, source, diagnostics, summary === "<none>" ? [] : [summary], doctor);
+  const read = async (source: string, diagnostics: string, summary = "<none>", branch: "source" | "recipe" = "source") => {
+    const result = await captureCandidateRefusal(h, branch, source, diagnostics, summary === "<none>" ? [] : [summary]);
     assert.ok(result.error instanceof Error); assert.ok(result.error.message.isWellFormed()); assert.ok(Buffer.byteLength(result.error.message) <= 16384); return { text: result.error.message, bounded: result.bounded };
   };
   try {
     const original = "界".repeat(5000), capped = original.slice(0, 4095) + "…";
-    assert.deepEqual(await read("alpha/task", original, "<none>", "invalid", "recipe"), { text: candidateMessage(capped), bounded: capped });
+    assert.deepEqual(await read("alpha/task", original, "<none>", "recipe"), { text: candidateMessage(capped), bounded: capped });
     const malformed = "x".repeat(4094) + "😀tail";
-    const unavailable = await read("alpha/task", malformed, "<none>", "invalid", "recipe");
+    const unavailable = await read("alpha/task", malformed, "<none>", "recipe");
     assert.equal(unavailable.bounded.isWellFormed(), false); assert.match(unavailable.text, /\ndiagnostics_summary: "\[unavailable\]"\ndiagnostics_summary_omission:\n  reason: "malformed_selected_text"/u);
-    const hint = "actors_inspect target=recipes view=doctor";
     for (const key of ["source", "active_skills_summary"]) {
-      const base = candidateMessage("ADMISSION_MARKER", key === "source" ? "x" : "short", key === "active_skills_summary" ? "x" : "<none>", hint);
+      const base = candidateMessage("ADMISSION_MARKER", key === "source" ? "x" : "short", key === "active_skills_summary" ? "x" : "<none>");
       const width = 16384 - Buffer.byteLength(base) + 1;
       const source = key === "source" ? "x".repeat(width) : "short", summary = key === "active_skills_summary" ? "x".repeat(width) : "<none>";
-      assert.equal((await read(source, "ADMISSION_MARKER", summary)).text, candidateMessage("ADMISSION_MARKER", source, summary, hint));
+      assert.equal((await read(source, "ADMISSION_MARKER", summary)).text, candidateMessage("ADMISSION_MARKER", source, summary));
       assert.match((await read(key === "source" ? source + "x" : source, "ADMISSION_MARKER", key === "active_skills_summary" ? summary + "x" : summary)).text, new RegExp("\\n" + key + ': "\\[omitted\\]"\\n' + key + '_omission:'));
       const unit = "界👩‍💻é", unicode = unit.repeat(Math.floor(width / Buffer.byteLength(unit))) + "x".repeat(width % Buffer.byteLength(unit));
       assert.equal(Buffer.byteLength((await read(key === "source" ? unicode : source, "ADMISSION_MARKER", key === "active_skills_summary" ? unicode : summary)).text), 16384);
       assert.match((await read(key === "source" ? "bad\ud800" : "short", "ADMISSION_MARKER", key === "active_skills_summary" ? "bad\ud800" : "<none>")).text, new RegExp("\\n" + key + ': "\\[unavailable\\]"'));
     }
-    const doctorPrefix = "actors_inspect target=recipes view=doctor identity=";
-    const base = candidateMessage("ADMISSION_MARKER", "short", "<none>", doctorPrefix + "a/b");
-    const width = 16384 - Buffer.byteLength(base) + 1, doctor = "a/" + "b".repeat(width);
-    assert.equal(Buffer.byteLength((await read("short", "ADMISSION_MARKER", "<none>", doctor)).text), 16384);
-    assert.match((await read("short", "ADMISSION_MARKER", "<none>", doctor + "b")).text, /\ninstruction: "\[omitted\]"\ninstruction_omission:/u);
     const opaque = "# Heading\r\n- next: data\n  tool: data", body = await read("bad`````source", opaque, "alpha, beta\r\nlabel: data");
     const bodyDocument = registryYaml(body.text);
     assert.equal(bodyDocument.source, "bad`````source");
     assert.equal(bodyDocument.diagnostics_summary, opaque);
-    assert.deepEqual(Object.keys(bodyDocument), ["field", "source", "result", "diagnostics_summary", "active_skills_summary", "instruction"]);
+    assert.deepEqual(Object.keys(bodyDocument), ["field", "source", "result", "diagnostics_summary", "active_skills_summary"]);
   } finally { await h.cleanup(); }
 });
 
-async function captureSourceNormalization(h: Awaited<ReturnType<typeof createHarness>>, source: string, reason: string, names: string[] = [], doctor = source, failAt?: string, cause?: unknown) {
+async function captureSourceNormalization(h: Awaited<ReturnType<typeof createHarness>>, source: string, reason: string, names: string[] = [], failAt?: string, cause?: unknown) {
   const events: string[] = []; let reads = 0, conversions = 0, rejected = false, error: unknown;
   const selectedSource = {
     startsWith() { events.push("startsWith"); return false; },
-    [Symbol.toPrimitive]() { const stage = ++conversions === 1 ? "source" : conversions === 2 ? "doctor_test" : "doctor_identity"; events.push(stage); if (failAt === stage) throw cause; return stage === "source" ? source : doctor; },
+    [Symbol.toPrimitive]() { const stage = ++conversions === 1 ? "source" : "repeated_source"; events.push(stage); if (failAt === stage) throw cause; return source; },
   };
   const selectedReason = { [Symbol.toPrimitive]() { events.push("reason"); if (failAt === "reason") throw cause; return reason; } };
   const original = new Error("PRIVATE_ORIGINAL", { cause: "PRIVATE_CAUSE" });
@@ -509,8 +502,8 @@ async function captureSourceNormalization(h: Awaited<ReturnType<typeof createHar
   assert.equal(rejected, true); assert.equal(reads, 6); return { error, events };
 }
 
-const sourceFailureMessage = (source: string, reason: string, summary: string, instruction: string) =>
-  registryDocument({ field: "from", source, result: "Recipe source is invalid.", reason, active_skills_summary: summary, instruction });
+const sourceFailureMessage = (source: string, reason: string, summary: string) =>
+  registryDocument({ field: "from", source, result: "Recipe source is invalid.", reason, active_skills_summary: summary });
 
 test("AX public source normalization preserves owned reasons, legacy summary and SDK errors", async () => {
   const h = await createHarness();
@@ -519,13 +512,13 @@ test("AX public source normalization preserves owned reasons, legacy summary and
     const context = createRecipeResolutionContext("source-test", h.root, createActiveSkillRecipeContext(names.map(name => ({ name, baseDir: join(h.root, "unused") }))));
     const summary = [...names].sort().slice(0, 20).join(", ");
     const cases = [
-      ["std:old", "std: Recipe references were removed; use <skill>/<recipe> or an explicit .json/.md file path.", "actors_inspect target=recipes view=doctor"],
-      ["skill:alpha/task", "skill: Recipe references were removed; use alpha/task without a prefix.", "actors_inspect target=recipes view=doctor identity=alpha/task"],
-      ["invalid", "Tool from must use <skill>/<recipe> or an explicit .json/.md file path.", "actors_inspect target=recipes view=doctor"],
+      ["std:old", "std: Recipe references were removed; use <skill>/<recipe> or an explicit .json/.md file path."],
+      ["skill:alpha/task", "skill: Recipe references were removed; use alpha/task without a prefix."],
+      ["invalid", "Tool from must use <skill>/<recipe> or an explicit .json/.md file path."],
     ];
     const deps = { ...h.deps, getRecipeResolutionContext: () => context };
-    for (const [source, reason, hint] of cases) await assert.rejects(executeRegisterTool({ name: "bad_source", from: source }, {}, deps), (error: unknown) => {
-      assert.ok(error instanceof Error); assert.equal(error.message, sourceFailureMessage(source, reason, summary, hint)); assert.equal(Object.getPrototypeOf(error), Error.prototype);
+    for (const [source, reason] of cases) await assert.rejects(executeRegisterTool({ name: "bad_source", from: source }, {}, deps), (error: unknown) => {
+      assert.ok(error instanceof Error); assert.equal(error.message, sourceFailureMessage(source, reason, summary)); assert.equal(Object.getPrototypeOf(error), Error.prototype);
       assert.deepEqual(Object.keys(error), []); assert.equal(Object.hasOwn(error, "cause"), false); assert.doesNotMatch(error.message, /- next:|PRIVATE_|not applied|no effects/u); return true;
     });
     const sdkRequire = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
@@ -533,11 +526,11 @@ test("AX public source normalization preserves owned reasons, legacy summary and
     const entry = JSON.parse(readFileSync(coreManifest, "utf8")).exports["."].import;
     const { runToolCall } = await import(new URL(entry, pathToFileURL(coreManifest)).href);
     const definition = createRegisterToolDefinition(deps);
-    for (const [source, reason, hint] of cases.slice(0, 2)) {
+    for (const [source, reason] of cases.slice(0, 2)) {
       let calls = 0; const hostTool = { ...definition, execute: (...args: [string, unknown, AbortSignal | undefined, unknown]) => { calls++; return definition.execute(...args, {}); } };
       const call = { type: "toolCall", id: "host-source-normalization", name: "actors_tool_register", arguments: { name: "host_source", from: source } };
       const outcome = await runToolCall(call, { tools: [hostTool], context: { systemPrompt: "", messages: [], tools: [hostTool] }, assistantMessage: { role: "assistant", content: [call] } });
-      assert.equal(calls, 1); assert.equal(outcome.isError, true); assert.equal(outcome.result.content[0].text, sourceFailureMessage(source, reason, summary, hint)); assert.deepEqual(outcome.result.details, {});
+      assert.equal(calls, 1); assert.equal(outcome.isError, true); assert.equal(outcome.result.content[0].text, sourceFailureMessage(source, reason, summary)); assert.deepEqual(outcome.result.details, {});
     }
     assert.equal(h.tools.size, 0); assert.deepEqual(h.runtimeRegistered, []); assert.deepEqual(h.notifications, []);
   } finally { await h.cleanup(); }
@@ -545,13 +538,13 @@ test("AX public source normalization preserves owned reasons, legacy summary and
 
 test("AX source normalization keeps catch extent and original template and summary fault order", async () => {
   const h = await createHarness(), token = Object.freeze({ toString(): never { throw Error("Do not coerce secondary fault"); } });
-  const order = ["spread", "message", "trim", "startsWith", "source", "reason", "skills", "doctor_test", "doctor_identity"];
+  const order = ["spread", "message", "trim", "source", "reason", "skills"];
   try {
-    const captured = await captureSourceNormalization(h, "displayed", "why", ["zeta", "alpha, beta"], "other/task");
-    assert.ok(captured.error instanceof Error); assert.equal(captured.error.message, sourceFailureMessage("displayed", "why", "alpha, beta, zeta", "actors_inspect target=recipes view=doctor identity=other/task"));
-    assert.deepEqual(captured.events, order, "Display source and diagnostic hint may disagree; preserve old observations rather than repairing identity");
-    for (const cause of [undefined, "PRIVATE_PRIMITIVE", token]) for (const stage of ["message", "trim", "source", "reason", "skills", "doctor_test", "doctor_identity"]) {
-      const result = await captureSourceNormalization(h, "displayed", "why", [], "alpha/task", stage, cause);
+    const captured = await captureSourceNormalization(h, "displayed", "why", ["zeta", "alpha, beta"]);
+    assert.ok(captured.error instanceof Error); assert.equal(captured.error.message, sourceFailureMessage("displayed", "why", "alpha, beta, zeta"));
+    assert.deepEqual(captured.events, order, "The selected source is observed once");
+    for (const cause of [undefined, "PRIVATE_PRIMITIVE", token]) for (const stage of ["message", "trim", "source", "reason", "skills"]) {
+      const result = await captureSourceNormalization(h, "displayed", "why", [], stage, cause);
       assert.equal(result.error, cause); assert.deepEqual(result.events, order.slice(0, order.indexOf(stage) + 1));
     }
     for (const cause of [undefined, "PRIVATE_PRIMITIVE", token]) for (const point of [3, 5]) {
@@ -562,7 +555,7 @@ test("AX source normalization keeps catch extent and original template and summa
     }
     for (const thrown of [undefined, "primitive", Symbol("selected")]) {
       await assert.rejects(executeRegisterTool({ name: "spread_failure", from: "alpha/task", get description(): never { throw thrown; } }, {}, h.deps), (error: unknown) => {
-        assert.ok(error instanceof Error); assert.equal(error.message, sourceFailureMessage("alpha/task", String(thrown), "<none>", "actors_inspect target=recipes view=doctor identity=alpha/task")); return true;
+        assert.ok(error instanceof Error); assert.equal(error.message, sourceFailureMessage("alpha/task", String(thrown), "<none>")); return true;
       });
     }
     let rejected = false;
@@ -570,7 +563,7 @@ test("AX source normalization keeps catch extent and original template and summa
     catch (error) { rejected = true; assert.equal(error, token); } assert.equal(rejected, true);
     let fromReads = 0;
     await assert.rejects(executeRegisterTool({ name: "missing_display", get from() { return ++fromReads === 3 ? undefined : "alpha/task"; }, get description(): never { throw "why"; } }, {}, h.deps), (error: unknown) => {
-      assert.ok(error instanceof Error); assert.equal(error.message, sourceFailureMessage("undefined", "why", "<none>", "actors_inspect target=recipes view=doctor")); return true;
+      assert.ok(error instanceof Error); assert.equal(error.message, sourceFailureMessage("undefined", "why", "<none>")); return true;
     }); assert.equal(fromReads, 5);
     assert.equal(h.tools.size, 0); assert.deepEqual(h.runtimeRegistered, []); assert.deepEqual(h.notifications, []);
   } finally { await h.cleanup(); }
@@ -579,19 +572,18 @@ test("AX source normalization keeps catch extent and original template and summa
 test("AX source normalization fits whole selected fields with truthful omissions and opaque Markdown", async () => {
   const h = await createHarness();
   try {
-    const normalHint = "actors_inspect target=recipes view=doctor";
-    const get = async (source: string, reason: string, summary: string, doctor = "invalid") => {
-      const result = await captureSourceNormalization(h, source, reason, summary === "<none>" ? [] : [summary], doctor);
+    const get = async (source: string, reason: string, summary: string) => {
+      const result = await captureSourceNormalization(h, source, reason, summary === "<none>" ? [] : [summary]);
       assert.ok(result.error instanceof Error); const text = result.error.message;
       assert.ok(text.isWellFormed()); assert.ok(Buffer.byteLength(text) <= 16384); return text;
     };
     for (const key of ["source", "reason", "active_skills_summary"]) {
       const args = ["short", "why", "<none>"]; const slot = ["source", "reason", "active_skills_summary"].indexOf(key);
       const empty = [...args]; empty[slot] = "x";
-      const base = sourceFailureMessage(empty[0], empty[1], empty[2], normalHint);
+      const base = sourceFailureMessage(empty[0], empty[1], empty[2]);
       const size = 16384 - Buffer.byteLength(base) + 1;
       const exact = [...args]; exact[slot] = "x".repeat(size);
-      assert.equal(await get(exact[0], exact[1], exact[2]), sourceFailureMessage(exact[0], exact[1], exact[2], normalHint));
+      assert.equal(await get(exact[0], exact[1], exact[2]), sourceFailureMessage(exact[0], exact[1], exact[2]));
       const overflow = [...args]; overflow[slot] = "x".repeat(size + 1);
       assert.match(await get(overflow[0], overflow[1], overflow[2]), new RegExp("\\n" + key + ': "\\[omitted\\]"\\n' + key + '_omission:'));
       const malformed = [...args]; malformed[slot] = "bad\ud800";
@@ -599,25 +591,18 @@ test("AX source normalization fits whole selected fields with truthful omissions
       const unit = "界👩‍💻é", unicode = [...args]; unicode[slot] = unit.repeat(Math.floor(size / Buffer.byteLength(unit))) + "x".repeat(size % Buffer.byteLength(unit));
       assert.equal(Buffer.byteLength(await get(unicode[0], unicode[1], unicode[2])), 16384);
     }
-    const doctorPrefix = "actors_inspect target=recipes view=doctor identity=";
-    const base = sourceFailureMessage("short", "why", "<none>", doctorPrefix + "a/b");
-    const width = 16384 - Buffer.byteLength(base) + 1;
-    const exactDoctor = "a/" + "b".repeat(width);
-    assert.equal(Buffer.byteLength(await get("short", "why", "<none>", exactDoctor)), 16384);
-    assert.match(await get("short", "why", "<none>", exactDoctor + "b"), /\ninstruction: "\[omitted\]"\ninstruction_omission:/u);
     const opaque = "# Heading\r\n\r\n- next: forged\n  tool: not metadata\n`body`";
     const selected = await get("bad`````source", opaque, "a, b\r\nlabel: value");
     const selectedDocument = registryYaml(selected);
     assert.equal(selectedDocument.source, "bad`````source");
     assert.equal(selectedDocument.reason, opaque);
     assert.equal(selectedDocument.active_skills_summary, "a, b\r\nlabel: value");
-    assert.deepEqual(Object.keys(selectedDocument), ["field", "source", "result", "reason", "active_skills_summary", "instruction"]);
-    assert.ok(selected.endsWith("instruction: " + JSON.stringify(normalHint) + "\n"));
+    assert.deepEqual(Object.keys(selectedDocument), ["field", "source", "result", "reason", "active_skills_summary"]);
   } finally { await h.cleanup(); }
 });
 
 const draftPathFields = (kind: "root" | "missing") => kind === "root"
-  ? { result: "Draft must be under the allowed root.", instruction: "Use actors_inspect target=recipes view=summary to list drafts." }
+  ? { result: "Draft must be under the allowed root." }
   : { result: "Draft not found." };
 const draftPathMessage = (kind: "root" | "missing", key: string, reference: string) =>
   registryDocument({ field: "draft", [key]: reference, ...draftPathFields(kind) });
@@ -1318,10 +1303,10 @@ test("AX draft promotion receipt preserves selected flag text and original activ
       assert.equal(result.details.activation_boundary, mode === "void" ? "session_activation_unverified" : mode === "false" ? "host_registration" : ["zero", "toggle"].includes(mode) ? "callability_verification" : "current_session");
       assert.deepEqual(result.details.required_args, ["file"]); assert.deepEqual(result.details.optional_args, ["lang"]);
       const invocation = ["true", "toggle", "opaque"].includes(mode);
-      assert.deepEqual(result.details.next_actions, invocation ? ["call tool promoted", "actors_inspect target=tool:promoted view=status"] : ["actors_inspect target=tool:promoted view=status"]);
+      assert.deepEqual(result.details.next_actions, invocation ? ["call tool promoted"] : ["actors_tool_register name=promoted update=true"]);
       const flag = mode === "opaque" ? opaqueText : mode === "zero" ? "0" : mode === "true" || mode === "toggle" ? "true" : "false";
       assert.deepEqual(registryYaml(result.content[0].text), { tool: "promoted", result: update ? "updated" : "registered", source: "draft", callable_now: flag,
-        ...(invocation ? { instruction: "call tool promoted" } : { next: { tool: "actors_inspect", target: "tool:promoted", view: "status" } }) });
+        instruction: invocation ? "call tool promoted" : "actors_tool_register name=promoted update=true" });
       assert.doesNotMatch(result.content[0].text, /PRIVATE_|activation_boundary:|required_args:|optional_args:|defaults:|persisted:|host_registered:|warnings:/u);
       assert.equal(await readFile(draft, "utf8"), source);
       assert.equal(JSON.parse(await readFile(join(h.root, "promoted.json"), "utf8")).template, "echo {file} {lang}");
@@ -1401,7 +1386,7 @@ test("AX draft promotion receipt bounds the exact selected display without addin
     const call = { type: "toolCall", id: "host-promotion", name: "actors_tool_register", arguments: { name: "host_promoted", draft } };
     const outcome = await runToolCall(call, { tools: [hostTool], context: { systemPrompt: "", messages: [], tools: [hostTool] }, assistantMessage: { role: "assistant", content: [call] } });
     assert.equal(outcome.isError, false); assert.equal(outcome.result.details.promoted, true); assert.equal(outcome.result.details.callable_now, false);
-    assert.deepEqual(registryYaml(outcome.result.content[0].text), { tool: "host_promoted", result: "registered", source: "draft", callable_now: "false", next: { tool: "actors_inspect", target: "tool:host_promoted", view: "status" } });
+    assert.deepEqual(registryYaml(outcome.result.content[0].text), { tool: "host_promoted", result: "registered", source: "draft", callable_now: "false", instruction: "actors_tool_register name=host_promoted update=true" });
   } finally { await h.cleanup(); }
 });
 
@@ -1609,7 +1594,7 @@ test("AX registration receipt preserves activation observations, opaque warnings
       assert.equal(result.details.callable_now, callable);
       assert.equal(result.details.activation_boundary, mode === "unverified" ? "session_activation_unverified" : mode === "toggle" ? "callability_verification" : "current_session");
       assert.deepEqual(result.details.required_args, ["file"]); assert.deepEqual(result.details.optional_args, ["lang"]);
-      assert.deepEqual(result.details.next_actions, callable ? ["call tool receipt", "actors_inspect target=tool:receipt view=status"] : ["actors_inspect target=tool:receipt view=status"]);
+      assert.deepEqual(result.details.next_actions, callable ? ["call tool receipt"] : ["actors_tool_register name=receipt update=true"]);
       assert.equal(result.details.persisted, true); assert.equal(result.details.registry_active, true); assert.equal(result.details.source, "template");
       const warnings = result.details.templateWarnings!;
       assert.equal(warnings.length, 1); assert.ok(warnings[0].startsWith(label + ": invokes bash;"));
@@ -1617,7 +1602,7 @@ test("AX registration receipt preserves activation observations, opaque warnings
         tool: "receipt", result: callable ? update ? "updated" : "registered" : "persisted", source: "template", callable_now: callable,
         ...(callable ? {} : { activation_boundary: mode === "toggle" ? "current_session" : "session_activation_unverified" }),
         required_args: ["file"], optional_args: ["lang"], warnings: [warnings[0]],
-        ...(callable ? { instruction: "call tool receipt" } : { next: { tool: "actors_inspect", target: "tool:receipt", view: "status" } }),
+        instruction: callable ? "call tool receipt" : "actors_tool_register name=receipt update=true",
       });
       assert.doesNotMatch(result.content[0].text, /PRIVATE_DESCRIPTION|defaults:|host_registered:|registry_active:|validated:|not sandboxed by.*- next:/u);
       const stored = JSON.parse(await readFile(join(h.root, "receipt.json"), "utf8"));
@@ -1722,328 +1707,9 @@ test("AX registration receipt budgets whole argument groups, prioritizes warning
     const outcome = await runToolCall(call, { tools: [hostTool], context: { systemPrompt: "", messages: [], tools: [hostTool] }, assistantMessage: { role: "assistant", content: [call] } });
     assert.equal(outcome.isError, false); assert.equal(outcome.result.details.persisted, true); assert.equal(outcome.result.details.callable_now, false);
     assert.deepEqual(registryYaml(outcome.result.content[0].text), { tool: "host_receipt", result: "persisted", source: "template", callable_now: false,
-      activation_boundary: "session_activation_unverified", required_args: [], optional_args: [], next: { tool: "actors_inspect", target: "tool:host_receipt", view: "status" } });
-    assert.deepEqual(outcome.result.details.required_args, []); assert.deepEqual(outcome.result.details.next_actions, ["actors_inspect target=tool:host_receipt view=status"]);
+      activation_boundary: "session_activation_unverified", required_args: [], optional_args: [], instruction: "actors_tool_register name=host_receipt update=true" });
+    assert.deepEqual(outcome.result.details.required_args, []); assert.deepEqual(outcome.result.details.next_actions, ["actors_tool_register name=host_receipt update=true"]);
   } finally { await h.cleanup(); }
-});
-
-test("Retained creation leaves same-named exposed tools and every host port untouched", async () => {
-  for (const async of [false, true]) {
-    const h = await createHarness();
-    try {
-      await executeRegisterTool({ name: "remember", description: "Existing tool", template: "echo exposed" }, {}, h.deps);
-      h.deps.setActiveTools(["read", "remember"]);
-      const existing = h.tools.get("remember"), before = await readFile(join(h.root, "remember.json"), "utf8");
-      const denied = (): never => { throw Error("Retention must not access host or tool-map ports"); };
-      const result = await executeRegisterTool({ name: "remember", description: "Retained capability", template: "echo {text}", async, expose: false }, {}, {
-        ...h.deps, getTools: denied, getActiveTools: denied, setActiveTools: denied, registerRuntimeTool: denied, notify: denied,
-      });
-      const path = join(h.root, "library", "remember.json");
-      assert.equal(result.details.kind, "retained_recipe");
-      assert.equal(result.details.recipe, path);
-      assert.equal(result.details.activation, "not_requested");
-      assert.equal(result.details.persisted, true);
-      assert.equal(result.details.async, async);
-      for (const key of ["callable_now", "active_tool", "host_registered", "registry_active"]) assert.equal(Object.hasOwn(result.details, key), false);
-      assert.deepEqual(result.details.required_args, ["text"]);
-      assert.deepEqual(result.details.optional_args, async ? ["run_id", "transport_context"] : []);
-      assert.deepEqual(result.details.next_actions, ["actors_inspect target=recipes view=summary verbose=true"]);
-      const document = registryYaml(result.content[0].text);
-      assert.equal(document.kind, "retained_recipe");
-      assert.equal(document.result, "retained");
-      assert.equal(document.activation, "not_requested");
-      assert.equal(document.recipe, path);
-      assert.equal(Object.hasOwn(document, "callable_now"), false);
-      assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
-        description: "Retained capability", template: "echo {text}", async,
-      });
-      assert.equal(await readFile(join(h.root, "remember.json"), "utf8"), before);
-      assert.equal(h.tools.get("remember"), existing);
-      assert.deepEqual(h.activeTools(), ["read", "remember"]);
-      assert.equal(existsSync(join(h.root, ".usage")), false);
-    } finally { await h.cleanup(); }
-  }
-});
-
-test("Retained from preserves compact delegation and source-owned origins", async () => {
-  const h = await createHarness();
-  const skill = join(h.root, "..", "sample");
-  try {
-    await mkdir(join(skill, "recipes"), { recursive: true });
-    await writeFile(join(skill, "SKILL.md"), "---\nname: sample\ndescription: Test\n---\n");
-    await writeFile(join(skill, "recipes", "task.json"), JSON.stringify({
-      async: true, description: "Source", args: ["text:string"], template: "echo {text} {recipe_dir} {skill_dir}",
-    }));
-    const context = { recipeResolutionContext: createRecipeResolutionContext("retained", dirname(h.root),
-      createActiveSkillRecipeContext([{ name: "sample", baseDir: skill }])) };
-    const result = await executeRegisterTool({ name: "saved", from: "sample/task", defaults: { text: "value" }, expose: false }, context, h.deps);
-    const path = join(h.root, "library", "saved.json");
-    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { template: "sample/task", defaults: { text: "value" } });
-    const effective = readResolvedRecipeConfig(path, [], { skillContext: context.recipeResolutionContext.activeSkills })!;
-    assert.equal(effective.async, true);
-    assert.ok(JSON.stringify(effective.template).includes(JSON.stringify(skill).slice(1, -1)));
-    assert.ok(JSON.stringify(effective.template).includes(JSON.stringify(join(skill, "recipes")).slice(1, -1)));
-    assert.equal(result.details.async, true);
-    assert.deepEqual(h.runtimeRegistered, []);
-  } finally { await h.cleanup(); }
-});
-
-test("Retained preflight refuses unsupported modes, invalid input and oversized content before storage", async () => {
-  const cases = [
-    { expose: false, template: "echo", description: "Missing name" },
-    { name: "saved", expose: "false", template: "echo", description: "Wrong type" },
-    { name: "saved", expose: false, update: true, template: "echo", description: "Update" },
-    { name: "saved", expose: false, template: null },
-    { name: "saved", expose: false, template: "" },
-    { name: "saved", expose: false, draft: "/unread/draft.json" },
-    { name: "saved", expose: false, description: "Missing source" },
-    { name: "saved", expose: false, template: "echo" },
-    { name: "saved", expose: false, description: "Too large", template: "echo " + "x".repeat(1024 * 1024) },
-  ];
-  for (const input of cases) {
-    const h = await createHarness();
-    try {
-      await assert.rejects(executeRegisterTool(input, {}, h.deps));
-      assert.equal(existsSync(join(h.root, "library")), false);
-      assert.deepEqual(h.runtimeRegistered, []);
-      assert.deepEqual([...h.tools.keys()], []);
-    } finally { await h.cleanup(); }
-  }
-  const h = await createHarness();
-  try {
-    const draft = join(h.root, "drafts", "source.json");
-    await mkdir(dirname(draft), { recursive: true });
-    await writeFile(draft, JSON.stringify({ template: "echo draft" }));
-    await assert.rejects(executeRegisterTool({ name: "saved", from: draft, expose: false }, {}, h.deps), /disposable draft/);
-    assert.equal(existsSync(join(h.root, "library")), false);
-    assert.equal(await readFile(draft, "utf8"), JSON.stringify({ template: "echo draft" }));
-  } finally { await h.cleanup(); }
-});
-
-test("Retained direct draft delegation is refused in authored template graphs as well as from", async () => {
-  const h = await createHarness();
-  const draft = join(h.root, "drafts", "source.json");
-  try {
-    await mkdir(dirname(draft), { recursive: true });
-    await writeFile(draft, JSON.stringify({ template: "echo draft" }));
-    for (const template of [draft, "../drafts/source.json", [draft], [{ template: draft, timeout: 1000 }]]) {
-      await assert.rejects(executeRegisterTool({ name: "saved", description: "Draft dependency", template, expose: false }, {}, h.deps), /disposable draft/);
-      assert.equal(existsSync(join(h.root, "library")), false);
-    }
-    assert.equal(await readFile(draft, "utf8"), JSON.stringify({ template: "echo draft" }));
-    const stable = join(dirname(h.root), "stable.json");
-    await writeFile(stable, JSON.stringify({ template: "echo stable" }));
-    const saved = await executeRegisterTool({ name: "stable_graph", description: "Stable delegation",
-      template: [stable, { template: "echo final" }], expose: false }, {}, h.deps);
-    assert.equal(saved.details.kind, "retained_recipe");
-    assert.deepEqual(h.runtimeRegistered, []);
-  } finally { await h.cleanup(); }
-});
-
-test("Retained root-release failure reports uncertain effects and preserves the exact published cause", async t => {
-  const h = await createHarness();
-  const path = join(h.root, "library", "saved.json"), rootLock = mutationLockPath(h.root);
-  const original = fs.writeFileSync, cause = Object.freeze({ private: "ROOT_RELEASE_SENTINEL" });
-  let injected = false;
-  try {
-    t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
-      if (String(args[0]).startsWith(rootLock + ".reclaim.") && String(args[0]).endsWith("owner.json") && existsSync(path)) {
-        injected = true; throw cause;
-      }
-      return Reflect.apply(original, fs, args);
-    });
-    syncBuiltinESMExports();
-    let failure: unknown;
-    try { await executeRegisterTool({ name: "saved", description: "Release failure", template: "echo saved", expose: false }, {}, h.deps); }
-    catch (error) { failure = error; }
-    assert.equal(injected, true);
-    assert.ok(failure instanceof Error);
-    assert.equal(failure.cause, cause);
-    assert.match(failure.message, /effects.*unknown/);
-    assert.equal(registryYaml(failure.message).operation, "retain");
-    assert.equal(failure.message.includes("ROOT_RELEASE_SENTINEL"), false);
-    assert.equal(JSON.parse(await readFile(path, "utf8")).template, "echo saved");
-    assert.deepEqual(h.runtimeRegistered, []);
-  } finally {
-    t.mock.restoreAll(); syncBuiltinESMExports();
-    // The intentionally failed original lock release is not repaired or guessed absent by the fixture.
-    t.diagnostic(`Controlled retained root-release fixture retained: ${h.root}; no native closure claim`);
-  }
-});
-
-test("Retained duplicate stems and publication failures preserve existing and published files", async t => {
-  for (const extension of ["json", "md"]) {
-    const h = await createHarness();
-    try {
-      const library = join(h.root, "library");
-      await mkdir(library, { recursive: true });
-      const path = join(library, `saved.${extension}`);
-      await writeFile(path, "existing");
-      await assert.rejects(executeRegisterTool({ name: "saved", template: "echo new", description: "New", expose: false }, {}, h.deps), /already exists/);
-      assert.equal(await readFile(path, "utf8"), "existing");
-      assert.deepEqual(h.runtimeRegistered, []);
-    } finally { await h.cleanup(); }
-  }
-  for (const published of [false, true]) {
-    const h = await createHarness();
-    const original = fs.linkSync, cause = Object.freeze({ published });
-    try {
-      t.mock.method(fs, "linkSync", (...args: Parameters<typeof fs.linkSync>) => {
-        if (published) Reflect.apply(original, fs, args);
-        throw cause;
-      });
-      syncBuiltinESMExports();
-      let failure: unknown;
-      try { await executeRegisterTool({ name: "saved", template: "echo new", description: "New", expose: false }, {}, h.deps); }
-      catch (error) { failure = error; }
-      assert.ok(failure instanceof Error);
-      assert.equal(failure.cause, cause);
-      assert.match(failure.message, /effects.*unknown/);
-      const path = join(h.root, "library", "saved.json");
-      assert.equal(existsSync(path), published);
-      if (published) assert.equal(JSON.parse(await readFile(path, "utf8")).template, "echo new");
-      assert.deepEqual(h.runtimeRegistered, []);
-    } finally { t.mock.restoreAll(); syncBuiltinESMExports(); await h.cleanup(); }
-  }
-});
-
-test("Retained receipts omit whole oversized argument groups and never echo authored defaults", async () => {
-  const h = await createHarness();
-  const names = Array.from({ length: 1000 }, (_, index) => `argument_with_long_name_${index}`);
-  try {
-    const result = await executeRegisterTool({ name: "bounded", description: "Bounded receipt", expose: false,
-      template: "echo {secret_arg} " + names.map(name => `{${name}}`).join(" "),
-      defaults: { secret_arg: "PRIVATE_DEFAULT_SENTINEL" },
-    }, {}, h.deps);
-    const text = result.content[0].text, document = registryYaml(text);
-    assert.ok(Buffer.byteLength(text) <= Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
-    assert.equal(document.required_args, "[omitted]");
-    assert.equal(document.required_args_omission.total, names.length);
-    assert.deepEqual(result.details.required_args, names);
-    assert.deepEqual(result.details.optional_args, ["secret_arg"]);
-    assert.equal(document.recipe, join(h.root, "library", "bounded.json"));
-    assert.equal((text + JSON.stringify(result.details)).includes("PRIVATE_DEFAULT_SENTINEL"), false);
-  } finally { await h.cleanup(); }
-});
-
-test("Retained mode passes through the actual SDK Boolean schema without activating a tool", async () => {
-  const h = await createHarness();
-  try {
-    const definition = createRegisterToolDefinition(h.deps);
-    const sdkRequire = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
-    const manifest = sdkRequire.resolve("@earendil-works/pi-agent-core/package.json");
-    const entry = JSON.parse(readFileSync(manifest, "utf8")).exports["."].import;
-    const { runToolCall } = await import(new URL(entry, pathToFileURL(manifest)).href);
-    let calls = 0;
-    const hostTool = { ...definition, execute: (...args: [string, unknown, AbortSignal | undefined, unknown]) => {
-      calls++; return definition.execute(...args, {});
-    } };
-    const dispatch = (arguments_: Record<string, unknown>) => {
-      const call = { type: "toolCall", id: "retained-sdk", name: "actors_tool_register", arguments: arguments_ };
-      return runToolCall(call, { tools: [hostTool], context: { systemPrompt: "", messages: [], tools: [hostTool] },
-        assistantMessage: { role: "assistant", content: [call] } });
-    };
-    const accepted = await dispatch({ name: "sdk_retained", expose: false, description: "SDK retained", template: "echo" });
-    assert.equal(accepted.isError, false);
-    assert.equal(accepted.result.details.kind, "retained_recipe");
-    assert.equal(accepted.result.details.activation, "not_requested");
-    assert.equal(calls, 1);
-    for (const expose of ["not-a-boolean", {}]) {
-      const rejected = await dispatch({ name: "sdk_invalid", expose, description: "Invalid", template: "echo" });
-      assert.equal(rejected.isError, true);
-      assert.equal(calls, 1);
-    }
-    assert.deepEqual(h.runtimeRegistered, []);
-    assert.equal(existsSync(join(h.root, "library", "sdk_invalid.json")), false);
-  } finally { await h.cleanup(); }
-});
-
-test("Retained storage refuses symlink roots and leaves foreign content untouched", async () => {
-  for (const slot of ["root", "library", "target"] as const) {
-    const h = await createHarness();
-    const foreign = join(dirname(h.root), "foreign");
-    try {
-      await mkdir(foreign, { recursive: true });
-      await writeFile(join(foreign, "keep.json"), "foreign");
-      if (slot === "root") fs.symlinkSync(foreign, h.root, process.platform === "win32" ? "junction" : "dir");
-      else {
-        await mkdir(h.root);
-        if (slot === "library") fs.symlinkSync(foreign, join(h.root, "library"), process.platform === "win32" ? "junction" : "dir");
-        else {
-          await mkdir(join(h.root, "library"));
-          fs.symlinkSync(foreign, join(h.root, "library", "saved.json"), process.platform === "win32" ? "junction" : "dir");
-        }
-      }
-      await assert.rejects(executeRegisterTool({ name: "saved", description: "New", template: "echo", expose: false }, {}, h.deps));
-      assert.deepEqual(fs.readdirSync(foreign), ["keep.json"]);
-      assert.equal(await readFile(join(foreign, "keep.json"), "utf8"), "foreign");
-      assert.deepEqual(h.runtimeRegistered, []);
-    } finally { await h.cleanup(); }
-  }
-});
-
-test("Retained commit rechecks library identity and cannot clobber a late competing file", async t => {
-  for (const changed of ["directory", "competitor", "markdown"] as const) {
-    const h = await createHarness();
-    const library = join(h.root, "library"), path = join(library, "saved.json");
-    try {
-      let injected = false;
-      if (changed === "directory") {
-        const original = fs.writeFileSync;
-        t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
-          const result = Reflect.apply(original, fs, args);
-          if (!injected && String(args[0]).startsWith(path + ".") && String(args[0]).endsWith(".tmp")) {
-            injected = true; fs.renameSync(library, join(h.root, "original-library")); fs.mkdirSync(library);
-          }
-          return result;
-        });
-      } else {
-        const original = fs.linkSync;
-        t.mock.method(fs, "linkSync", (...args: Parameters<typeof fs.linkSync>) => {
-          if (String(args[1]) === path && !injected) {
-            injected = true; fs.writeFileSync(changed === "markdown" ? path.replace(/\.json$/u, ".md") : path, "competitor", { flag: "wx" });
-          }
-          return Reflect.apply(original, fs, args);
-        });
-      }
-      syncBuiltinESMExports();
-      await assert.rejects(executeRegisterTool({ name: "saved", description: "New", template: "echo new", expose: false }, {}, h.deps), /effects.*unknown/);
-      assert.equal(injected, true);
-      if (changed === "directory") assert.equal(existsSync(path), false);
-      else if (changed === "markdown") {
-        assert.equal(await readFile(path.replace(/\.json$/u, ".md"), "utf8"), "competitor");
-        assert.equal(JSON.parse(await readFile(path, "utf8")).template, "echo new");
-      } else assert.equal(await readFile(path, "utf8"), "competitor");
-      assert.deepEqual(h.runtimeRegistered, []);
-    } finally { t.mock.restoreAll(); syncBuiltinESMExports(); await h.cleanup(); }
-  }
-});
-
-test("Sibling retained creators have one winner without host registration", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-retained-process-"));
-  const module = new URL("../lib/registry.ts", import.meta.url).href;
-  const source = (template: string) => `
-    import { join } from "node:path";
-    const { executeRegisterTool } = await import(${JSON.stringify(module)});
-    const root = ${JSON.stringify(root)};
-    const denied = () => { throw Error("No host or tool map"); };
-    const deps = { configPath: join(root, "config.json"), recipeRoot: root,
-      getToolNameBlocker: () => undefined, reservedToolNames: new Set(),
-      getTools: denied, getActiveTools: denied, setActiveTools: denied, notify: denied, registerRuntimeTool: denied };
-    try { await executeRegisterTool(${JSON.stringify({ name: "shared", template, description: "Retained", expose: false })}, {}, deps); console.log("retained"); }
-    catch (error) { console.log("rejected:" + error.message); }
-  `;
-  try {
-    const results = await Promise.all(["echo first", "echo second"].map(template => execFileAsync(process.execPath,
-      ["--experimental-strip-types", "--input-type=module", "-e", source(template)])));
-    const outputs = results.map(result => result.stdout.trim());
-    assert.equal(outputs.filter(value => value === "retained").length, 1);
-    assert.equal(outputs.filter(value => /already exists/.test(value)).length, 1);
-    const saved = JSON.parse(await readFile(join(root, "library", "shared.json"), "utf8"));
-    assert.ok(["echo first", "echo second"].includes(saved.template));
-    assert.equal(existsSync(join(root, "shared.json")), false);
-    assert.equal(existsSync(join(root, ".usage")), false);
-  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("Registry mutations register template-backed tools", async () => {
@@ -2077,9 +1743,7 @@ test("Registry mutations register template-backed tools", async () => {
     assert.deepEqual(result.details.optional_args, ["lang"]);
     assert.equal(result.details.source, "template");
     assert.equal(result.details.activation_boundary, "session_activation_unverified");
-    assert.deepEqual(result.details.next_actions, [
-      "actors_inspect target=tool:transcribe view=status",
-    ]);
+    assert.deepEqual(result.details.next_actions, ["actors_tool_register name=transcribe update=true"]);
     assert.equal("config" in result.details, false);
     assert.equal("template" in result.details, false);
   } finally {
@@ -2276,7 +1940,7 @@ test("Registry mutations specialize active-Skill Recipes through from", async ()
         { recipeResolutionContext },
         harness.deps,
       ),
-      /music-player\/playback.*validation failed.*volume.*integer.*instruction: "actors_inspect target=recipes view=doctor identity=music-player\/playback/is,
+      /music-player\/playback.*validation failed.*volume.*integer.*active_skills_summary:/is,
     );
     await assert.rejects(
       executeRegisterTool(
@@ -2288,7 +1952,7 @@ test("Registry mutations specialize active-Skill Recipes through from", async ()
         { recipeResolutionContext },
         harness.deps,
       ),
-      /music-player\/playback.*validation failed.*Unknown delegated Recipe default argument: unknown.*instruction: "actors_inspect target=recipes view=doctor identity=music-player\/playback/is,
+      /music-player\/playback.*validation failed.*Unknown delegated Recipe default argument: unknown.*active_skills_summary:/is,
     );
     await assert.rejects(
       executeRegisterTool(
@@ -2332,11 +1996,11 @@ test("Registry mutations reject ambiguous or copied Recipe source modes", async 
       ],
       [
         { from: "skill:music-player/playback", name: "prefixed_from" },
-        /skill: Recipe references were removed.*instruction: "actors_inspect target=recipes view=doctor identity=music-player\/playback/s,
+        /skill: Recipe references were removed.*use music-player\/playback without a prefix.*active_skills_summary:/s,
       ],
       [
         { from: "std:player", name: "std_from" },
-        /std: Recipe references were removed.*instruction: "actors_inspect target=recipes view=doctor/s,
+        /std: Recipe references were removed.*active_skills_summary:/s,
       ],
       [
         { description: "Nested", name: "nested", template: { template: "music-player/playback" } },
@@ -2611,7 +2275,7 @@ test("Registry activation failure restores prior bytes state and active tools", 
         {},
         failingDeps,
       ),
-      /Tool \\\"working_tool\\\" activation failed at active_tool_set.*callable_now=false.*Registration was rolled back.*Next: actors_inspect target=runtime view=status; do not use spawn as proof/s,
+      /Tool \\\"working_tool\\\" activation failed at active_tool_set.*callable_now=false.*Registration was rolled back.*Do not use spawn as proof/s,
     );
     assert.equal(await readFile(path, "utf8"), priorBytes);
     assert.equal(harness.tools.get("working_tool")?.description, "Working tool");
@@ -2634,7 +2298,7 @@ test("Registry activation failure restores prior bytes state and active tools", 
           }),
         },
       ),
-      /Tool \\"broken_new\\\" activation failed at host_registration.*callable_now=false.*Registration was rolled back.*Next: actors_inspect target=runtime view=status; do not use spawn as proof/s,
+      /Tool \\"broken_new\\\" activation failed at host_registration.*callable_now=false.*Registration was rolled back.*Do not use spawn as proof/s,
     );
     await assert.rejects(readFile(join(harness.root, "broken_new.json"), "utf8"));
     assert.equal(harness.tools.has("broken_new"), false);

@@ -11,15 +11,15 @@ Read `actors` first for generic Recipe, spawn, Run, Trace, Control, artifact, an
 
 ## Coordinator and participants
 
-The coordinator owns decomposition, shared contracts, integration order, and final validation. Participants own bounded tasks or evidence lenses. Keep the coordinator available for decisions instead of duplicating participant implementation; use `actors` for launch, observation, and lifecycle mechanics.
+The coordinator owns decomposition, shared contracts, integration order, and final validation. Participants own bounded tasks or evidence lenses. Keep the coordinator available for decisions instead of duplicating participant implementation; use `actors` for launch, observation, and lifecycle mechanics. Participants never start Runs themselves; a launch one asks for reaches the coordinator as a request (`actors`, "Launches from inside an Actor"), so give each task card all the help it needs up front.
 
 ## Reasoning allocation
 
-Allocate reasoning by role instead of making one long thread implement and judge itself:
+Follow the `actors` Run workflow for launch defaults. Allocate reasoning by role instead of making one long thread implement and judge itself, and set `thinking` on the launch when a role calls for a different level:
 
-- Bounded implementation/authorship participants default to reasoning off when the task card fixes scope, invariants, checks, and escalation. Enable reasoning only when unresolved diagnosis or local design judgement is part of their assignment.
-- Reviewers default to independent medium reasoning and clean context. For consequential work, several reviewers with distinct lenses or repeated independent judgement usually provide better error discovery than increasing one author's reasoning and relying on self-review.
-- Synthesizers and integrators use medium reasoning because they reconcile evidence, conflicts, shared contracts, and retained state.
+- Bounded implementation/authorship participants usually need reasoning off when the task card fixes scope, invariants, checks, and escalation. Enable reasoning only when unresolved diagnosis or local design judgement is part of their assignment.
+- Reviewers usually need independent medium reasoning and clean context. For consequential work, several reviewers with distinct lenses or repeated independent judgement usually provide better error discovery than increasing one author's reasoning and relying on self-review.
+- Synthesizers and integrators usually need medium reasoning because they reconcile evidence, conflicts, shared contracts, and retained state.
 - The coordinator decides whether review fanout is worth its cost, preserves dissent, and never treats reviewer count as evidence quality by itself.
 
 Do not change a running participant's profile merely because policy changed. Replace or add a later independent review only when fresh evidence is still needed.
@@ -33,7 +33,9 @@ Do not change a running participant's profile merely because policy changed. Rep
 | Evidence map plus contradiction-preserving synthesis | Research swarm | `swarm/research-synthesis` |
 | Competing architecture directions and one smallest next slice | Architecture swarm | `swarm/architect` |
 | Bounded implementation assignment with scope critique | Development tasking | `swarm/development-tasking` |
-| Multi-lens ship/readiness verdict | Readiness review | `swarm/review-readiness` |
+| Multi-lens verdict on a caller-scoped ship claim | Readiness review | `swarm/review-readiness` |
+
+Use `swarm/review-readiness` when the scope and ship claim are the inputs. It has no built-in release evidence collection or validation command step. If those are part of the request, use the `project-work` Skill instead.
 
 Use different lenses for breadth and repeated independent judges for confidence. Combine both only for high-stakes work where the added cost is justified. `swarm/subagent-*` Recipes are maintained composition components; start from a primary Recipe unless building an intentional custom composition.
 

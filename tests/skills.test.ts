@@ -58,10 +58,8 @@ test("Package manifest uses only Pi-supported compiled resources", () => {
   assert.equal(existsSync("index.js"), false);
   assert.deepEqual(packagedSkillPaths, [
     "skills/actors/SKILL.md",
-    "skills/artifacts/SKILL.md",
     "skills/music-player/SKILL.md",
     "skills/project-work/SKILL.md",
-    "skills/recipe-memory/SKILL.md",
     "skills/swarm/SKILL.md",
   ]);
 });
@@ -226,31 +224,27 @@ test("Packaged Skill descriptions are stable routing triggers", () => {
     ]),
   );
   assert.deepEqual(descriptions, {
-    actors: "Use for any non-trivial pi-actors operation, diagnosis, or development involving Recipes, persistent tools, Runs, spawn, message, inspect, Trace, Control, capability specialization, or activation.",
-    artifacts: "Use when an actor workflow must write reusable files, reports, manifests, or bundles with deterministic paths and declared outputs.",
+    actors: "Use for pi-actors operation, diagnosis, or development involving Recipes, persistent tools, Run launch and inspection, Trace, Control, capability specialization, or activation.",
     "music-player": "Use for starting, resuming, inspecting, and controlling one persistent local music playback actor from caller-approved files, directories, URLs, or playlists.",
     "project-work": "Use for repository health inspection, project summaries, documentation maintenance, release-readiness evidence, or bounded run-operation reports.",
-    "recipe-memory": "Use only for internal automatic Recipe-memory review, diagnosis, or recovery; do not use for normal Recipe creation, registration, or invocation.",
     swarm: "Use when work needs multiple actors or subagents for independent implementation, artifact generation, review, delegated audit, research, or coordinated decomposition and integration.",
   });
-  assert.equal(new Set(Object.values(descriptions)).size, 6);
+  assert.equal(new Set(Object.values(descriptions)).size, 4);
   for (const description of Object.values(descriptions)) {
     assert.match(description, /^Use (?:for|when|only)/);
     assert.doesNotMatch(description, /version|history|package-owned|recipes\/|\.json|helper|script/i);
   }
-  for (const name of ["artifacts", "music-player", "project-work", "recipe-memory", "swarm"]) {
+  for (const name of ["music-player", "project-work", "swarm"]) {
     assert.doesNotMatch(
       (descriptions as Record<string, string>)[name],
       /\bspawn\b|\bmessage\b|\binspect\b|\bTrace\b|\bControl\b|activation|persistent tool/,
     );
   }
-  assert.match(descriptions["recipe-memory"], /internal/);
-  assert.match(descriptions["recipe-memory"], /do not use for normal Recipe/);
 });
 
 test("Packaged capability Skills route outcomes without duplicating actors mechanics", () => {
   const guides = Object.fromEntries(
-    ["artifacts", "music-player", "project-work", "recipe-memory"].map((name) => [
+    ["music-player", "project-work"].map((name) => [
       name,
       readFileSync(`skills/${name}/SKILL.md`, "utf8"),
     ]),
@@ -262,21 +256,9 @@ test("Packaged capability Skills route outcomes without duplicating actors mecha
     assert.doesNotMatch(guide, /Skill Recipe ≠|persisted ≠|callable_now|launch_kind|Recipe --spawn/);
   }
 
-  for (const identity of [
-    "artifacts/bundle",
-    "artifacts/report",
-    "artifacts/write",
-    "artifacts/manifest",
-    "artifacts/file-write",
-  ]) assert.match(guides.artifacts, new RegExp(identity));
-  assert.match(guides.artifacts, /report.*without committing a filesystem write/i);
-  assert.match(guides.artifacts, /write_mode=create.*stops if the target exists/i);
-  assert.match(guides.artifacts, /Do not claim a durable artifact from `report` or `manifest` alone/);
-  assert.match(guides.artifacts, /persistent-capability workflow in `actors`/);
-
   assert.match(guides["music-player"], /music-player\/playback/);
   assert.match(guides["music-player"], /singleton async controlled service/);
-  assert.match(guides["music-player"], /canonical address `run:music-player`/);
+  assert.match(guides["music-player"], /fixed address `run:music-player`/);
   assert.match(guides["music-player"], /caller-approved local music/);
   assert.match(guides["music-player"], /## Stop Rules/);
 
@@ -292,12 +274,6 @@ test("Packaged capability Skills route outcomes without duplicating actors mecha
   assert.match(guides["project-work"], /does not send Control or mutate Runs/);
   assert.match(guides["project-work"], /persistent-capability workflow in `actors`/);
 
-  assert.match(guides["recipe-memory"], /actors_inspect target=recipes view=reviews/);
-  assert.match(guides["recipe-memory"], /actors_inspect target=runtime view=triage/);
-  assert.match(guides["recipe-memory"], /actors_control_apply target=runtime action=review\.retry/);
-  assert.match(guides["recipe-memory"], /actors_control_apply target=runtime action=review\.reset/);
-  assert.match(guides["recipe-memory"], /package-owned internal reviewer components/);
-  assert.doesNotMatch(guides["recipe-memory"], /actors_run_spawn recipe=recipe-memory|actors_tool_register.*recipe-memory/);
 });
 
 test("Packaged skill frontmatter scalar lines avoid extra colons", () => {
@@ -379,6 +355,7 @@ test("Packaged swarm composes with actors as methodology only", () => {
   assert.match(development, /## Write ownership/);
   assert.match(development, /## Conflict evidence/);
   assert.match(development, /## Integration protocol/);
+  assert.match(development, /naming a model is not a prerequisite/);
   assert.doesNotMatch(development, /git worktree|\.agents\/|```bash|npm|pnpm|yarn/);
 });
 
@@ -444,9 +421,7 @@ test("Agent and human guidance surfaces keep explicit ownership", () => {
     "swarm/quorum-review",
     "swarm/research-synthesis",
     "swarm/architect",
-    "artifacts/report",
-    "artifacts/write",
-    "artifacts/bundle",
+    "actors/file-write",
     "music-player/playback",
   ]) assert.match(humanCatalog, new RegExp(identity));
 });
@@ -472,7 +447,7 @@ test("Packaged actors skill is the decision-first operating protocol", () => {
     const stem = file.replace(/\.(json|md)$/, "");
     assert.ok(capabilityMap.includes(`\`${stem}\``), `${stem} must route through actors`);
   }
-  assert.match(actorSkill, /actors_run_spawn recipe=<skill>\/<recipe>/);
+  assert.match(actorSkill, /actors_spawn recipe=<skill>\/<recipe>/);
   assert.match(actorSkill, /actors_tool_register from=<skill>\/<recipe>/);
   assert.match(actorSkill, /Skill Recipe ≠ registered tool/);
   assert.match(actorSkill, /spawn ≠ registered-tool invocation/);
@@ -491,7 +466,7 @@ test("Packaged actors skill is the decision-first operating protocol", () => {
 });
 
 test("Packaged actors references own operation detail without human-doc fallback", () => {
-  const references = ["diagnostics", "persistent-tools", "recipes", "runs"];
+  const references = ["diagnostics", "persistent-tools", "recipes", "runs", "services"];
   const combined = references
     .map((name) =>
       readFileSync(`skills/actors/references/${name}.md`, "utf8"),
@@ -499,8 +474,9 @@ test("Packaged actors references own operation detail without human-doc fallback
     .join("\n");
   assert.match(combined, /actors_tool_register from=music-player\/playback/);
   assert.match(combined, /Named import composition/);
-  assert.match(combined, /actors_inspect target=tool:<name> view=status/);
-  assert.match(combined, /actors_inspect target=recipes view=doctor/);
+  assert.match(combined, /actors_inspect run=<name>/);
+  assert.match(combined, /callable_now/);
+  assert.doesNotMatch(combined, /actors_inspect target=/);
   assert.match(combined, /Control is not actor chat/);
   assert.match(combined, /Never recover by copying maintained contracts/);
   assert.doesNotMatch(combined, /README|docs\//);

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import * as Control from "./control.js";
 import * as Limits from "./limits.js";
 import { appendRunControlInStateDir, updateRunControlStatusInStateDir, } from "./runs-controls.js";
-import { readJsonFileResilient } from "./state-readers.js";
+import { observeOptionalStateJson, readJsonFileResilient } from "./state-readers.js";
 const PREFLIGHT_CONTROL_ID = "00000000-0000-4000-8000-000000000000";
 export function encodeRunControlWire(wire) {
     const payload = `${JSON.stringify({
@@ -23,8 +23,10 @@ export function encodeRunControlWire(wire) {
     }
     return { bytes, payload };
 }
-export function readRunControlEndpoint(stateDir, runInstanceId) {
-    const endpoint = readJsonFileResilient(join(stateDir, "control-endpoint.json"), {}).value;
+function runControlEndpointFile(stateDir) {
+    return join(stateDir, "endpoint.json");
+}
+function decodeRunControlEndpoint(endpoint, runInstanceId) {
     if (endpoint.run_instance_id !== runInstanceId)
         return undefined;
     if ((endpoint.type === "fifo" || endpoint.type === "named-pipe") &&
@@ -33,6 +35,31 @@ export function readRunControlEndpoint(stateDir, runInstanceId) {
         return { path: endpoint.path, type: endpoint.type };
     }
     return undefined;
+}
+export function readRunControlEndpoint(stateDir, runInstanceId) {
+    return decodeRunControlEndpoint(readJsonFileResilient(runControlEndpointFile(stateDir), {}).value, runInstanceId);
+}
+const CONTROL_ENDPOINT_OBSERVATION_MAX_BYTES = 16 * 1024;
+const LISTENER_OPEN_RECORD = "listener_open_v1";
+/** Called by the service only after opening its transport. This record is not a live probe or delivery authority. */
+export function openedRunControlEndpointRecord(endpoint, runInstanceId) {
+    return { ...endpoint, ready_at: new Date().toISOString(), run_instance_id: runInstanceId, readiness: LISTENER_OPEN_RECORD };
+}
+/** Check the size and generation of the endpoint record without probing its target. */
+export function observeRunControlEndpoint(stateDir, runInstanceId) {
+    const source = observeOptionalStateJson(runControlEndpointFile(stateDir), CONTROL_ENDPOINT_OBSERVATION_MAX_BYTES);
+    if (source.state === "absent")
+        return { state: "absent", unchanged: source.unchanged };
+    const value = source.value;
+    const record = value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
+    const endpoint = record && decodeRunControlEndpoint(record, runInstanceId);
+    if (!endpoint)
+        return { state: "unavailable", unchanged: source.unchanged };
+    const at = record.ready_at;
+    const time = typeof at === "string" ? Date.parse(at) : NaN;
+    const openedAt = record.readiness === LISTENER_OPEN_RECORD && Number.isFinite(time) && new Date(time).toISOString() === at
+        ? at : undefined;
+    return { state: "observed", endpoint, ...(openedAt === undefined ? {} : { openedAt }), unchanged: source.unchanged };
 }
 function sendToFifo(endpoint, payload) {
     if (!existsSync(endpoint.path))

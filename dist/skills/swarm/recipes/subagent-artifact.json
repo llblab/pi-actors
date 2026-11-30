@@ -14,8 +14,9 @@
     "artifact_format": "Markdown with stable headings and preserved evidence.",
     "write_policy": "Prepare content for the artifact path and state whether the caller should write, append, or review before writing.",
     "validation_policy": "List checks the caller should run before accepting the artifact; distinguish required checks from optional review.",
-    "thinking": "off",
-    "tools": ""
+    "thinking": "{current_thinking}",
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Prepare a durable artifact. Target path: {artifact_path}. Format: {artifact_format}. Write policy: {write_policy}. Validation policy: {validation_policy}. Input: {input}"
 }

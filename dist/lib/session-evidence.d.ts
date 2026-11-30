@@ -1,56 +1,20 @@
 /**
- * Persisted Pi session evidence reader.
- * Zones: subagent turns, active session branches, bounded/redacted previews
- * Owns read-only normalization of session JSONL into inspector-ready turns.
+ * Pi session evidence.
+ * Zones: recorded assistant anchors, selected turn projection, active-branch acceptance evidence
+ * Owns session selection and shared evidence redaction; file admission belongs to the caller.
  */
-import { type StateReadDiagnostic } from "./state-readers.ts";
-interface SessionEntry {
-    id?: unknown;
-    message?: unknown;
-    parentId?: unknown;
-    timestamp?: unknown;
-    type?: unknown;
-    [key: string]: unknown;
-}
-export interface SessionEvidenceToolCall {
-    arguments?: unknown;
-    id: string;
-    name: string;
-    result?: unknown;
-    resultError?: boolean;
-}
-export declare const SESSION_TURN_IDENTITY: unique symbol;
-interface SessionTurnIdentity {
-    basis: "entry" | "record";
-    entryId?: string;
-    sessionId?: string;
-    role: "assistant" | "user";
-    ordinal?: number;
-}
-export interface SessionEvidenceTurn {
-    [SESSION_TURN_IDENTITY]?: Readonly<SessionTurnIdentity>;
-    assistantEntryId?: string;
-    assistantText?: string;
-    error?: string;
-    index: number;
-    model?: string;
-    provider?: string;
-    stopReason?: string;
-    thinking?: string;
-    timestamp?: string;
-    toolCalls: SessionEvidenceToolCall[];
-    unmatchedToolResults: number;
-    usage?: unknown;
-    userEntryId?: string;
-    userText?: string;
-}
 export declare const SESSION_EVIDENCE_CHRONOLOGY: unique symbol;
 export interface SessionChronologyEntry {
     ordinal: number;
     timestamp: string;
-    identity: Readonly<SessionTurnIdentity>;
+    identity: Readonly<{
+        basis: "entry";
+        entryId: string;
+        sessionId: string;
+        role: "assistant";
+    }>;
 }
-export type SessionChronologyReason = "source_unavailable" | "identity_unavailable" | "timestamp_unavailable" | "metadata_too_large";
+export type SessionChronologyReason = "identity_unavailable" | "timestamp_unavailable" | "metadata_too_large";
 export type SessionChronology = Readonly<{
     basis: "recorded_branch_metadata";
     entries: readonly Readonly<SessionChronologyEntry>[];
@@ -60,22 +24,6 @@ export type SessionChronology = Readonly<{
     state: "unavailable";
     reason: SessionChronologyReason;
 })>;
-export interface SessionEvidence {
-    [SESSION_EVIDENCE_CHRONOLOGY]?: SessionChronology;
-    activeLeafId?: string;
-    diagnostics: StateReadDiagnostic[];
-    path: string;
-    session?: Record<string, unknown>;
-    totalTurns: number;
-    truncated: boolean;
-    turns: SessionEvidenceTurn[];
-}
-export interface SessionEvidenceReadOptions {
-    maxBytes?: number;
-    maxTextChars?: number;
-    maxToolCalls?: number;
-    maxTurns?: number;
-}
 export type ActiveSessionEntryMatch = "present" | "conflict" | undefined;
 export interface ActiveSessionEntryEvidence {
     examinedBytes: number;
@@ -92,8 +40,58 @@ export interface ActiveSessionEntryEvidenceInput {
 }
 /** Walk only the active parent chain under exact entry and byte ceilings. */
 export declare function inspectBoundedActiveSessionEntries(input: ActiveSessionEntryEvidenceInput): ActiveSessionEntryEvidence;
+/** Retract a UTF-16 cut only when it would bisect a pair; do not repair source text. */
+export declare function scalarAlignedPrefixLength(text: string, end: number): number;
 export declare function redactSessionEvidenceValue(value: unknown, maxTextChars?: number, seen?: WeakSet<object>): unknown;
-/** Physical last-leaf ancestry, not current model context or a claim about a live SessionManager leaf. */
-export declare function selectLastRecordedSessionBranch(entries: SessionEntry[], path: string, diagnostics: StateReadDiagnostic[]): SessionEntry[];
-export declare function readSessionEvidence(path: string, options?: SessionEvidenceReadOptions): SessionEvidence;
+type RecordedAgentMetadata = Readonly<{
+    assistantTurns: number;
+    turns: readonly Readonly<SessionChronologyEntry>[];
+    [SESSION_EVIDENCE_CHRONOLOGY]?: SessionChronology;
+}>;
+/** Select assistant-turn anchors only; no content, provider payload or pending user branch is projected. */
+export declare function projectRecordedAgentMetadata(source: string, metadataUnredacted: (selected: object) => boolean): RecordedAgentMetadata | undefined;
+export interface RecordedTurnProjectionPolicy {
+    metadataUnredacted(selected: object): boolean;
+    redactText(text: string): string;
+    redactData(value: unknown): unknown;
+}
+type TurnDetailPath = readonly (string | number)[];
+type TurnDetailCoverage = Readonly<{
+    field: TurnDetailPath;
+} & ({
+    state: "clipped";
+    omitted_chars: number;
+} | {
+    state: "omitted" | "unavailable";
+})>;
+/** Explicit detail for one previously admitted assistant anchor. Never projects sibling turns or native provider payloads. */
+export declare function projectRecordedAgentTurn(source: string, anchor: Readonly<SessionChronologyEntry>, policy: RecordedTurnProjectionPolicy): Readonly<{
+    state: "unavailable";
+    reason: "detail_too_large" | "turn_unavailable";
+}> | Readonly<{
+    state: "available";
+    detail: Readonly<{
+        content_scope: "selected_recorded_turn";
+        privacy_basis: "observed_run_metadata";
+        assistantText?: string | undefined;
+        userText?: string | undefined;
+        thinking?: string | undefined;
+        error?: string | undefined;
+        toolCalls: readonly Readonly<{
+            name: string;
+            id: string;
+            arguments?: unknown;
+            resultError?: boolean;
+            result?: string | readonly Readonly<{
+                type: "text";
+                text: string;
+            }>[];
+            omitted_result_blocks?: number;
+            result_state?: "ambiguous";
+        }>[];
+        unmatchedToolResults: number;
+        omitted_tool_calls?: number | undefined;
+        coverage?: readonly TurnDetailCoverage[] | undefined;
+    }>;
+}>;
 export {};

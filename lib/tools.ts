@@ -25,25 +25,11 @@ export interface CoreActorToolDefinitionDeps<
   configPath: string;
   getActiveTools: () => string[];
   getRecipeResolutionContext: () => import("./recipes-context.ts").RecipeResolutionContext | undefined;
-  getRuntimeTool: (name: string) => unknown;
-  getRuntimeToolStatus: (name: string) => Record<string, unknown> | undefined;
-  handleRuntimeControl?: (
-    action: string,
-    input: unknown,
-  ) => Record<string, unknown>;
   registryRuntime: Pick<
     RegisterToolRuntimeDeps<TContext>,
     "getToolNameBlocker" | "getTools" | "notify" | "registerRuntimeTool"
-  > & { getStatus(): import("./runtime.ts").RecipeRegistryStatus };
+  >;
   setActiveTools: (toolNames: string[]) => void;
-}
-
-export function resolveActiveRuntimeTool(
-  name: string,
-  activeTools: Pick<Map<string, unknown>, "has">,
-  getDefinition: (name: string) => unknown,
-): unknown {
-  return activeTools.has(name) ? getDefinition(name) : undefined;
 }
 
 export const RESERVED_TOOL_NAMES = new Set([
@@ -55,7 +41,7 @@ export const RESERVED_TOOL_NAMES = new Set([
   "grep",
   "ls",
   "actors_tool_register",
-  "actors_run_spawn",
+  "actors_spawn",
   "actors_control_apply",
   "actors_inspect",
   "register_tool",
@@ -68,7 +54,7 @@ export const RESERVED_TOOL_NAMES = new Set([
 // callable listings. Active legacy names still execute saved native tool calls.
 export const LEGACY_TOOL_NAMES = {
   register_tool: "actors_tool_register",
-  spawn: "actors_run_spawn",
+  spawn: "actors_spawn",
   message: "actors_control_apply",
   inspect: "actors_inspect",
 } as const;
@@ -104,13 +90,7 @@ export function createCoreActorToolDefinitions<
       setActiveTools: deps.setActiveTools,
     }),
     ToolsSpawn.createSpawnToolDefinition<TContext>(),
-    ToolsMessage.createControlToolDefinition<TContext>({
-      handleRuntimeControl: deps.handleRuntimeControl,
-    }),
-    ToolsInspect.createInspectToolDefinition<TContext>({
-      getTool: (name) => deps.getRuntimeTool(name),
-      getToolStatus: deps.getRuntimeToolStatus,
-      registryStatus: deps.registryRuntime.getStatus,
-    }),
+    ToolsMessage.createControlToolDefinition<TContext>(),
+    ToolsInspect.createInspectToolDefinition<TContext>(),
   ];
 }

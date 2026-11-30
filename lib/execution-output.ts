@@ -24,7 +24,7 @@ export function writeFullOutput(
   content: string,
 ): string | undefined {
   try {
-    const outputRoot = join(Paths.getExtensionTmpDir(), "outputs");
+    const outputRoot = join(Paths.getExtensionTmpDir(), Paths.TOOL_OUTPUT_TEMP_ENTRY);
     mkdirSync(outputRoot, { recursive: true });
     const dir = mkdtempSync(join(outputRoot, "tool-output-"));
     const filePath = join(

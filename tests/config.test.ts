@@ -4,18 +4,12 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-import {
-  loadToolConfig,
-  normalizeStoredTool,
-  saveTools,
-  serializeTools,
-  type RegisteredTool,
-} from "../lib/config.ts";
+import { normalizeStoredTool } from "../lib/config.ts";
 
 const reserved = new Set(["bash", "actors_tool_register"]);
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -331,110 +325,4 @@ test("Stored tool normalization rejects recipe entries without templates", () =>
   );
   assert.equal(result.cfg, undefined);
   assert.match(result.warning ?? "", /recipe config without template/);
-});
-
-test("Serialized tool entries keep template last", () => {
-  const tool: RegisteredTool = {
-    name: "voice",
-    description: "Create voice artifact",
-    template: "tts {text}",
-    args: ["text"],
-    defaults: {},
-    storedArgs: ["text"],
-  };
-  assert.deepEqual(
-    Object.keys(
-      serializeTools(new Map([[tool.name, tool]])).voice as Record<
-        string,
-        unknown
-      >,
-    ),
-    ["description", "args", "template"],
-  );
-});
-
-test("Serialized co-located template recipe launchers keep recipe metadata before template", () => {
-  const tool: RegisteredTool = {
-    name: "review",
-    description: "Start review",
-    recipe: {
-      async: true,
-      name: "review",
-      template: "review {scope}",
-      values: { prompt: "Review risks." },
-    },
-    template: "review {scope}",
-    args: ["scope"],
-    defaults: {},
-  };
-  assert.deepEqual(
-    Object.keys(
-      serializeTools(new Map([[tool.name, tool]])).review as Record<
-        string,
-        unknown
-      >,
-    ),
-    ["description", "name", "async", "values", "template"],
-  );
-});
-
-test("Serialized template recipe launchers keep template path", () => {
-  const tool: RegisteredTool = {
-    name: "launcher",
-    description: "Start docs review actor",
-    template: "docs-review.json",
-    args: [],
-    defaults: {},
-  };
-  assert.deepEqual(serializeTools(new Map([[tool.name, tool]])).launcher, {
-    description: "Start docs review actor",
-    template: "docs-review.json",
-  });
-});
-
-test("Config save and load round-trip template-backed tools", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-actors-config-"));
-  const path = join(dir, "registered-tools.json");
-  try {
-    const tool: RegisteredTool = {
-      name: "transcribe",
-      description: "Transcribe audio",
-      template: "~/bin/transcribe {file}",
-      args: ["file"],
-      defaults: {},
-    };
-    assert.equal(saveTools(path, new Map([[tool.name, tool]])), undefined);
-    assert.deepEqual(
-      JSON.parse(await readFile(path, "utf8")),
-      serializeTools(new Map([[tool.name, tool]])),
-    );
-    const loaded = loadToolConfig(path, reserved);
-    assert.equal(loaded.changed, false);
-    assert.deepEqual([...loaded.tools.values()], [tool]);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("Config load keeps last duplicate and reports warning", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-actors-config-"));
-  const path = join(dir, "registered-tools.json");
-  try {
-    await writeFile(
-      path,
-      JSON.stringify([
-        { name: "dup", template: "first", description: "First" },
-        { name: "dup", template: "second", description: "Second" },
-      ]),
-    );
-    const loaded = loadToolConfig(path, reserved);
-    assert.equal(loaded.tools.get("dup")?.template, "second");
-    assert.match(
-      loaded.warnings.join("\n"),
-      /Duplicate tool kept from last entry/,
-    );
-    assert.equal(loaded.changed, true);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
 });

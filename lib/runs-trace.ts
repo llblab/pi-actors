@@ -7,10 +7,13 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants,
   fstatSync,
+  lstatSync,
   openSync,
   readSync,
   writeFileSync,
+  type BigIntStats,
 } from "node:fs";
 import { join } from "node:path";
 
@@ -37,6 +40,9 @@ export interface TraceEvent {
   level?: "info" | "warning" | "error";
   attention?: "notify" | "followup" | "steer";
 }
+
+/** An Actor asked for a launch it may not perform; its coordinator decides. */
+export const LAUNCH_REQUEST_EVENT_KIND = "launch.requested";
 
 export interface AppendTraceEventInput {
   kind: string;
@@ -217,23 +223,31 @@ function createTraceEvent(input: AppendTraceEventInput): EncodedTraceEvent {
   });
 }
 
-function readTraceWindow(path: string): TraceReadWindow {
+function sameTraceFile(expected: BigIntStats, current: BigIntStats): boolean {
+  return current.isFile() && current.nlink === 1n && expected.dev === current.dev && expected.ino === current.ino &&
+    expected.birthtimeNs === current.birthtimeNs && expected.size === current.size &&
+    expected.mtimeNs === current.mtimeNs && expected.ctimeNs === current.ctimeNs;
+}
+
+function emptyTraceWindow(): TraceReadWindow {
+  return { content: Buffer.alloc(0), fileBytes: 0, leadingPartialLines: 0, omittedPrefixBytes: 0, readBytes: 0 };
+}
+
+function readTraceWindow(path: string, expected?: BigIntStats, isCurrent?: () => boolean): TraceReadWindow {
   let fd: number;
   try {
-    fd = openSync(path, "r");
+    fd = openSync(path, expected ? constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0) : "r");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return {
-        content: Buffer.alloc(0),
-        fileBytes: 0,
-        leadingPartialLines: 0,
-        omittedPrefixBytes: 0,
-        readBytes: 0,
-      };
-    }
+    if (!expected && (error as NodeJS.ErrnoException).code === "ENOENT") return emptyTraceWindow();
     throw error;
   }
   try {
+    const check = () => {
+      if ((isCurrent && !isCurrent()) || (expected && !sameTraceFile(expected, fstatSync(fd, { bigint: true })))) {
+        throw new Error("Trace file or admission changed during observation");
+      }
+    };
+    check();
     const fileBytes = fstatSync(fd).size;
     if (!Number.isSafeInteger(fileBytes) || fileBytes < 0) {
       throw new Error("Trace journal size is not safely representable");
@@ -251,6 +265,7 @@ function readTraceWindow(path: string): TraceReadWindow {
       throw new Error("Trace journal changed during bounded read");
     }
     if (offset === 0) {
+      check();
       return {
         content: buffer,
         fileBytes,
@@ -263,6 +278,7 @@ function readTraceWindow(path: string): TraceReadWindow {
     if (readSync(fd, preceding, 0, 1, offset - 1) !== 1) {
       throw new Error("Trace journal changed during bounded read");
     }
+    check();
     if (preceding[0] === 0x0a) {
       return {
         content: buffer,
@@ -469,6 +485,7 @@ function compactTraceJournal(
   window: TraceReadWindow,
   parsed: ParsedTraceJournal,
   appended: EncodedTraceEvent,
+  publish = writeTextAtomic,
 ): void {
   const markerId = randomUUID();
   const markerTs = new Date().toISOString();
@@ -509,18 +526,81 @@ function compactTraceJournal(
   ) {
     throw new Error("Trace compaction could not satisfy journal bounds");
   }
-  writeTextAtomic(path, content);
+  publish(path, content);
 }
 
-export function appendRunTraceEvent(
-  stateDir: string,
-  input: AppendTraceEventInput,
-): TraceEvent {
+export function appendRunTraceEvent(stateDir: string, input: AppendTraceEventInput): TraceEvent {
+  return appendTraceEvent(stateDir, input);
+}
+
+type GuardedTraceAppend =
+  | { kind: "presentation"; isCurrent(): boolean; matches(event: TraceEvent): boolean }
+  | { kind: "teardown" | "stop"; isCurrent(): boolean };
+
+/** Existing canonical Trace only; carrier admission and Pi proof stay with the caller. */
+export function recordGuardedRunSteerPresentation(stateDir: string,
+  data: { event_id: string; run_instance_id: string; steer_id: string }, isCurrent: () => boolean): void {
+  appendTraceEvent(stateDir, { kind: "delivery.steer_presented", data }, {
+    kind: "presentation", isCurrent, matches(event) {
+      if (event.kind !== "delivery.steer_presented" || typeof event.data !== "object" || !event.data) return false;
+      const prior = event.data as Record<string, unknown>;
+      return prior.event_id === data.event_id && prior.run_instance_id === data.run_instance_id && prior.steer_id === data.steer_id;
+    },
+  });
+}
+
+/** Caller pins the outgoing SDK lifetime and Run generation; this grants neither stop nor retirement authority. */
+export function appendGuardedRunTeardownTrace(stateDir: string,
+  input: Pick<AppendTraceEventInput, "summary" | "data" | "level">, isCurrent: () => boolean): TraceEvent {
+  return appendTraceEvent(stateDir, { ...input, kind: "run.parent_teardown" }, { kind: "teardown", isCurrent });
+}
+
+/** Publication of an already dispatched flat Kill observation, not native closure. */
+export function appendGuardedRunKillTrace(stateDir: string,
+  input: Pick<AppendTraceEventInput, "summary" | "data">, isCurrent: () => boolean): TraceEvent {
+  return appendTraceEvent(stateDir, { ...input, kind: "run.kill" }, { kind: "stop", isCurrent });
+}
+
+function appendTraceEvent(stateDir: string, input: AppendTraceEventInput, guarded?: GuardedTraceAppend): TraceEvent {
   const appended = createTraceEvent(input);
   const path = runTraceFile(stateDir);
+  const guardLabel = guarded?.kind === "stop" ? "Trace stop" : guarded?.kind === "teardown" ? "Trace teardown" : "Trace presentation";
   return withFileMutationLock(path, () => {
-    const window = readTraceWindow(path);
+    if (guarded && guarded.isCurrent() !== true) throw new Error(`${guardLabel} admission changed`);
+    let expected: BigIntStats | undefined;
+    if (guarded) {
+      try { expected = lstatSync(path, { bigint: true }); }
+      catch (error) {
+        if (guarded.kind === "presentation" || (error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+      }
+      if (expected && (!expected.isFile() || expected.ino === 0n || expected.nlink !== 1n)) {
+        throw new Error(`${guardLabel} requires a regular canonical leaf`);
+      }
+    }
+    const sameLeaf = () => {
+      try {
+        const current = lstatSync(path, { bigint: true });
+        return expected !== undefined && sameTraceFile(expected, current);
+      } catch (error) {
+        if (expected === undefined && (error as NodeJS.ErrnoException)?.code === "ENOENT") return true;
+        throw error;
+      }
+    };
+    const check = () => {
+      if (guarded && (guarded.isCurrent() !== true || !sameLeaf() || guarded.isCurrent() !== true)) {
+        throw new Error(`${guardLabel} admission or leaf changed`);
+      }
+    };
+    const window = guarded && !expected ? emptyTraceWindow() : readTraceWindow(path, expected, guarded?.isCurrent);
     const parsed = parseTraceJournal(window);
+    check();
+    const prior = guarded?.kind === "presentation" && parsed.candidates.find(({ value }) => guarded.matches(value.event));
+    if (prior) return prior.value.event;
+    const publish = guarded ? (target: string, content: string) => {
+      check();
+      writeTextAtomic(target, content, { createParent: false, exclusive: expected === undefined, onBeforeReplace: check,
+        ...(guarded.kind === "stop" ? { retryReplacement: false, stagingParentUnchanged: guarded.isCurrent } as const : {}) });
+    } : undefined;
     const completeJournal =
       window.omittedPrefixBytes === 0 && parsed.malformedLines === 0;
     if (
@@ -530,32 +610,49 @@ export function appendRunTraceEvent(
         appended.encodedBytes,
       )
     ) {
-      writeFileSync(path, appended.encoded, { flag: "a" });
+      if (publish) publish(path, window.content.toString("utf8") + appended.encoded);
+      else writeFileSync(path, appended.encoded, { flag: "a" });
     } else {
-      compactTraceJournal(path, window, parsed, appended);
+      compactTraceJournal(path, window, parsed, appended, publish);
     }
     return appended.event;
   });
 }
 
-export function readRunTraceJournal(stateDir: string): RunTraceJournalRead {
+/** Bounded canonical observation for already admitted callers; no legacy outbox or ownership grant. */
+export function observeRunTraceJournal(stateDir: string, isCurrent?: () => boolean):
+  | { state: "absent"; unchanged(): boolean }
+  | { state: "unavailable" }
+  | { state: "observed"; read: RunTraceJournalRead; unchanged(): boolean } {
   const path = runTraceFile(stateDir);
-  let window: TraceReadWindow;
-  try {
-    window = readTraceWindow(path);
-  } catch (error) {
-    return {
-      diagnostics: [{
-        message: error instanceof Error ? error.message : String(error),
-        path,
-      }],
-      events: [],
-      omittedEvents: 0,
-      fileBytes: 0,
-      omittedPrefixBytes: 0,
-      readBytes: 0,
+  try { if (isCurrent && !isCurrent()) return { state: "unavailable" }; }
+  catch { return { state: "unavailable" }; }
+  let expected: BigIntStats;
+  try { expected = lstatSync(path, { bigint: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") return { state: "unavailable" };
+    const unchanged = () => {
+      try {
+        if (isCurrent && !isCurrent()) return false;
+        try { lstatSync(path, { bigint: true }); return false; }
+        catch (again) { return (again as NodeJS.ErrnoException | undefined)?.code === "ENOENT" && (!isCurrent || isCurrent()); }
+      } catch { return false; }
     };
+    return { state: "absent", unchanged };
   }
+  if (!expected.isFile() || expected.ino === 0n || expected.nlink !== 1n) return { state: "unavailable" };
+  const unchanged = () => {
+    try { return (!isCurrent || isCurrent()) && sameTraceFile(expected, lstatSync(path, { bigint: true })) && (!isCurrent || isCurrent()); }
+    catch { return false; }
+  };
+  try {
+    if (!unchanged()) return { state: "unavailable" };
+    const read = decodeTraceWindow(path, readTraceWindow(path, expected, isCurrent));
+    return unchanged() ? { state: "observed", read, unchanged } : { state: "unavailable" };
+  } catch { return { state: "unavailable" }; }
+}
+
+function decodeTraceWindow(path: string, window: TraceReadWindow): RunTraceJournalRead {
   const diagnostics: StateReadDiagnostic[] = [];
   let events: RunTraceReadEvent[] = [];
   let eventHead = 0;
@@ -612,13 +709,4 @@ export function summarizeRunTraceJournal(read: RunTraceJournalRead): RunTraceSum
     dropped_event_count_exact: marker?.dropped_event_count_exact ?? !incomplete,
     retained_events: read.events.length, retained_bytes: read.readBytes,
   };
-}
-
-export function readRunTraceEvents(
-  stateDir: string,
-  limit = Limits.TRACE_EVENT_MAX_READ,
-): TraceEvent[] {
-  return readRunTraceJournal(stateDir).events
-    .slice(-Math.max(1, Math.min(limit, Limits.TRACE_EVENT_MAX_READ)))
-    .map(({ event }) => event);
 }

@@ -1329,7 +1329,7 @@ test("Registered command formatting preserves a genuine UTF-8 replacement-charac
   const script = join(root, "emit.cjs"); writeFileSync(script, `process.stdout.write(${JSON.stringify(content)});`);
   const result = await executeRegisteredTool({ ...tool, name: "unicode-tail", template: "{node} {script}", args: ["node", "script"], defaults: {} },
     { node: process.execPath, script }, (command, args, options) => execCommandTemplate(command, args, { ...options, captureDir: join(root, "captures"),
-      onAttemptManaged: context => { childPid = context.process.pid; context.process.once("close", () => { childClosed = true; }); },
+      admitSpawn: start => { const child = start(); childPid = child.pid; child.once("close", () => { childClosed = true; }); return child; },
     }), root);
   assert.ok(childPid); assert.equal(childClosed, true); assert.equal(result.details.code, 0);
   assert.equal(result.details.truncated, true);

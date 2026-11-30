@@ -36,7 +36,14 @@ export interface TraceCompactionDelta {
   retained_events: number;
   retained_bytes: number;
 }
-export type RunControlStatus = "queued" | "delivered" | "claimed" | "handled" | "failed";
+const CONTROL_STATUS_CLASS = {
+  queued: "pending",
+  delivered: "pending",
+  claimed: "pending",
+  handled: "terminal",
+  failed: "terminal",
+} as const;
+export type RunControlStatus = keyof typeof CONTROL_STATUS_CLASS;
 export type RunControlCapacity = {
   available: number; backpressured: boolean; limit: number;
   oldest_pending_at?: string; pending: number;
@@ -66,11 +73,8 @@ export type RunControlAdmissionInput = {
   capacity?: RunControlCapacity;
 };
 
-const PENDING_CONTROL_STATUSES = new Set<RunControlStatus>(["queued", "delivered", "claimed"]);
-const TERMINAL_CONTROL_STATUSES = new Set<RunControlStatus>(["handled", "failed"]);
 const CONTROL_ADMISSION_NEXT_ACTIONS = [
-  "actors_inspect target=run:<id> view=control",
-  "actors_inspect target=runtime view=triage",
+  "actors_inspect run=<id>",
 ];
 
 function isCount(value: number): boolean {
@@ -152,12 +156,14 @@ export function traceCompactionMarkerInput(data: TraceCompactionData): {
   return { data, kind: TRACE_COMPACTION_KIND, level: "warning" };
 }
 
+export function classifyRunControlStatus(status: unknown): "pending" | "terminal" | undefined {
+  return typeof status === "string" && Object.hasOwn(CONTROL_STATUS_CLASS, status)
+    ? CONTROL_STATUS_CLASS[status as RunControlStatus] : undefined;
+}
+
 export function classifyRunControlRecord(value: unknown): "pending" | "terminal" | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const status = (value as { status?: unknown }).status as RunControlStatus;
-  if (PENDING_CONTROL_STATUSES.has(status)) return "pending";
-  if (TERMINAL_CONTROL_STATUSES.has(status)) return "terminal";
-  return undefined;
+  return classifyRunControlStatus((value as { status?: unknown }).status);
 }
 
 export function runControlStatusTimestamp(

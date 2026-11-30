@@ -6,13 +6,14 @@ import { EventEmitter } from "node:events";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { pathToFileURL } from "node:url";
 import { readProcessIdentity } from "../lib/runs-process.ts";
-import { readRunControlsFromStateDir, updateRunControlStatusInStateDir } from "../lib/runs-controls.ts";
+import { updateRunControlStatusInStateDir } from "../lib/runs-controls.ts";
+import { readControlRecords } from "./fixtures/control-records.ts";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { writeJsonAtomic } from "../lib/file-state.ts";
 import { getRunStateRoot } from "../lib/paths.ts";
-import { claimRunStateDirectory } from "../lib/runs-ownership.ts";
+import { claimRunStateDirectory } from "./fixtures/run-directory.ts";
 import test from "node:test";
 import { parseDocument } from "yaml";
 
@@ -46,10 +47,20 @@ const omitted = (key: string, reason = "response_too_large", total = 1) => ({
   [key]: reason === "response_too_large" ? "[omitted]" : "[unavailable]",
   [key + "_omission"]: { reason, shown: 0, omitted: total, total } });
 
+/** Kernel-selected exact-name port stand-in: the same checks run on its returned status, with no transport. */
+const flat = (status: () => Record<string, unknown> | undefined, sessionId: () => string = () => "session-A", events?: string[]) => ({
+  sessionManager: { getSessionId: sessionId },
+  directControlTarget: (run: string) => {
+    events?.push("status:" + run);
+    const selected = status();
+    return selected ? { stateDir: "/controlled/" + run, status: selected } : undefined;
+  },
+});
+
 test("Compact Control receipts omit an unfit typed next as a whole action", () => {
   for (const size of [17000, 16300]) {
     const text = compactControlResult({ target: "run:demo", action: "pause" },
-      { delivery: "queued", next_actions: ["actors_inspect target=run:" + "x".repeat(size) + " view=control"] });
+      { delivery: "queued", next_actions: ["actors_inspect run=" + "x".repeat(size)] });
     const doc = parseDocument(text);
     assert.deepEqual(doc.errors, []); assert.ok(Buffer.byteLength(text) <= Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
     const value = doc.toJS();
@@ -57,6 +68,15 @@ test("Compact Control receipts omit an unfit typed next as a whole action", () =
     assert.equal(value.next, "[omitted]");
     assert.deepEqual(value.next_omission, { reason: "response_too_large", shown: 0, omitted: 1, total: 1 });
   }
+  const outcome = { stopped: true };
+  const facts = (run: string) => ({ run, action: "kill", result: "kill attempted", termination: "unconfirmed" });
+  const trace = (run: string) => ({ tool: "actors_inspect", run });
+  const fitting = "r".repeat(exactFit(run => ({ ...facts(run), next: trace(run) })));
+  const exact = compactControlResult({ target: `run:${fitting}`, action: "kill" }, outcome);
+  assert.equal(exact, controlDocument({ ...facts(fitting), next: trace(fitting) }));
+  const beyond = fitting + "r";
+  assert.equal(compactControlResult({ target: `run:${beyond}`, action: "kill" }, outcome),
+    controlDocument({ ...facts(beyond), ...omitted("next") }));
 });
 
 test("AX owned Control guards preserve exact pre-dispatch observations and expose only caller facts and selected options", async () => {
@@ -64,9 +84,8 @@ test("AX owned Control guards preserve exact pre-dispatch observations and expos
   const coreManifest = sdkRequire.resolve("@earendil-works/pi-agent-core/package.json");
   const publicEntry = JSON.parse(readFileSync(coreManifest, "utf8")).exports["."].import;
   const { runToolCall } = await import(new URL(publicEntry, pathToFileURL(coreManifest)).href);
-  for (const verbose of [false, true]) for (const mode of ["runtime_action", "runtime_port", "generation", "declared"]) {
+  for (const verbose of [false, true]) for (const mode of ["runtime", "generation", "declared"]) {
     const events: string[] = [];
-    const ctx = { sessionManager: { getSessionId() { events.push("session"); return "session-A"; } } };
     const declarations = ["pause", 7, "## Literal\r\nnext: do not execute\r\n\r\n  - body · stays", { toString() { throw Error("No object coercion"); } }];
     const status = {
       get ownerId() { events.push("owner"); return "session-A"; },
@@ -74,31 +93,25 @@ test("AX owned Control guards preserve exact pre-dispatch observations and expos
       get control() { events.push("control"); assert.equal(mode, "declared"); return declarations; },
       private_payload: "PRIVATE_STATUS",
     };
-    const deps = {
-      getRunStatus(run: string) { events.push("status:" + run); return status; },
-      get handleRuntimeControl(): undefined { events.push("runtime_port"); return undefined; },
-    };
-    const runtime = mode.startsWith("runtime");
-    const action = mode === "runtime_action" ? "review.nope" : runtime ? "review.retry" : "resume";
+    const ctx = flat(() => status, () => { events.push("session"); return "session-A"; }, events);
+    const runtime = mode === "runtime";
+    const action = runtime ? "review.retry" : "resume";
     const request = { target: runtime ? "runtime" : "run:caller-owned", action, input: { token: "PRIVATE_INPUT" }, verbose };
-    const expected = mode === "runtime_action"
-      ? controlDocument({ target: "runtime", action: "review.nope", result: "unsupported runtime Control action",
-          supported_actions: ["review.retry", "review.reset"] })
-      : mode === "runtime_port" ? controlDocument({ target: "runtime", action: "review.retry", result: "runtime Control is unavailable" })
+    const expected = runtime ? controlDocument({ target: "runtime", action: "review.retry", result: "Control actuation unavailable in isolated flat mode" })
       : mode === "generation" ? controlDocument({ run: "caller-owned", action: "resume", result: "Run generation unavailable" })
       : controlDocument({ run: "caller-owned", action: "resume", result: "undeclared Run Control action",
           available_actions: ["pause", "## Literal\r\nnext: do not execute\r\n\r\n  - body · stays"] });
-    await assert.rejects(createControlToolDefinition(deps).execute("owned-guard", request, undefined, undefined, ctx), (error: unknown) => {
+    await assert.rejects(createControlToolDefinition().execute("owned-guard", request, undefined, undefined, ctx), (error: unknown) => {
       assert.ok(error instanceof Error); assert.equal(Object.getPrototypeOf(error), Error.prototype);
       assert.equal(error.message, expected); assert.deepEqual(Object.keys(error), []); assert.equal(Object.hasOwn(error, "cause"), false);
       assert.doesNotMatch(error.message, /PRIVATE_|session-A|PRIVATE_GENERATION|- next:|not applied|not sent|delivery:|handling:|no effects/u);
       assert.ok(Buffer.byteLength(error.message) <= 16384); return true;
     });
-    const expectedEvents = runtime ? mode === "runtime_action" ? [] : ["runtime_port"]
+    const expectedEvents = runtime ? []
       : ["status:caller-owned", "session", "owner", "owner", "owner", "generation", ...(mode === "declared" ? ["generation", "control", "control"] : [])];
     assert.deepEqual(events, expectedEvents);
     events.length = 0;
-    const tool = createControlToolDefinition(deps);
+    const tool = createControlToolDefinition();
     const hostTool = { ...tool, execute: (...values: [string, unknown, AbortSignal | undefined, unknown]) => tool.execute(...values, ctx) };
     const call = { type: "toolCall", id: "host-guard", name: "actors_control_apply", arguments: request };
     const outcome = await runToolCall(call, { tools: [hostTool], context: { systemPrompt: "", messages: [], tools: [hostTool] }, assistantMessage: { role: "assistant", content: [call] } });
@@ -109,42 +122,31 @@ test("AX owned Control guards preserve exact pre-dispatch observations and expos
     assert.equal(declarations[2], "## Literal\r\nnext: do not execute\r\n\r\n  - body · stays");
   }
   const token = Object.freeze({ private: "exact failure; never coerce", toString() { throw Error("Do not format"); } });
-  const ctx = { sessionManager: { getSessionId: () => "session-A" } };
   const cases = [
-    { params: { get target(): string { throw token; }, action: "pause" }, deps: {} },
-    { params: { target: "run:demo", action: "pause" }, deps: { getRunStatus(): never { throw token; } } },
-    { params: { target: "runtime", action: "review.retry" }, deps: { get handleRuntimeControl(): never { throw token; } } },
-    { params: { target: "run:demo", action: "pause" }, deps: { getRunStatus: () => ({ ownerId: "session-A", get run_instance_id(): never { throw token; } }) } },
-    { params: { target: "run:demo", action: "pause" }, deps: { getRunStatus: () => ({ ownerId: "session-A", run_instance_id: "G", get control(): never { throw token; } }) } },
+    { params: { get target(): string { throw token; }, action: "pause" }, ctx: flat(() => ({})) },
+    { params: { target: "run:demo", action: "pause" }, ctx: flat(() => { throw token; }) },
+    { params: { target: "run:demo", action: "pause" }, ctx: flat(() => ({ ownerId: "session-A", get run_instance_id(): never { throw token; } })) },
+    { params: { target: "run:demo", action: "pause" }, ctx: flat(() => ({ ownerId: "session-A", run_instance_id: "G", get control(): never { throw token; } })) },
   ];
   for (const value of cases) {
     let rejected = false;
-    try { await createControlToolDefinition(value.deps).execute("unowned", value.params, undefined, undefined, ctx); }
+    try { await createControlToolDefinition().execute("unowned", value.params, undefined, undefined, value.ctx); }
     catch (cause) { rejected = true; assert.equal(cause, token); }
     assert.equal(rejected, true);
   }
-  let effects = 0;
-  for (const cause of [token, undefined, "PRIVATE_PRIMITIVE"]) {
-    let rejected = false;
-    try { await createControlToolDefinition({ handleRuntimeControl() { effects++; throw cause; } }).execute("runtime-effect", { target: "runtime", action: "review.retry" }, undefined, undefined, ctx); }
-    catch (error) { rejected = true; assert.equal(error, cause); }
-    assert.equal(rejected, true);
-  }
-  assert.equal(effects, 3, "Runtime callback exceptions after effects stay original, without retry or wrapper");
   class JoinFault extends Array<string> { override join(): never { throw token; } }
   class JoinCoercionFault extends Array<string> { override join(): string { return { toString() { throw token; } } as unknown as string; } }
   for (const declarations of [new JoinFault("stop"), new JoinCoercionFault("stop")]) {
     let rejected = false;
-    try { await createControlToolDefinition({ getRunStatus: () => ({ ownerId: "session-A", run_instance_id: "G", control: declarations }) }).execute("join-fault", { target: "run:demo", action: "pause" }, undefined, undefined, ctx); }
+    try { await createControlToolDefinition().execute("join-fault", { target: "run:demo", action: "pause" }, undefined, undefined, flat(() => ({ ownerId: "session-A", run_instance_id: "G", control: declarations }))); }
     catch (error) { rejected = true; assert.equal(error, token); }
     assert.equal(rejected, true);
   }
 });
 
 test("AX owned Control guard bounds admit whole targets and option sequences or truthful whole omissions", async () => {
-  const ctx = { sessionManager: { getSessionId: () => "session-A" } };
   const capture = async (run: string, control?: unknown, generation?: string, verbose = false): Promise<string> => {
-    try { await createControlToolDefinition({ getRunStatus: () => ({ ownerId: "session-A", run_instance_id: generation, control }) }).execute("guard-bound", { target: `run:${run}`, action: "pause", verbose }, undefined, undefined, ctx); }
+    try { await createControlToolDefinition().execute("guard-bound", { target: `run:${run}`, action: "pause", verbose }, undefined, undefined, flat(() => ({ ownerId: "session-A", run_instance_id: generation, control }))); }
     catch (error) { assert.ok(error instanceof Error); assert.deepEqual(Object.keys(error), []); assert.equal(Object.hasOwn(error, "cause"), false); assert.ok(error.message.isWellFormed()); assert.ok(Buffer.byteLength(error.message) <= 16384); return error.message; }
     throw Error("Expected guard refusal, not dispatch");
   };
@@ -191,43 +193,20 @@ test("AX owned Control guard bounds admit whole targets and option sequences or 
   assert.equal(malformed[1], "bad\ud800", "Malformed selected text is withheld, not repaired");
 });
 
-test("Public message compact refusals explain a completed Run without object coercion", async () => {
-  const run = `message-done-${randomUUID()}`;
-  const stateDir = join(getRunStateRoot(), "session-A", run);
-  mkdirSync(getRunStateRoot(), { recursive: true });
-  claimRunStateDirectory(stateDir, run);
-  writeJsonAtomic(join(stateDir, "run.json"), { run, state_dir: stateDir, run_instance_id: "generation-A", ownerId: "session-A", pid: 0 });
-  writeJsonAtomic(join(stateDir, "result.json"), { code: 0, completedAt: new Date().toISOString() });
-  try {
-    const tool = createControlToolDefinition();
-    const ctx = { sessionManager: { getSessionId: () => "session-A" } };
-    const response = await tool.execute("completed-kill", { target: `run:${run}`, action: "kill" }, undefined, undefined, ctx);
-    assert.equal(response.content[0].text, controlDocument({ run, action: "kill", result: "not applied", reason: "not running", state: "done" }));
-    assert.doesNotMatch(response.content[0].text, /\[object Object\]|next=|inspect/);
-    assert.equal(response.details.result.stopped, false);
-    assert.equal(response.details.result.killed, false);
-    assert.equal(response.details.result.status.run_instance_id, "generation-A");
-    const verbose = await tool.execute("completed-kill-verbose", { target: `run:${run}`, action: "kill", verbose: true }, undefined, undefined, ctx);
-    assert.deepEqual(JSON.parse(verbose.content[0].text).result, response.details.result);
-  } finally { rmSync(stateDir, { recursive: true, force: true }); }
-});
-
 test("Compact Control progress distinguishes attempts, delivery, completion and refusal without raw dumps", () => {
   const cases: Array<{ action: string; result: Record<string, unknown>; document: Record<string, unknown> }> = [
     { action: "kill", result: { stopped: true, killed: true, scope_closed: true, pid: 321, signal: "SIGKILL" },
-      document: { result: "kill attempted", termination: "unconfirmed", next: { tool: "actors_inspect", target: "run:demo", view: "trace" } } },
+      document: { result: "kill attempted", termination: "unconfirmed", next: { tool: "actors_inspect", run: "demo" } } },
     { action: "kill", result: { stopped: false, killed: false, reason: "owner mismatch", status: { status: "running" } },
-      document: { result: "not applied", reason: "owner mismatch", next: { tool: "actors_inspect", target: "run:demo", view: "trace" } } },
-    { action: "archive", result: { archived: true, status: "done" }, document: { result: "archived" } },
-    { action: "archive", result: { archived: false, reason: "ownership changed" },
-      document: { result: "not applied", reason: "ownership changed", next: { tool: "actors_inspect", target: "runtime", view: "runs" } } },
-    { action: "prune", result: { pruned: true }, document: { result: "pruned" } },
-    { action: "prune", result: { pruned: false, reason: "run generation changed" },
-      document: { result: "not applied", reason: "run generation changed", next: { tool: "actors_inspect", target: "runtime", view: "runs" } } },
+      document: { result: "not applied", reason: "owner mismatch", next: { tool: "actors_inspect", run: "demo" } } },
+    { action: "kill", result: { stopped: false, reason: "ownership changed" },
+      document: { result: "not applied", reason: "ownership changed", next: { tool: "actors_inspect" } } },
+    { action: "kill", result: { stopped: false, reason: "run generation changed" },
+      document: { result: "not applied", reason: "run generation changed", next: { tool: "actors_inspect" } } },
     { action: "pause", result: { delivery: "queued", control_id: "control-A" },
-      document: { delivery: "queued", handling: "unconfirmed", control_id: "control-A", next: { tool: "actors_inspect", target: "run:demo", view: "control" } } },
+      document: { delivery: "queued", handling: "unconfirmed", control_id: "control-A", next: { tool: "actors_inspect", run: "demo" } } },
     { action: "pause", result: { delivery: "delivered" },
-      document: { delivery: "delivered", handling: "unconfirmed", next: { tool: "actors_inspect", target: "run:demo", view: "control" } } },
+      document: { delivery: "delivered", handling: "unconfirmed", next: { tool: "actors_inspect", run: "demo" } } },
     { action: "pause", result: { delivery: "failed" }, document: { delivery: "failed" } },
     { action: "pause", result: { status: "handled" }, document: { result: "handled" } },
   ];
@@ -243,20 +222,24 @@ test("Compact Control gives one relevant follow-up and never coerces nested stat
   const request: ControlRequest = { target: "run:demo", action: "kill" };
   assert.equal(compactControlResult(request, { stopped: false, reason: "not running", status }),
     controlDocument({ run: "demo", action: "kill", result: "not applied", reason: "not running", state: "done" }));
-  const result = Object.freeze({ stopped: true, next_actions: Object.freeze(["actors_inspect target=run:demo view=trace", "do not repeat the action"]) });
-  assert.equal(compactControlResult(request, result),
-    controlDocument({ run: "demo", action: "kill", result: "kill attempted", termination: "unconfirmed",
-      next: { tool: "actors_inspect", target: "run:demo", view: "trace" } }));
+  const facts = { run: "demo", action: "kill", result: "kill attempted", termination: "unconfirmed" };
+  const hint = "actors_inspect run=demo";
+  const result = Object.freeze({ stopped: true, next_actions: Object.freeze([hint, "do not repeat the action"]) });
+  assert.equal(compactControlResult(request, result), controlDocument({ ...facts, next: { tool: "actors_inspect", run: "demo" } }));
+  assert.equal(result.next_actions[0], hint);
+  for (const instruction of [hint + "\n", hint + " verbose=true", "actors_inspect target=run:demo view=trace", "Inspect the Run"])
+    assert.equal(compactControlResult(request, { stopped: true, next_actions: [instruction] }),
+      controlDocument({ ...facts, next: { instruction } }));
 });
 
 test("AX Control records stay bare YAML, keep authored values opaque and distinguish next actions from facts", () => {
   const request: ControlRequest = { target: "run:demo", action: "pause" };
   const delivered = Object.freeze({ delivery: "delivered", control_id: "control-A", private_payload: "PRIVATE_PAYLOAD",
-    next_actions: Object.freeze(["actors_inspect target=run:demo view=control", "Do not repeat"]) });
+    next_actions: Object.freeze(["actors_inspect run=demo", "Do not repeat"]) });
   const before = JSON.stringify(delivered);
   const rendered = compactControlResult(request, delivered);
   assert.equal(rendered, controlDocument({ run: "demo", action: "pause", delivery: "delivered", handling: "unconfirmed",
-    control_id: "control-A", next: { tool: "actors_inspect", target: "run:demo", view: "control" } }));
+    control_id: "control-A", next: { tool: "actors_inspect", run: "demo" } }));
   assert.equal(JSON.stringify(delivered), before); assert.doesNotMatch(rendered, /run: run:| · |PRIVATE_PAYLOAD|Do not repeat/);
   assert.equal(rendered.split("next:").length, 2, "At most one relevant action, not all saved hints");
   const reason = "## Explanation\r\n- next: authored Markdown\r\n\r\nKeep this · literal value";
@@ -267,43 +250,8 @@ test("AX Control records stay bare YAML, keep authored values opaque and disting
   assert.equal(runtime.reason, reason); assert.equal(runtime.next_actions[0], instruction);
 });
 
-test("Public retirement receipts describe completed operations rather than accepted requests", async () => {
-  const tool = createControlToolDefinition();
-  const ctx = { sessionManager: { getSessionId: () => "session-A" } };
-  for (const action of ["archive", "prune"]) {
-    const run = `message-${action}-${randomUUID()}`;
-    const stateDir = join(getRunStateRoot(), "session-A", run);
-    claimRunStateDirectory(stateDir, run);
-    writeJsonAtomic(join(stateDir, "run.json"), { run, state_dir: stateDir, run_instance_id: "generation-A", ownerId: "session-A", pid: 0 });
-    writeJsonAtomic(join(stateDir, "result.json"), { code: 0, completedAt: new Date().toISOString() });
-    let archiveDir: string | undefined;
-    try {
-      const response = await tool.execute("retire", { target: `run:${run}`, action }, undefined, undefined, ctx);
-      if (typeof response.details.result.archive_dir === "string") archiveDir = response.details.result.archive_dir;
-      assert.equal(response.content[0].text,
-        controlDocument({ run, action, result: action === "archive" ? "archived" : "pruned" }));
-      assert.equal(response.details.result[action === "archive" ? "archived" : "pruned"], true);
-      assert.doesNotMatch(response.content[0].text, /accepted|inspect|retention_id/);
-    } finally {
-      rmSync(stateDir, { recursive: true, force: true });
-      if (archiveDir) rmSync(archiveDir, { recursive: true, force: true });
-    }
-  }
-});
-
-test("Raw Control detail remains explicit rather than default context", async () => {
-  const tool = createControlToolDefinition({ handleRuntimeControl: () => ({ status: "handled", private_payload: "DETAIL_ONLY" }) });
-  const params = { target: "runtime", action: "review.retry" };
-  const compact = await tool.execute("compact", params, undefined, undefined, {});
-  assert.equal(compact.content[0].text, controlDocument({ target: "runtime", action: "review.retry", result: "handled" }));
-  assert.doesNotMatch(compact.content[0].text, /DETAIL_ONLY/);
-  const verbose = await tool.execute("verbose", { ...params, verbose: true }, undefined, undefined, {});
-  assert.equal(JSON.parse(verbose.content[0].text).result.private_payload, "DETAIL_ONLY");
-  assert.equal(compact.details.result.private_payload, "DETAIL_ONLY");
-});
-
 test("Public identity-change refusals preserve action facts without disclosing replacement state", async () => {
-  for (const action of ["kill", "archive", "prune"]) for (const change of ["generation", "owner"]) {
+  for (const action of ["kill"]) for (const change of ["generation", "owner"]) {
     const run = `message-changed-${randomUUID()}`;
     const stateDir = join(getRunStateRoot(), "session-A", run);
     claimRunStateDirectory(stateDir, run);
@@ -312,18 +260,19 @@ test("Public identity-change refusals preserve action facts without disclosing r
     writeJsonAtomic(join(stateDir, "result.json"), { code: 0, completedAt: new Date().toISOString() });
     try {
       const before = readFileSync(join(stateDir, "run.json"));
-      const tool = createControlToolDefinition({ getRunStatus: () => ({ run, state_dir: stateDir, ownerId: "session-A", run_instance_id: "generation-A" }) });
-      const ctx = { sessionManager: { getSessionId: () => "session-A" } };
+      const tool = createControlToolDefinition();
+      const ctx = { sessionManager: { getSessionId: () => "session-A" },
+        directControlTarget: () => ({ stateDir, status: { run, state_dir: stateDir, ownerId: "session-A", run_instance_id: "generation-A" } }) };
       const response = await tool.execute("changed", { target: `run:${run}`, action }, undefined, undefined, ctx);
       const receipt = response.details.result;
       assert.match(response.content[0].text, /not applied/);
       assert.equal(response.content[0].text, controlDocument({ run, action, result: "not applied",
         reason: change === "owner" ? "ownership changed" : "run generation changed",
-        next: { tool: "actors_inspect", target: "runtime", view: "runs" } }));
+        next: { tool: "actors_inspect" } }));
       assert.equal(Object.hasOwn(receipt, "status"), false, `${action}/${change}: no replacement status`);
-      assert.equal(receipt[action === "kill" ? "killed" : action === "archive" ? "archived" : "pruned"], false);
+      assert.equal(receipt.killed, false);
       assert.equal(receipt.reason, change === "owner" ? "ownership changed" : "run generation changed");
-      assert.deepEqual(receipt.next_actions, ["actors_inspect target=runtime view=runs"]);
+      assert.deepEqual(receipt.next_actions, ["actors_inspect"]);
       const verbose = await tool.execute("changed-verbose", { target: `run:${run}`, action, verbose: true }, undefined, undefined, ctx);
       assert.deepEqual(JSON.parse(verbose.content[0].text).result, receipt);
       for (const value of [response, verbose]) {
@@ -354,16 +303,16 @@ test("Actor-local Control failures stay bounded errors through the actual host t
     const failureDocument = (run: string) => ({ run, action: "pause", result: "request failed",
       delivery: "unconfirmed", handling: "unconfirmed",
       warning: "Effects may already exist.\nDo not repeat automatically.",
-      next: { tool: "actors_inspect", target: "runtime", view: "runs" } });
+      next: { tool: "actors_inspect" } });
     const exact = "run:" + "r".repeat(exactFit(payload => failureDocument(payload)));
     for (failure of [original, undefined, "PRIVATE_PRIMITIVE", opaque]) for (const verbose of [false, true]) for (const target of ["run:bounded-failure", exact, exact + "r"]) {
-      const tool = createControlToolDefinition({ getRunStatus: () => ({ control: ["pause"], ownerId: "session-A", run_instance_id: "generation-A" }) });
-      const ctx = { sessionManager: { getSessionId: () => "session-A" } };
+      const tool = createControlToolDefinition();
+      const ctx = flat(() => ({ control: ["pause"], ownerId: "session-A", run_instance_id: "generation-A" }));
       const args = { target, action: "pause", input: { token: "CALLER_INPUT" }, verbose };
       const expected = target === exact + "r"
         ? controlDocument({ ...omitted("run"), action: "pause", result: "request failed", delivery: "unconfirmed",
             handling: "unconfirmed", warning: "Effects may already exist.\nDo not repeat automatically.",
-            next: { tool: "actors_inspect", target: "runtime", view: "runs" } })
+            next: { tool: "actors_inspect" } })
         : controlDocument(failureDocument(target.slice(4)));
       armed = true;
       await assert.rejects(tool.execute("direct-failure", args, undefined, undefined, ctx), (error: unknown) => {
@@ -412,9 +361,10 @@ test("Actor-local failure projection withholds correlation across awaited contex
       claimRunStateDirectory(stateDir, run);
       const meta = { run, state_dir: stateDir, ownerId: "session-A", run_instance_id: "generation-A", pid, process_identity: identity, control: ["pause"] };
       writeJsonAtomic(join(stateDir, "run.json"), meta);
-      writeJsonAtomic(join(stateDir, "control-endpoint.json"), { type: "named-pipe", path: "CONTROLLED_PRIVATE_ENDPOINT", run_instance_id: "generation-A" });
+      writeJsonAtomic(join(stateDir, "endpoint.json"), { type: "named-pipe", path: "CONTROLLED_PRIVATE_ENDPOINT", run_instance_id: "generation-A" });
       let session = "session-A", sent = 0, wire: { id: string } | undefined;
-      const ctx = { sessionManager: { getSessionId: () => session } };
+      const ctx = { sessionManager: { getSessionId: () => session } as { getSessionId: () => string },
+        directControlTarget: () => ({ stateDir, status: meta as Record<string, unknown> }) };
       let ready!: () => void;
       const entered = new Promise<void>(resolve => { ready = resolve; });
       socket = Object.assign(new EventEmitter(), { end(payload: string) { sent++; wire = JSON.parse(payload); ready(); }, destroy() {} });
@@ -426,7 +376,7 @@ test("Actor-local failure projection withholds correlation across awaited contex
         assert.equal(error.message, controlDocument({ run, action: "pause", result: "request failed",
           delivery: "unconfirmed", handling: "unconfirmed",
           warning: "Effects may already exist.\nDo not repeat automatically.",
-          next: { tool: "actors_inspect", target: "runtime", view: "runs" } }));
+          next: { tool: "actors_inspect" } }));
         const kernel = error.cause as Error & { control_id: string; run_instance_id: string };
         assert.equal(kernel.control_id, wire?.id);
         assert.equal(kernel.run_instance_id, "generation-A");
@@ -453,7 +403,7 @@ test("Actor-local failure projection withholds correlation across awaited contex
         socket.emit("error", transportFailure);
         await assertion;
         assert.equal(sent, 1);
-        assert.equal(readRunControlsFromStateDir(stateDir)[0].status, "handled");
+        assert.equal(readControlRecords(stateDir)[0].status, "handled");
       } finally {
         if (!faultSent && socket.listenerCount("error") > 0) socket.emit("error", transportFailure);
         await Promise.allSettled([pending, assertion]);
@@ -537,54 +487,23 @@ test("Public message tool exposes only the exact Control schema", () => {
   assert.deepEqual([...tool.parameters.required].sort(), ["action", "target"]);
 });
 
-test("Public message tool routes only allowlisted runtime Controls", async () => {
-  const calls: Array<{ action: string; input: unknown }> = [];
-  const tool = createControlToolDefinition({
-    handleRuntimeControl(action, input) {
-      calls.push({ action, input });
-      return { status: "handled" };
-    },
-  });
-  const response = await tool.execute(
-    "call-1",
-    { action: "review.retry", input: { scope: "draft" }, target: "runtime" },
-    undefined,
-    undefined,
-    {},
-  );
-  assert.deepEqual(calls, [
-    { action: "review.retry", input: { scope: "draft" } },
-  ]);
-  assert.equal(response.content[0].text, controlDocument({ target: "runtime", action: "review.retry", result: "handled" }));
-  assert.equal(Object.hasOwn(response.details.result, "sent"), false);
-  await assert.rejects(
-    tool.execute(
-      "call-2",
-      { action: "shutdown", target: "runtime" },
-      undefined,
-      undefined,
-      {},
-    ),
-    /unsupported runtime Control action/,
-  );
+test("Public message tool refuses runtime Controls and unbound Run Controls as unavailable", async () => {
+  const tool = createControlToolDefinition();
+  for (const [target, action] of [["runtime", "review.retry"], ["runtime", "shutdown"], ["run:demo", "pause"]])
+    await assert.rejects(tool.execute("unavailable", { target, action }, undefined, undefined, {}),
+      /Control actuation unavailable in isolated flat mode/);
 });
 
 test("Public message Run operations fail closed without a matching coordinator session", async () => {
-  const tool = createControlToolDefinition({
-    getRunStatus: () => ({
-      control: ["pause"],
-      ownerId: "session-a",
-      run_instance_id: "generation-a",
-      status: "running",
-    }),
-  });
+  const tool = createControlToolDefinition();
+  const status = { control: ["pause"], ownerId: "session-a", run_instance_id: "generation-a", status: "running" };
   await assert.rejects(
     tool.execute(
       "missing-session",
       { action: "pause", target: "run:demo" },
       undefined,
       undefined,
-      {},
+      { directControlTarget: () => ({ stateDir: "/controlled/demo", status }) },
     ),
     (error: Error & { reason?: string }) => error.reason === "session_unavailable",
   );
@@ -594,7 +513,7 @@ test("Public message Run operations fail closed without a matching coordinator s
       { action: "pause", target: "run:demo" },
       undefined,
       undefined,
-      { sessionManager: { getSessionId: () => "session-b" } },
+      flat(() => status, () => "session-b"),
     ),
     (error: Error & { reason?: string }) => error.reason === "session_mismatch",
   );
@@ -612,4 +531,117 @@ test("Public message tool rejects every legacy envelope before dispatch", async 
     ),
     /actor-message fields are removed: to, type/,
   );
+});
+
+test("Isolated flat Control kills only an exact owned slot and keeps undeclared actions and foreign slots unavailable", async t => {
+  const { startDirectSessionRun, getRunStatus } = await import("../lib/async-runs.ts");
+  const { directRunSessionPaths } = await import("../lib/paths.ts");
+  const { isDirectRunName } = await import("../lib/runs-naming.ts");
+  const { readProcessLiveness } = await import("../lib/runs-process.ts");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-control-"));
+  const owner = "flat-control-owner", foreign = "flat-control-foreign";
+  const sessions = [owner, foreign].map(id => directRunSessionPaths(root, id)!);
+  for (const [index, paths] of sessions.entries()) {
+    mkdirSync(paths.directory);
+    fs.writeFileSync(paths.ledgerPath, JSON.stringify({ schema: "run-names-v2", owner_id: [owner, foreign][index], names: {} }));
+  }
+  let pid = 0;
+  t.after(async () => {
+    if (pid > 0 && readProcessLiveness(pid) !== "dead") { try { process.kill(pid, "SIGKILL"); } catch { /* retained below */ } }
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const mine = startDirectSessionRun({ template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 20000)"` }, process.cwd(),
+    { root, ownerId: owner, sessionIsCurrent: () => true });
+  pid = mine.pid;
+  const foreignLaunch = () => startDirectSessionRun({ template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 20000)"` }, process.cwd(),
+    { root, ownerId: foreign, sessionIsCurrent: () => true });
+  // Names are per session: the second foreign slot has no namesake in the bound session.
+  const others = [foreignLaunch(), foreignLaunch()], other = others[1]!;
+  assert.notEqual(other.run, mine.run);
+  t.after(() => { for (const launched of others) { try { process.kill(launched.pid, "SIGKILL"); } catch { /* already gone */ } } });
+  let current = true;
+  const ctx = { sessionManager: { getSessionId: () => owner }, directControlTarget: (run: string) => {
+    if (!current || !isDirectRunName(run)) return undefined;
+    const stateDir = join(sessions[0]!.directory, run);
+    try { return { stateDir, status: getRunStatus(stateDir) }; } catch { return undefined; }
+  } };
+  const tool = createControlToolDefinition<any>();
+  const denied = /Control actuation unavailable in isolated flat mode/;
+  await assert.rejects(() => tool.execute("c", { target: `run:${mine.run}`, action: "prune" }, undefined, undefined, ctx), /undeclared Run Control action/);
+  await assert.rejects(() => tool.execute("c", { target: "runtime", action: "review.retry" }, undefined, undefined, ctx), denied);
+  await assert.rejects(() => tool.execute("c", { target: `run:${mine.run}`, action: "kill" }, undefined, undefined, { sessionManager: ctx.sessionManager }), denied);
+  // The same name in another session is not selectable from this binding.
+  await assert.rejects(() => tool.execute("c", { target: `run:${other.run}`, action: "kill" }, undefined, undefined, ctx), /Run generation unavailable|Run not found/);
+  assert.equal(readProcessLiveness(other.pid), "alive");
+  const reply = await tool.execute("c", { target: `run:${mine.run}`, action: "kill", verbose: true }, undefined, undefined, ctx);
+  assert.equal((reply.details as any).result.killed, true);
+  assert.deepEqual(reply.details.result.next_actions, [`actors_inspect run=${mine.run}`]);
+  assert.deepEqual(JSON.parse(reply.content[0].text).result.next_actions, reply.details.result.next_actions);
+  const { readNamedDirectRunSummary } = await import("../lib/inspector.ts");
+  const { createInspectToolDefinition } = await import("../lib/tools-inspect.ts");
+  const summary = await createInspectToolDefinition().execute("kill-summary", { run: mine.run }, undefined, undefined, {
+    sessionManager: { getSessionId: () => owner },
+    readDirectSummary: (run: string) => readNamedDirectRunSummary(root, owner, run, () => current) });
+  assert.ok((summary.details.events as Array<{ kind: string }>).some(item => item.kind === "run.kill"));
+  for (let i = 0; i < 200 && readProcessLiveness(mine.pid) !== "dead"; i += 1) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(readProcessLiveness(mine.pid), "dead");
+  assert.equal(readProcessLiveness(other.pid), "alive");
+  current = false;
+  await assert.rejects(() => tool.execute("c", { target: `run:${mine.run}`, action: "kill" }, undefined, undefined, ctx), /Run generation unavailable/);
+});
+
+test("Isolated flat actor-local Control sends one generation-fenced request to the exact slot and refuses a foreign owner before transport", { skip: process.platform !== "linux" }, async t => {
+  const { getRunStatus } = await import("../lib/async-runs.ts");
+  const { directRunSessionPaths } = await import("../lib/paths.ts");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-actor-control-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const owner = "flat-actor-owner", paths = directRunSessionPaths(root, owner)!;
+  mkdirSync(paths.directory);
+  // A controlled transport uses the live test host's observed identity; no runner/socket is launched or signalled.
+  const pid = process.pid, identity = readProcessIdentity(pid);
+  assert.ok(identity);
+  let socket!: EventEmitter, connections = 0, wire: { id: string } | undefined;
+  const connect = net.createConnection;
+  const spy = t.mock.method(net, "createConnection", ((..._args: unknown[]) => { connections++; queueMicrotask(() => socket.emit("connect")); return socket; }) as typeof connect);
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  const seed = (run: string, ownerId: string) => {
+    const stateDir = join(paths.directory, run);
+    claimRunStateDirectory(stateDir, run);
+    writeJsonAtomic(join(stateDir, "run.json"), { run, state_dir: stateDir, ownerId, run_instance_id: `${run}-generation`, pid, process_identity: identity, control: ["pause"] });
+    writeJsonAtomic(join(stateDir, "endpoint.json"), { type: "named-pipe", path: "CONTROLLED_PRIVATE_ENDPOINT", run_instance_id: `${run}-generation` });
+    return stateDir;
+  };
+  const mine = seed("slot-a", owner), foreign = seed("slot-b", "someone-else");
+  const ctx = { sessionManager: { getSessionId: () => owner }, directControlTarget: (run: string) => {
+    const stateDir = join(paths.directory, run);
+    try { return { stateDir, status: getRunStatus(stateDir) }; } catch { return undefined; }
+  } };
+  const tool = createControlToolDefinition<any>();
+  const entered = new Promise<void>(resolve => {
+    socket = Object.assign(new EventEmitter(), { end(payload: string) { wire = JSON.parse(payload); resolve(); }, destroy() {} });
+  });
+  const failure = new Error("PRIVATE_TRANSPORT_FAILURE");
+  const pending = tool.execute("flat-actor", { target: "run:slot-a", action: "pause" }, undefined, undefined, ctx);
+  const assertion = assert.rejects(pending, (error: unknown) => error instanceof Error && !/PRIVATE_|generation/.test(error.message) && (error.cause as { cause?: unknown }).cause === failure);
+  await Promise.race([entered, pending.then(() => { throw new Error("Unexpected Control success"); })]);
+  assert.ok(wire?.id);
+  assert.equal(connections, 1);
+  assert.equal(readControlRecords(mine)[0]?.id, wire.id);
+  assert.equal(readControlRecords(mine)[0]?.run_instance_id, "slot-a-generation");
+  assert.equal(updateRunControlStatusInStateDir(mine, wire.id, "claimed"), true);
+  assert.equal(updateRunControlStatusInStateDir(mine, wire.id, "handled"), true);
+  socket.emit("error", failure);
+  await assertion;
+  // A slot whose recorded owner is not this session never reaches journal admission or the transport.
+  await assert.rejects(() => tool.execute("flat-actor", { target: "run:slot-b", action: "pause" }, undefined, undefined, ctx), /session_mismatch|owner_session/);
+  assert.equal(connections, 1);
+  assert.deepEqual(readControlRecords(foreign), []);
+  // An undeclared action is refused before any send.
+  await assert.rejects(() => tool.execute("flat-actor", { target: "run:slot-a", action: "resume" }, undefined, undefined, ctx), /available_actions|undeclared/);
+  assert.equal(connections, 1);
 });

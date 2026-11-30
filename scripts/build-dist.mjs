@@ -104,14 +104,13 @@ try {
     "utf8",
   );
   normalizeTextFiles(candidate);
-  for (const dir of ["scripts", "fixtures", "skills"]) {
-    cpSync(dir, join(candidate, dir), { recursive: true });
-  }
-  const builtScripts = [
-    ...listModuleScripts(join(candidate, "scripts")),
+  cpSync("skills", join(candidate, "skills"), { recursive: true });
+  const shippedScripts = [
+    ...listModuleScripts("scripts"),
     ...listModuleScripts(join(candidate, "skills")),
   ];
-  run(process.execPath, ["--check", ...builtScripts]);
+  // Node parses only the first script after --check; later paths are arguments.
+  for (const script of shippedScripts) run(process.execPath, ["--check", script]);
 
   if (checkOnly) {
     assertTreesEqual(DIST_DIR, candidate);

@@ -1,33 +1,46 @@
 /**
- * Async run state index.
- * Owns: directory discovery, locked catalog registration/rebuild, same-session location navigation, and legacy inventory.
+ * Owns: immediate session Run discovery, exact-slot selection, natural-outcome inventory and per-Run file locations.
  * Excludes: launch wiring, model delivery, work/native authority, and retained-generation storage.
  */
-import { type RunContextIndexIdentity } from "./runs-context-index.ts";
-export interface RunStateIndexEntry {
-    ownerId?: string;
-    recipe?: string;
-    run: string;
-    run_instance_id?: string;
-    state_dir: string;
-    status: string;
-    tool?: string;
-    updated_at?: string;
-}
-export type RunStatusReader = (runOrDir: string) => Record<string, unknown>;
+import { type RunRecordIdentity } from "./runs-identity.ts";
+import { type AsyncRunStatus } from "./runs-status.ts";
 export interface RunStateDiscoveryIssue {
     path: string;
     reason: "depth_truncated" | "unreadable";
 }
-export interface RunStateDiscoveryResult {
-    issues: RunStateDiscoveryIssue[];
-    stateDirs: string[];
+export interface DirectRunDirectoryDiscovery {
+    readonly issues: readonly RunStateDiscoveryIssue[];
+    readonly runs: readonly Readonly<Pick<RunRecordIdentity, "run" | "run_instance_id"> & {
+        state_dir: string;
+        direct_attention?: "normal" | "silent";
+        direct_inspectable?: true;
+        unchanged(): boolean;
+    }>[];
+    unchanged(): boolean;
 }
-export declare function discoverRunStateDirs(stateRoot: string, maxDepth?: number): RunStateDiscoveryResult;
-export declare function listRunStateDirs(stateRoot: string): string[];
-/** Kernel metadata registration only; never a producer, work or visibility capability. */
-export declare function registerRunStateDirectory(stateRoot: string, stateDir: string, status: Record<string, unknown>): void;
-export declare function rebuildRunStateIndex(stateRoot: string, getRunStatus: RunStatusReader): RunStateIndexEntry[];
+/** Select one immediate ordinary slot, or a singleton for read-only summary. The fence checks physical frames only. */
+export declare function observeNamedDirectRunSlot(root: string, ownerId: string, run: string, current: () => boolean, mode?: "include_singleton"): DirectRunDirectoryDiscovery["runs"][number] | undefined;
+/** Flat discovery: exact owner, immediate Run slots, no status probes or catalogue access. */
+export declare function discoverDirectRunSessionDirs(root: string, ownerId: string): Readonly<DirectRunDirectoryDiscovery>;
+export type DirectRunInventoryFilter = "done" | "failed";
+export type DirectRunInventory = {
+    readonly state: "available";
+    readonly coverage: "observed" | "partial";
+    readonly runs: readonly Readonly<{
+        run: string;
+        run_instance_id: string;
+        state_dir: string;
+        ownerId: string;
+        status: AsyncRunStatus | "unproven";
+    }>[];
+} | {
+    readonly state: "unavailable";
+    readonly reason: "session_unavailable" | "inventory_unavailable" | "unsupported_status_filter";
+};
+/** Current-slot inventory with only natural outcome labels; no process/Trace probes. */
+export declare function readDirectRunInventory(root: string, ownerId: string, isCurrent: () => boolean, filter?: string): Readonly<DirectRunInventory>;
+/** Public display inventory: sample status inside the original per-row and SDK fences, before formatting. */
+export declare function readDirectRunDisplayInventory(root: string, ownerId: string, isCurrent: () => boolean): Readonly<DirectRunInventory>;
 export interface RunNavigationFile {
     readonly role: string;
     readonly format_hint: "json" | "jsonl" | "text";
@@ -36,40 +49,6 @@ export interface RunNavigationFile {
     readonly bytes_total?: number;
     readonly mutable: true;
 }
-export interface RunNavigationItem {
-    readonly run: string;
-    readonly run_instance_id: string | null;
-    readonly state: "available" | "unavailable";
-    readonly directory: string | null;
-    readonly depth: number;
-    readonly files: readonly Readonly<RunNavigationFile>[];
-    readonly reason?: string;
-}
-export interface RunNavigationPriority {
-    readonly root_order: "latest_registration" | "failed_subtrees_first";
-    /** Observed data for ordering only; exact map identity admission remains independent. */
-    readonly failed: readonly Readonly<RunContextIndexIdentity & {
-        state_dir: string;
-    }>[];
-}
-export type RunSessionNavigation = {
-    readonly state: "unavailable";
-    readonly reason: "session_unavailable" | "catalog_unavailable" | "response_too_large";
-} | {
-    readonly state: "available";
-    readonly session_id: string;
-    readonly content_scope: "file_locations_only";
-    readonly lineage_scope: "direct_session_owned_rows";
-    readonly file_inventory_scope: "canonical_starting_locations";
-    readonly priority?: Readonly<{
-        root_order: RunNavigationPriority["root_order"];
-        basis: "observed_failed_rows";
-    }>;
-    readonly items: readonly Readonly<RunNavigationItem>[];
-    readonly shown: number;
-    readonly omitted: number;
-    readonly total: number;
-};
 export type RunDirectoryNavigation = {
     readonly state: "unavailable";
     readonly reason: "session_unavailable" | "session_mismatch" | "session_changed" | "identity_unavailable" | "identity_mismatch" | "observation_changed" | "navigation_unavailable" | "response_too_large";
@@ -86,7 +65,3 @@ export type RunDirectoryNavigation = {
 export declare function decodeRunDirectoryNavigation(value: unknown): Readonly<RunDirectoryNavigation>;
 /** One exact current-session Run's physical starting locations; no catalog/body reads or authority recovery. */
 export declare function readRunDirectoryNavigation(stateDir: string, expected: unknown, sessionId: string | undefined): Readonly<RunDirectoryNavigation>;
-/** Current Kernel session selection only; no body reads, scans, producer key or old manager retention. */
-export declare function readRunSessionNavigation(stateRoot: string, sessionId: string, priority?: RunNavigationPriority): Readonly<RunSessionNavigation>;
-export declare function readRunStateIndex(stateRoot: string, readJson: (path: string) => Record<string, unknown> | undefined): RunStateIndexEntry[] | undefined;
-export declare function listRuns(stateRoot: string, getRunStatus: RunStatusReader, readJson: (path: string) => Record<string, unknown> | undefined, statusFilter?: string): Array<Record<string, unknown>>;

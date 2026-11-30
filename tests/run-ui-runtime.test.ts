@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import childProcess from "node:child_process";
+import fs, { type FSWatcher } from "node:fs";
+import { EventEmitter } from "node:events";
+import net from "node:net";
 import { createHash } from "node:crypto";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
 import { parseDocument } from "yaml";
 
@@ -40,37 +44,41 @@ import { Text, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-t
 
 const agentDir = await mkdtemp(join(tmpdir(), "pi-actors-run-ui-runtime-"));
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-const previousAutomaticReview = process.env.PI_ACTORS_AUTOMATIC_REVIEW;
 process.env.PI_CODING_AGENT_DIR = agentDir;
-process.env.PI_ACTORS_AUTOMATIC_REVIEW = "off";
 
 const { createActorExtensionRuntime } = await import("../lib/extension-runtime.ts");
 const { createRunUiRuntime, registerRunCompletionRenderer } = await import("../lib/run-ui-runtime.ts");
+const { createRunStateWatcher } = await import("../lib/observability.ts");
 const {
-  admitRunCompletionBatch,
-  captureRunCompletionYamlCandidateBatch,
-  requestRunCompletionStream,
-  finalizeRunCompletionBatch,
-  admitRunSteerEnvelope,
+  admitDirectRunSteerEnvelope,
+  advanceDirectRunCompletionBatch,
+  advanceDirectRunSteer,
+  getRunSteerDeliveryId,
+  observeDirectRunDeliveryJournal,
   formatRunCompletionBatchMessage,
   projectRunCompletionBatchPresentation,
-  getRunDeliveryJournalPath,
-  markRunCompletionBatchQueued,
-  markRunCompletionBatchPresented,
-  markRunSteerQueued,
-  markRunSteerPresented,
-  readRunDeliveryJournal,
 } = await import("../lib/run-delivery.ts");
-const { claimRunStateDirectory } = await import("../lib/runs-ownership.ts");
-const { appendRunTraceEvent, readRunTraceEvents } = await import("../lib/runs-trace.ts");
+const { admitRunCompletionBatch } = await import("./fixtures/delivery-journal.ts");
+const { claimRunStateDirectory } = await import("./fixtures/run-directory.ts");
+const { directRunSessionPaths, getRunStateRoot } = await import("../lib/paths.ts");
+const { appendRunTraceEvent } = await import("../lib/runs-trace.ts");
+const { readTraceTail } = await import("./fixtures/trace-tail.ts");
+const { RUN_OUTCOME_PROTOCOL } = await import("../lib/runs-outcomes.ts");
+const { readProcessIdentity, readProcessLiveness } = await import("../lib/runs-process.ts");
+const { bindFixtureBirth, captureFixtureBirths, joinFixtureRunners, observeFixtureBirth, requireFreshFixtureAbsence } = await import("./fixtures/runner-completion.ts");
+let retainNativeFixtureState = false;
+let retainBootstrapFixtureState = false;
+let retainToolLaunchFixtureState = false;
+let retainReloadFixtureState = false;
+let settledMixedBirths: { runner: ReturnType<typeof bindFixtureBirth>; workloadPid: number } | undefined;
 
 after(async () => {
   if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-  if (previousAutomaticReview === undefined) {
-    delete process.env.PI_ACTORS_AUTOMATIC_REVIEW;
-  } else {
-    process.env.PI_ACTORS_AUTOMATIC_REVIEW = previousAutomaticReview;
+  if (retainNativeFixtureState || retainBootstrapFixtureState || retainToolLaunchFixtureState || retainReloadFixtureState) return;
+  if (settledMixedBirths) {
+    requireFreshFixtureAbsence(settledMixedBirths.runner);
+    assert.equal(readProcessLiveness(settledMixedBirths.workloadPid), "dead", `Fixture workload absence unproven; retaining ${agentDir}`);
   }
   await rm(agentDir, { force: true, recursive: true });
 });
@@ -123,16 +131,13 @@ function staleContext(sessionId = "session-a") {
 }
 
 function runtimeHarness(options: {
-  animationIntervalMs?: number;
   deliveryDebounceMs?: number;
   notificationDelayMs?: number;
+  directWatchPath?: Parameters<typeof createRunStateWatcher>[0]["watchPath"];
   sendFailures?: number;
   sendError?: Error;
   onSend?: () => void;
   teardownFailed?: boolean;
-  summaryPath?: string;
-  completionStreamSessionAdmission?: Parameters<typeof createRunUiRuntime>[0]["completionStreamSessionAdmission"];
-  captureCompletionBatch?: Parameters<typeof createRunUiRuntime>[0]["captureCompletionBatch"];
 } = {}) {
   let activeContext: any;
   let callbackErrors = 0;
@@ -144,11 +149,9 @@ function runtimeHarness(options: {
   const sentMessages: Array<{ message: any; options: any }> = [];
   let teardownInput: { ownerId?: string; trigger?: string } = {};
   const runtime = createRunUiRuntime({
-    completionStreamSessionAdmission: options.completionStreamSessionAdmission,
-    captureCompletionBatch: options.captureCompletionBatch,
-    animationIntervalMs: options.animationIntervalMs ?? 10_000,
     createRunStateWatcher: ((input: any) => {
-      watcherOnChange = input.onChange;
+      watcherOnChange = () => input.direct.onChange(() => true);
+      if (options.directWatchPath) return createRunStateWatcher({ ...input, watchPath: options.directWatchPath });
       return {
         close: () => {
           watcherCloseCalls += 1;
@@ -179,7 +182,6 @@ function runtimeHarness(options: {
       callbackErrors += 1;
       callbackFailures.push(error);
     },
-    onRunEvent: () => undefined,
     pi: {
       sendMessage: (message: any, sendOptions: any) => {
         sendAttempts += 1;
@@ -190,19 +192,6 @@ function runtimeHarness(options: {
         options.onSend?.();
       },
     } as any,
-    teardownRunsOwnedByParent: ((ownerId: string, _root: string, input: any) => {
-      teardownInput = { ownerId, trigger: input.trigger };
-      return {
-        attempted: 0,
-        attempts: [],
-        discoveryFailed: 0,
-        discoveryFailures: [],
-        failed: options.teardownFailed ? 1 : 0,
-        killed: 0,
-        skipped: 0,
-        ...(options.summaryPath ? { summaryPath: options.summaryPath } : {}),
-      };
-    }) as any,
   });
   return {
     callbackErrors: () => callbackErrors,
@@ -214,38 +203,128 @@ function runtimeHarness(options: {
     setActiveContext: (ctx: any) => {
       activeContext = ctx;
     },
+    shutdown: (reason: string, ownerId: string, ctx: any) => runtime.shutdown(reason, ctx, ({ trigger }) => {
+      teardownInput = { ownerId, trigger };
+      return { attempted: 0, attempts: [], discoveryFailed: 0, discoveryFailures: [],
+        failed: options.teardownFailed ? 1 : 0, killed: 0, skipped: 0 };
+    }),
     teardownInput: () => teardownInput,
     watcherCloseCalls: () => watcherCloseCalls,
     watcherOnChange: () => watcherOnChange,
   };
 }
 
-test("Candidate private composition binds manager lifetimes independently of stream activation", () => {
-  assert.throws(() => runtimeHarness({ captureCompletionBatch: captureRunCompletionYamlCandidateBatch,
-    completionStreamSessionAdmission: () => { assert.fail("Candidate must not invoke stream admission"); } }), /cannot use completion streams/u);
-  const harness = runtimeHarness({ captureCompletionBatch: captureRunCompletionYamlCandidateBatch });
-  const first = staleContext("candidate-epoch"), replacement = staleContext("candidate-epoch");
+test("Runtime binds the exact manager lifetime and never revives a reused manager", async () => {
+  const ownerId = "lifetime-epoch", flat = await flatSession(ownerId), harness = runtimeHarness();
+  const first = staleContext(ownerId), replacement = staleContext(ownerId);
   try {
-    harness.setActiveContext(first.context);
-    harness.runtime.start(first.context, "candidate-epoch");
+    flat.start(harness, first.context);
     assert.equal(harness.runtime.isCurrentSessionContext(first.context), true);
     assert.equal(harness.runtime.isCurrentSessionContext(replacement.context), false);
     const wrapper = { ...first.context };
     assert.equal(harness.runtime.isCurrentSessionContext(wrapper), true);
     harness.setActiveContext(replacement.context);
     assert.equal(harness.runtime.isCurrentSessionContext(first.context), false);
-    harness.runtime.start(replacement.context, "candidate-epoch");
+    flat.start(harness, replacement.context);
     assert.equal(harness.runtime.isCurrentSessionContext(first.context), false);
     assert.equal(harness.runtime.isCurrentSessionContext(replacement.context), true);
-    harness.setActiveContext(first.context);
-    harness.runtime.start(first.context, "candidate-epoch");
+    flat.start(harness, first.context);
     assert.equal(harness.runtime.isCurrentSessionContext(first.context), false);
     assert.equal(harness.runtime.isCurrentSessionContext(wrapper), false);
     assert.equal(harness.runtime.isCurrentSessionContext({ ...first.context }), false);
   } finally { harness.runtime.close(); }
 });
 
+/** Owned flat session with a pre-seeded journal; fixture data, not SDK bootstrap evidence. */
+async function flatSession(ownerId: string) {
+  const root = await mkdtemp(join(agentDir, "flat-session-"));
+  const paths = directRunSessionPaths(root, ownerId)!;
+  await mkdir(paths.directory);
+  await writeFile(paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [] }));
+  const directory = (run: string) => join(paths.directory, run);
+  return {
+    root, paths, directory,
+    journal: () => observeDirectRunDeliveryJournal(root, ownerId).journal,
+    start(harness: ReturnType<typeof runtimeHarness>, context: any) {
+      harness.setActiveContext(context);
+      harness.runtime.start(context, ownerId, { root, isCurrent: () => true });
+    },
+    terminal(run: string, generation: string) {
+      if (!fs.existsSync(directory(run))) claimRunStateDirectory(directory(run), run);
+      return writeFlatTerminalRun(ownerId, run, generation, directory(run));
+    },
+  };
+}
+
+const handledGeneration = (directory: string): string =>
+  JSON.parse(fs.readFileSync(join(directory, "terminal-handled.json"), "utf8")).run_instance_id;
+const unhandled = (directory: string): void => assert.equal(fs.existsSync(join(directory, "terminal-handled.json")), false);
+
+/** Minimal host ports for a real extension runtime over one flat root. */
+function extensionHarness(root: string, send: (message: any, options: any) => void = () => undefined) {
+  const definitions = new Map<string, any>();
+  return createActorExtensionRuntime({
+    getActiveTools: () => [], getAllTools: () => [...definitions.values()], getThinkingLevel: () => "off",
+    registerTool: (definition: any) => definitions.set(definition.name, definition), registerMessageRenderer: () => undefined,
+    setActiveTools: () => undefined, sendMessage: send,
+  } as never, root);
+}
+const newSession = { type: "session_start", reason: "new" } as const;
+
+/** Controlled live PID without a Run fingerprint: parent teardown must refuse to signal it and record the refusal. */
+function seedUnprovenRun(root: string, ownerId: string, run = "unproven-0"): string {
+  const directory = join(directRunSessionPaths(root, ownerId)!.directory, run);
+  if (!fs.existsSync(directory)) claimRunStateDirectory(directory, run);
+  fs.writeFileSync(join(directory, "run.json"), JSON.stringify({ run, state_dir: directory, ownerId,
+    run_instance_id: `generation-${ownerId}-${run}`, pid: process.pid }));
+  return directory;
+}
+const teardownAttempts = (directory: string): Array<Record<string, unknown>> => fs.existsSync(join(directory, "trace.jsonl"))
+  ? readTraceTail(directory).filter(event => event.kind === "run.parent_teardown").map(event => event.data as Record<string, unknown>) : [];
+function refuseSignals(t: import("node:test").TestContext): void {
+  const kill = process.kill;
+  t.mock.method(process, "kill", (...args: Parameters<typeof process.kill>) => {
+    assert.equal(args[1], 0, "controlled teardown must not signal an unproven process");
+    return Reflect.apply(kill, process, args);
+  });
+}
+
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function captureFixtureDirectoryWatches(t: import("node:test").TestContext, root: string) {
+  const original = fs.watch;
+  const watches: { path: string; handle: FSWatcher; closed: Promise<void> }[] = [];
+  const hook = t.mock.method(fs, "watch", (path: Parameters<typeof original>[0], ...args: unknown[]) => {
+    const handle: FSWatcher = Reflect.apply(original, fs, [path, ...args]);
+    if (String(path).startsWith(`${root}${sep}`))
+      watches.push({ path: String(path), handle, closed: new Promise(resolve => handle.once("close", resolve)) });
+    return handle;
+  });
+  syncBuiltinESMExports();
+  const awaitClose = async (selected: typeof watches) => {
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([Promise.all(selected.map(entry => entry.closed)), new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(Error("SDK fixture did not observe watcher closure")), 2_000);
+      })]);
+    } finally { if (timeout) clearTimeout(timeout); }
+  };
+  return {
+    watches, awaitClose,
+    async moveFrame(source: string, target: string) {
+      // A Windows native directory-watch handle prevents renaming the fixture's frame.
+      // Close only those captured handles; leave the SDK lifetime and kernel fences armed.
+      if (process.platform === "win32") {
+        const selected = watches.filter(entry => entry.path === source || entry.path.startsWith(`${source}${sep}`));
+        assert.ok(selected.some(entry => entry.path === source), "Expected an actual watch on the SDK-admitted frame");
+        for (const entry of selected) entry.handle.close();
+        await awaitClose(selected);
+      }
+      fs.renameSync(source, target);
+    },
+    restore() { try { hook.mock.restore(); } finally { syncBuiltinESMExports(); } },
+  };
+}
 const extensionTempDir = join(agentDir, "tmp", "pi-actors");
 
 async function writeTerminalRun(
@@ -256,8 +335,10 @@ async function writeTerminalRun(
     deliveryOwnerId: string;
     parent?: { run: string; runInstanceId: string; stateDir: string };
   },
+  stateDir = join(extensionTempDir, "runs", run),
+  flatNatural = false,
+  terminalAt = "2026-09-01T12:01:00.000Z",
 ): Promise<string> {
-  const stateDir = join(extensionTempDir, "runs", run);
   await mkdir(stateDir, { recursive: true });
   await writeFile(join(stateDir, "run.json"), JSON.stringify({
     createdAt: "2026-09-01T12:00:00.000Z",
@@ -281,70 +362,646 @@ async function writeTerminalRun(
     run,
     run_instance_id: runInstanceId,
     state_dir: stateDir,
+    ...(flatNatural ? { outcome_protocol: RUN_OUTCOME_PROTOCOL } : {}),
   }));
-  await writeFile(join(stateDir, "progress.json"), JSON.stringify({
+  await writeFile(join(stateDir, "steps.json"), JSON.stringify({
+    status: "done",
     completed: 1,
     failures: [],
-    updatedAt: "2026-09-01T12:01:00.000Z",
+    updated_at: terminalAt,
   }));
   await writeFile(join(stateDir, "result.json"), JSON.stringify({
     code: 0,
-    completed_at: "2026-09-01T12:01:00.000Z",
+    ...(flatNatural ? { completedAt: terminalAt, terminal_acceptance: "natural", run_instance_id: runInstanceId }
+      : { completed_at: terminalAt }),
   }));
   await rm(join(stateDir, "terminal-handled.json"), { force: true });
   return stateDir;
 }
 
-test("Candidate epoch property: only pinned lifetimes capture or ACK; saved packets replay as data", async (t) => {
-  for (const scenario of ["context", "send", "recovery", "observation", "capture-return"] as const) {
+// Canonical-shaped fixture data, not a producer publication or native settlement.
+function writeFlatTerminalRun(ownerId: string, run: string, generation: string, dir: string, deliveryOwnerId = ownerId, terminalAt?: string) {
+  return writeTerminalRun(ownerId, run, generation, { deliveryOwnerId }, dir, true, terminalAt);
+}
+
+// Independent overcharge for an unrendered bodyless v4 row; either location variant can fit within it.
+function flatCompanionRowBound(run: string, directory: string): number {
+  const quote = (value: string) => JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029\ufffe\uffff]/gu,
+    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return Buffer.byteLength(`\nindex: 64\nrun: ${quote(run)}\nstate: "done"\nresult_state: "not captured"\n` +
+    `run_files_omission:\n  reason: "packet_byte_limit"\n  shown: 0\n  omitted: 1\n  total: 1\n` +
+    `files:\n  - root: ${quote(directory)}\n    entries:\n      - path: "result.json"\n`);
+}
+
+test("Flat watcher accelerates urgent delivery, while reconciliation recovers a revoked wake", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const root = await mkdtemp(join(agentDir, "flat-wake-"));
+  const ownerId = "flat-wake-owner", active = staleContext(ownerId), replacement = staleContext("new-owner");
+  const paths = directRunSessionPaths(root, ownerId)!;
+  const run = "demo", dir = join(paths.directory, run);
+  class FakeWatcher extends EventEmitter {
+    closes = 0;
+    readonly path: string;
+    readonly wake: () => void;
+    constructor(path: string, wake: () => void) { super(); this.path = path; this.wake = wake; }
+    close() { this.closes++; }
+  }
+  const registrations: FakeWatcher[] = [];
+  const harness = runtimeHarness({ notificationDelayMs: 5, deliveryDebounceMs: 5, directWatchPath(path, wake) {
+    const watcher = new FakeWatcher(path, wake);
+    registrations.push(watcher);
+    return watcher as unknown as FSWatcher;
+  } });
+  const journal = () => observeDirectRunDeliveryJournal(root, ownerId).journal;
+  let admitted = false, idle = false;
+  active.context.isIdle = () => idle;
+  await mkdir(paths.directory);
+  claimRunStateDirectory(dir, run);
+  await writeFlatTerminalRun(ownerId, run, "initial", dir);
+  await writeFile(paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [] }));
+  harness.setActiveContext(active.context);
+  harness.runtime.start(active.context, ownerId, { root, isCurrent: () => admitted });
+  try {
+    assert.equal(registrations.length, 0);
+    admitted = true;
+    harness.runtime.primeDirectAttention(active.context);
+    assert.deepEqual(registrations.map(watcher => watcher.path), [paths.directory, dir]);
+    const [parent, first] = registrations as [FakeWatcher, FakeWatcher];
+    appendRunTraceEvent(dir, { kind: "checkpoint.now", attention: "steer", summary: "Reach Pi before completion" });
+    first.wake();
+    t.mock.timers.tick(4);
+    assert.equal(harness.sendAttempts(), 0);
+    t.mock.timers.tick(1);
+    assert.equal(harness.sentMessages()[0]?.options.deliverAs, "steer", "watch wake did not require a reconciliation tick");
+    assert.equal(journal().steers[0]?.phase, "queued");
+    assert.equal(journal().completion_batch, undefined);
+    harness.runtime.projectContext([harness.sentMessages()[0]!.message], active.context);
+    assert.equal(journal().steers.length, 0);
+
+    first.wake(); // Queue a wake under the original Run-slot observation.
+    await writeFlatTerminalRun(ownerId, run, "new-generation", dir);
+    idle = true;
+    t.mock.timers.tick(10);
+    assert.equal(harness.sendAttempts(), 1, "a delayed wake cannot be used after its slot observation changes");
+    assert.equal(journal().completion_batch, undefined);
+    harness.reconciliationInput().refreshWatcher(); harness.reconciliationInput().reconcile();
+    assert.equal(first.closes, 1);
+    assert.equal(registrations.at(-1)!.path, dir);
+    t.mock.timers.tick(5);
+    assert.equal(harness.sentMessages()[1]?.options.deliverAs, "followUp", "independent observation recovers the missed terminal wake");
+    assert.equal(JSON.parse(await readFile(join(dir, "terminal-handled.json"), "utf8")).run_instance_id, "new-generation");
+    assert.equal(journal().steers.length, 0, "the replacement generation does not inherit the old steer");
+
+    parent.wake();
+    harness.setActiveContext(replacement.context);
+    harness.runtime.start(replacement.context, "new-owner", { root, isCurrent: () => true });
+    for (const handle of registrations) { handle.wake(); handle.emit("error", new Error("late callback")); }
+    t.mock.timers.tick(25);
+    assert.ok(registrations.every(handle => handle.closes === 1));
+    assert.equal(harness.sendAttempts(), 2);
+    assert.deepEqual(harness.callbackFailures(), []);
+  } finally { harness.runtime.close(); }
+});
+
+test("Flat ordinary attention primes retained Trace and fences separate visible and follow-up effects", async () => {
+  const ownerId = "flat-attention-owner", active = staleContext(ownerId), next = staleContext(ownerId);
+  const root = await mkdtemp(join(agentDir, "flat-attention-"));
+  const paths = directRunSessionPaths(root, ownerId)!;
+  let admitted = false;
+  const harness = runtimeHarness();
+  const notify = active.context.ui.notify;
+  const refresh = () => harness.reconciliationInput().reconcile();
+  const publish = (dir: string, summary: string, attention: "notify" | "followup" | "steer", kind = "checkpoint.note") =>
+    appendRunTraceEvent(dir, { kind, summary, attention });
+  await mkdir(paths.directory);
+  const metadata = (run: string, stateDir: string, extra = {}) => ({ run, ownerId, delivery_owner_id: ownerId,
+    state_dir: stateDir, run_instance_id: `generation-${run}`, ...extra });
+  const seed = async (run: string, extra = {}) => {
+    const dir = join(paths.directory, run);
+    claimRunStateDirectory(dir, run);
+    await writeFile(join(dir, "run.json"), JSON.stringify(metadata(run, dir, extra)));
+    return dir;
+  };
+  const owned = await seed("owned"), silent = await seed("silent", { notification_policy: "silent" });
+  const foreign = await seed("foreign", { ownerId: "not-the-owner" });
+  const outboxOnly = await seed("outbox-only");
+  const scoped = await seed("inherited", { delivery_parent: { run: "other", run_instance_id: "other-gen", state_dir: foreign } });
+  publish(owned, "old checkpoint", "followup");
+  harness.setActiveContext(active.context);
+  harness.runtime.start(active.context, ownerId, { root, isCurrent: () => admitted });
+  try {
+    refresh();
+    admitted = true;
+    harness.runtime.primeDirectAttention(active.context);
+    const event = publish(owned, "new follow-up", "followup");
+    publish(owned, "new visible notice", "notify");
+    publish(owned, "urgent is not an ordinary hint", "steer");
+    publish(silent, "silent never sends", "followup");
+    publish(foreign, "foreign never sends", "followup");
+    publish(scoped, "inherited never sends", "followup");
+    await writeFile(join(outboxOnly, "outbox.jsonl"), JSON.stringify({ attention: "notify", summary: "legacy never sends" }) + "\n");
+    refresh(); refresh();
+    const checkpoints = () => active.notifications().map(note => parseDocument(note.message).toJS().checkpoint);
+    assert.deepEqual(checkpoints(), ["new follow-up", "new visible notice"]);
+    assert.equal(harness.sendAttempts(), 1);
+    const sent = harness.sentMessages()[0]!;
+    assert.equal(sent.message.customType, "pi-actors-run-trace");
+    assert.equal(sent.message.display, false);
+    assert.equal(sent.message.content, active.notifications()[0]!.message);
+    assert.equal(sent.message.details.id, event.id);
+    assert.equal(sent.message.details.runInstanceId, "generation-owned");
+    assert.equal(fs.existsSync(paths.deliveryPath), false, "transient attention does not depend on or bootstrap packet state");
+    const fresh = await seed("first-event-after-arm");
+    publish(fresh, "new Run first checkpoint", "notify");
+    refresh();
+    assert.deepEqual(checkpoints(), ["new follow-up", "new visible notice", "new Run first checkpoint"]);
+
+    const malformed = publish(fresh, "private-prefix\ud800tail", "followup");
+    refresh(); refresh();
+    const unavailable = active.notifications()[3]!.message, selected = harness.sentMessages()[1]!.message;
+    assert.deepEqual(parseDocument(unavailable).toJS(), { run: "first-event-after-arm", checkpoint: "[unavailable]", checkpoint_reason: "malformed_selected_text" });
+    assert.doesNotMatch(unavailable, /private-prefix|tail|\\ud800|\ufffd/u);
+    assert.equal(selected.content, unavailable); assert.equal(selected.display, false);
+    assert.equal(selected.details.id, malformed.id); assert.equal(selected.details.summary, malformed.summary);
+
+    await writeFile(join(owned, "run.json"), JSON.stringify(metadata("owned", owned, { run_instance_id: "replacement-generation" })));
+    refresh();
+    assert.deepEqual(checkpoints(), ["new follow-up", "new visible notice", "new Run first checkpoint", "[unavailable]"], "existing Trace at a replaced generation is primed, not replayed");
+    active.context.ui.notify = (message: string, level: string) => {
+      notify(message, level);
+      if (!message.includes("replace after notify")) return;
+      harness.setActiveContext(next.context);
+      harness.runtime.start(next.context, ownerId, { root, isCurrent: () => true });
+    };
+    publish(owned, "replace after notify", "followup");
+    const retiredLoop = harness.reconciliationInput();
+    refresh();
+    assert.deepEqual(checkpoints(), ["new follow-up", "new visible notice", "new Run first checkpoint", "[unavailable]", "replace after notify"]);
+    assert.equal(harness.sendAttempts(), 2, "a visible effect does not authorize follow-up to a replacement lifetime");
+    retiredLoop.reconcile();
+    assert.equal(next.notifications().length, 0);
+    assert.deepEqual(harness.callbackFailures(), []);
+  } finally { harness.runtime.close(); }
+});
+
+test("Flat ordinary delivery consumes only its owned journal, recovers proven acceptance and fences later writes", async () => {
+  const ownerId = "direct-completion-owner", active = staleContext(ownerId);
+  const root = await mkdtemp(join(agentDir, "flat-completions-"));
+  const paths = directRunSessionPaths(root, ownerId)!;
+  let idle = false, swapOnSend = true, swaps = 0;
+  active.context.isIdle = () => idle;
+  const harness = runtimeHarness({ onSend() {
+    if (!swapOnSend) return;
+    // A byte-identical replacement is not the leaf admitted by the send callback.
+    const replacement = `${paths.deliveryPath}.replacement`;
+    fs.writeFileSync(replacement, fs.readFileSync(paths.deliveryPath));
+    fs.renameSync(replacement, paths.deliveryPath);
+    swaps++;
+  } });
+  const pending = () => observeDirectRunDeliveryJournal(root, ownerId).journal.completion_batch;
+  const seed = async (run: string, generation: string, owner = ownerId) => {
+    const dir = join(paths.directory, run);
+    claimRunStateDirectory(dir, run);
+    return writeFlatTerminalRun(owner, run, generation, dir, ownerId);
+  };
+  const handled = (dir: string) => JSON.parse(fs.readFileSync(join(dir, "terminal-handled.json"), "utf8"));
+  const proposal = () => harness.runtime.onTurnEnd(completedBoundary(), active.context);
+  await mkdir(paths.directory);
+  const first = await seed("flat-first", "first-generation"), foreign = await seed("flat-foreign", "foreign-generation", "foreign-owner");
+  const unbound = await seed("flat-unbound", "unbound-generation"), unboundResult = join(unbound, "result.json");
+  const unboundBytes = '{"code":0,"error":"unbound result must not escape"}';
+  await writeFile(unboundResult, unboundBytes);
+  appendRunTraceEvent(first, { kind: "run.terminal", summary: "Controlled terminal companion" });
+  const legacy = await writeTerminalRun(ownerId, "legacy-completion-is-not-a-fallback", "legacy-generation");
+  harness.setActiveContext(active.context);
+  harness.runtime.start(active.context, ownerId, { root, isCurrent: () => true });
+  try {
+    assert.equal(proposal(), undefined);
+    assert.equal(fs.existsSync(paths.deliveryPath), false);
+    await writeFile(paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [] }));
+    const entry = proposal()!.entries![0] as any;
+    assert.deepEqual(pending()?.members.map(row => [row.state_dir, row.run_instance_id]), [[first, "first-generation"]]);
+    assert.equal(pending()?.phase, "pending");
+    assert.equal(fs.existsSync(join(first, "terminal-handled.json")), false);
+    const bytes = await readFile(paths.deliveryPath);
+    active.setSessionBranch([{ ...entry, id: "conflict", parentId: null, content: `${entry.content}\nchanged` }]);
+    idle = true;
+    assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
+    assert.equal(harness.sendAttempts(), 0, "conflicting evidence is not absence");
+    assert.deepEqual(await readFile(paths.deliveryPath), bytes);
+    active.setSessionBranch([{ ...entry, id: "exact", parentId: null }]);
+    assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
+    assert.equal(harness.sendAttempts(), 0, "exact session evidence recovers without transport");
+    assert.equal(handled(first).run_instance_id, "first-generation");
+    assert.equal(pending(), undefined);
+
+    const second = await seed("flat-second", "second-generation");
+    assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
+    assert.equal(swaps, 1);
+    const sent = harness.sentMessages()[0]!.message;
+    assert.equal(sent.content, formatRunCompletionBatchMessage(pending()!));
+    assert.equal(pending()?.phase, "pending", "post-send leaf replacement cannot be acknowledged by the original send");
+    assert.equal(fs.existsSync(join(second, "terminal-handled.json")), false);
+    harness.runtime.projectContext([sent], active.context);
+    assert.equal(handled(second).run_instance_id, "second-generation");
+    assert.equal(pending(), undefined);
+
+    swapOnSend = false;
+    const third = await seed("flat-third", "queued-original");
+    idle = false;
+    assert.ok(proposal());
+    const queued = pending()!;
+    advanceDirectRunCompletionBatch({ batchId: queued.batch_id, ownerId, tempDir: root }, { kind: "queued" });
+    await seed("flat-third", "queued-replacement");
+    idle = true;
+    assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
+    assert.equal(harness.sendAttempts(), 1, "queued acceptance never resends");
+    assert.equal(fs.existsSync(join(third, "terminal-handled.json")), false, "a receipt for the original cannot mark a replacement");
+    assert.equal(pending(), undefined);
+    assert.ok(observeDirectRunDeliveryJournal(root, ownerId).journal.receipts.some(row => row.delivery_id === queued.batch_id));
+    assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
+    assert.equal(harness.sendAttempts(), 2, "the distinct replacement receives an ordinary idle send");
+    assert.equal(handled(third).run_instance_id, "queued-replacement");
+    assert.equal(pending(), undefined);
+    assert.equal(fs.existsSync(join(foreign, "terminal-handled.json")), false);
+    assert.equal(fs.existsSync(join(unbound, "terminal-handled.json")), false);
+    assert.equal(await readFile(unboundResult, "utf8"), unboundBytes);
+    assert.equal(fs.existsSync(join(legacy, "terminal-handled.json")), false);
+  } finally { harness.runtime.close(); }
+});
+
+test("Flat ordinary capture reaches the row cap independently of the encoded byte cap", async (t) => {
+  const ownerId = "rows", active = staleContext(ownerId), harness = runtimeHarness();
+  const root = await mkdtemp(join(agentDir, "rows-"));
+  const paths = directRunSessionPaths(root, ownerId)!;
+  active.context.isIdle = () => false;
+  await mkdir(paths.directory);
+  await writeFile(paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [] }));
+  // Synthetic companions exercise checked observation and the real flat capture, not native producers.
+  const expected = new Map<string, { generation: string; dir: string }>();
+  for (let i = 0; i < 65; i++) {
+    const run = `r${i}`, generation = `g${i}`, dir = join(paths.directory, run);
+    claimRunStateDirectory(dir, run);
+    await writeFlatTerminalRun(ownerId, run, generation, dir);
+    expected.set(run, { generation, dir });
+  }
+  harness.setActiveContext(active.context);
+  harness.runtime.start(active.context, ownerId, { root, isCurrent: () => true });
+  const proposal = () => harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any;
+  try {
+    const entry = proposal(), headers = freshCoreHeaders(entry.content);
+    const batch = observeDirectRunDeliveryJournal(root, ownerId).journal.completion_batch!;
+    assert.equal(batch.phase, "pending");
+    assert.equal(batch.members.length, 65);
+    assert.deepEqual(new Map(batch.members.map(row => [row.run, { generation: row.run_instance_id, dir: row.state_dir }])), expected);
+    const source = batch.inventory_source!;
+    assert.equal(source.path, join(paths.directory, ".inventories", `inventory-${source.sha256}.json`));
+    const inventoryBytes = await readFile(source.path);
+    assert.equal(inventoryBytes.length, source.bytes_total);
+    assert.equal(createHash("sha256").update(inventoryBytes).digest("hex"), source.sha256);
+    const inventory = JSON.parse(inventoryBytes.toString("utf8"));
+    assert.equal(inventory.members_total, expected.size);
+    assert.equal(inventory.members.length, expected.size);
+    assert.deepEqual(new Map(inventory.members.map((row: any) => [row.run, row.run_instance_id])),
+      new Map([...expected].map(([run, row]) => [run, row.generation])));
+    assert.ok(inventory.members.every((row: any) => row.status === "done" && !Object.hasOwn(row, "state_dir")));
+    assert.equal(headers.length, 64);
+    const { service } = headers[0]._completion;
+    assert.equal(service.header_layout, "rooted_files_v4");
+    assert.equal(service.omitted_results, 1);
+    assert.deepEqual(service.result_inventory, { ...source, root: join(paths.directory, ".inventories"), path: `inventory-${source.sha256}.json` });
+    const locations = new Set(batch.file_navigation!.map(({ member_index }) => batch.members[member_index]!.run));
+    assert.ok(locations.has(inventory.members[0].run));
+    const fileOmission = { reason: "packet_byte_limit", shown: 0, omitted: 1, total: 1 };
+    assert.deepEqual(headers.map(({ _completion, ...row }) => row), inventory.members.slice(0, 64).map(({ run }: { run: string }, index: number) => ({
+      index, run, state: "done", result_state: "not captured", ...(locations.has(run)
+        ? { files: [{ root: expected.get(run)!.dir, entries: [{ path: "result.json" }, { path: "steps.json" }] }] }
+        : { run_files_omission: fileOmission }),
+    })));
+    assert.ok(headers.every(header => !header._completion?.parts), "A fixture row has no selected text to grow with a new share");
+    const omitted = inventory.members[64];
+    // Keep the actual service and rendered rows, then charge every full companion row
+    // again, including the omitted row and both location variants. No source-body bytes.
+    const bytes = Buffer.byteLength(entry.content), upperBound = [...expected].reduce(
+      (sum, [run, { dir }]) => sum + flatCompanionRowBound(run, dir), bytes);
+    assert.ok(upperBound < Limits.RUN_COMPLETION_MODEL_MAX_BYTES, `${upperBound} bytes including row 65`);
+    await rm(join(expected.get(omitted.run)!.dir, "result.json"));
+    assert.equal(proposal().content, entry.content, "Losing the omitted generation's result does not change a retained packet");
+    assert.deepEqual(await readFile(source.path), inventoryBytes);
+    assert.equal(harness.sendAttempts(), 0);
+    t.diagnostic(`65 captured, 64 shown; ${bytes} bytes, at most ${upperBound} with the extra row and original service`);
+  } finally { harness.runtime.close(); }
+});
+
+test("Flat interruption notices and their ACK use Trace-only status, not natural result or closure", async (t) => {
+  const ownerId = "direct-interruption-owner", active = staleContext(ownerId);
+  const root = await mkdtemp(join(agentDir, "flat-interruptions-"));
+  const paths = directRunSessionPaths(root, ownerId)!;
+  const harness = runtimeHarness();
+  const oldEvents = new Map<string, string>(), results = new Map<string, string>();
+  active.context.isIdle = () => false;
+  await mkdir(paths.directory);
+  for (const run of ["absent", "malformed", "stale", "trace-kill", "trace-cancel"]) {
+    const stateDir = claimRunStateDirectory(join(paths.directory, run), run);
+    await writeFlatTerminalRun(ownerId, run, "current", stateDir);
+    // No real runner, exit or signal. Trace can report an interruption without proving either.
+    const meta = join(stateDir, "run.json"), result = join(stateDir, "result.json");
+    await writeFile(meta, JSON.stringify({ ...JSON.parse(await readFile(meta, "utf8")), pid: 0 }));
+    if (run === "malformed") results.set(result, '{broken');
+    else if (run === "stale") results.set(result, JSON.stringify({ code: 0, completedAt: "2026-09-01T12:01:00.000Z",
+      run_instance_id: "previous", terminal_acceptance: "natural", error: "STALE RESULT BODY" }));
+    else await rm(result);
+    if (results.has(result)) await writeFile(result, results.get(result)!);
+    if (run === "trace-kill" || run === "trace-cancel") appendRunTraceEvent(stateDir, { kind: run === "trace-kill" ? "run.kill" : "run.cancel" });
+    const events = join(stateDir, "events.jsonl"), bytes = '{"event":"run.kill"}\n';
+    await writeFile(events, bytes); oldEvents.set(events, bytes);
+  }
+  await writeFile(paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [] }));
+  const opened: string[] = [], read = fs.readFileSync;
+  const observe = t.mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (oldEvents.has(String(path))) opened.push(String(path));
+    return Reflect.apply(read, fs, [path, ...args]);
+  });
+  syncBuiltinESMExports();
+  try {
+    harness.setActiveContext(active.context);
+    harness.runtime.start(active.context, ownerId, { root, isCurrent: () => true });
+    const draft = harness.runtime.onTurnEnd(completedBoundary(), active.context);
+    assert.equal(draft?.entries?.length, 1);
+    const entry = draft!.entries![0] as any;
+    const captured = observeDirectRunDeliveryJournal(root, ownerId).journal.completion_batch!;
+    assert.equal(captured.phase, "pending");
+    assert.deepEqual(captured.members.map(row => [row.run, row.status, row.run_instance_id]).sort(), [
+      ["absent", "exited", "current"], ["malformed", "exited", "current"], ["stale", "exited", "current"], ["trace-kill", "killed", "current"],
+    ]);
+    assert.ok(captured.members.every(row => !row.output && !row.primary_text));
+    assert.equal(entry.content, formatRunCompletionBatchMessage(captured));
+    assert.doesNotMatch(entry.content, /STALE RESULT BODY|state: (?:done|failed|cancelled)|closure:|native_exit:/);
+    for (const row of captured.members) assert.equal(fs.existsSync(join(row.state_dir, "terminal-handled.json")), false);
+    harness.runtime.projectContext([entry], active.context);
+    assert.deepEqual(opened, [], "Flat ACK must not reopen legacy events after packet capture");
+    const settled = observeDirectRunDeliveryJournal(root, ownerId).journal;
+    assert.equal(settled.completion_batch, undefined);
+    assert.ok(settled.receipts.some(row => row.delivery_id === captured.batch_id));
+    for (const row of captured.members) {
+      const marker = JSON.parse(await readFile(join(row.state_dir, "terminal-handled.json"), "utf8"));
+      assert.deepEqual([marker.event, marker.run_instance_id, marker.status], ["run.notification", "current", row.status]);
+    }
+    assert.equal(fs.existsSync(join(paths.directory, "trace-cancel", "terminal-handled.json")), false);
+    for (const [path, bytes] of [...oldEvents, ...results]) assert.equal(await readFile(path, "utf8"), bytes);
+    assert.equal(fs.existsSync(join(paths.directory, "absent", "result.json")), false);
+  } finally { harness.runtime.close(); observe.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("Flat removal distinguishes uncaptured completion, a frozen packet and a queued steer", async () => {
+  for (const scenario of ["uncaptured", "pending", "urgent"] as const) {
+    const ownerId = `flat-removal-${scenario}`, active = staleContext(ownerId);
+    const root = await mkdtemp(join(agentDir, "flat-removal-"));
+    const paths = directRunSessionPaths(root, ownerId)!;
+    const run = "target-0", generation = `generation-${scenario}`;
+    const seed = async (name: string, instance: string) => {
+      const dir = join(paths.directory, name);
+      claimRunStateDirectory(dir, name);
+      return writeFlatTerminalRun(ownerId, name, instance, dir);
+    };
+    await mkdir(paths.directory);
+    await writeFile(paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [] }));
+    const target = await seed(run, generation);
+    // Removal here is the controlled equivalent of age cleanup; no native work is involved.
+    const remove = (dir: string) => fs.rmSync(dir, { recursive: true });
+    const harness = runtimeHarness();
+    const proposal = () => harness.runtime.onTurnEnd(completedBoundary(), active.context);
+    const journal = () => observeDirectRunDeliveryJournal(root, ownerId).journal;
+    active.context.isIdle = () => false;
+    active.context.hasPendingMessages = () => false;
+    harness.setActiveContext(active.context);
+    harness.runtime.start(active.context, ownerId, { root, isCurrent: () => true });
+    try {
+      assert.equal(journal().completion_batch, undefined);
+      if (scenario === "uncaptured") {
+        const surviving = await seed("survives-0", "survivor-generation");
+        remove(target);
+        assert.ok(proposal());
+        assert.deepEqual(journal().completion_batch?.members.map(row => [row.state_dir, row.run_instance_id]), [[surviving, "survivor-generation"]]);
+        assert.deepEqual(journal().receipts, [], "Removal cannot supply acceptance of an undiscovered result");
+      } else if (scenario === "pending") {
+        const entry = proposal()!.entries![0] as any;
+        const batch = journal().completion_batch!;
+        assert.equal(batch.phase, "pending");
+        assert.deepEqual(batch.members.map(row => [row.state_dir, row.run_instance_id]), [[target, generation]]);
+        assert.ok(freshCoreHeaders(entry.content)[0].files.some((root: { root: string }) => root.root === target));
+        const frozen = await readFile(paths.deliveryPath);
+        remove(target);
+        assert.equal(fs.existsSync(target), false);
+        assert.equal((proposal()!.entries![0] as any).content, entry.content, "Absence evidence permits the exact saved draft without the Run directory");
+        active.setSessionBranch([{ ...entry, id: "conflicting", parentId: null, content: `${entry.content}\nnot exact` }]);
+        assert.equal(proposal(), undefined);
+        assert.equal(harness.sendAttempts(), 0);
+        assert.deepEqual(await readFile(paths.deliveryPath), frozen, "Conflict is neither acceptance nor retry permission after removal");
+        active.setSessionBranch([{ ...entry, id: "exact", parentId: null }]);
+        assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
+        assert.equal(harness.sendAttempts(), 0);
+        assert.equal(journal().completion_batch, undefined);
+        assert.ok(journal().receipts.some(row => row.delivery_id === batch.batch_id));
+        assert.equal(fs.existsSync(target), false, "Exact acceptance may finalize but must not recreate the slot to write a marker");
+      } else {
+        const event = appendRunTraceEvent(target, { kind: "checkpoint.urgent", attention: "steer", summary: "Retirement boundary" });
+        assert.equal(proposal(), undefined);
+        assert.equal(harness.sendAttempts(), 1);
+        const sent = harness.sentMessages()[0]!.message;
+        const queued = journal().steers[0]!;
+        assert.equal(queued.phase, "queued");
+        assert.equal(queued.event_id, event.id);
+        assert.equal(queued.run_instance_id, generation);
+        const frozen = await readFile(paths.deliveryPath);
+        remove(target);
+        const surviving = await seed("survives-0", "survivor-generation");
+        assert.equal(fs.existsSync(join(surviving, "result.json")), true);
+        assert.deepEqual(harness.runtime.projectContext([sent], active.context), [], "Exact steer text is not enough after the original slot is gone");
+        assert.equal(proposal(), undefined, "The retained queued steer blocks a later ordinary completion");
+        assert.equal(journal().completion_batch, undefined);
+        assert.equal(harness.sendAttempts(), 1);
+        assert.deepEqual(await readFile(paths.deliveryPath), frozen, "No acceptance, resend or disappearance is inferred");
+        assert.equal(fs.existsSync(target), false);
+      }
+      assert.deepEqual(harness.callbackFailures(), []);
+    } finally { harness.runtime.close(); }
+  }
+});
+
+test("Flat urgent steer precedes completion and acknowledges only exact model context", async () => {
+  const root = await mkdtemp(join(agentDir, "flat-steer-priority-"));
+  const ownerId = "flat-steer-priority", active = staleContext(ownerId);
+  const paths = directRunSessionPaths(root, ownerId)!, run = "urgent-0", dir = join(paths.directory, run);
+  active.context.isIdle = () => false;
+  const harness = runtimeHarness();
+  await mkdir(paths.directory);
+  claimRunStateDirectory(dir, run);
+  await writeFlatTerminalRun(ownerId, run, "exact-generation", dir);
+  await writeFile(paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [] }));
+  const checkpoint = appendRunTraceEvent(dir, { kind: "checkpoint.urgent", attention: "steer", summary: "Requires immediate review" });
+  const state = () => observeDirectRunDeliveryJournal(root, ownerId).journal;
+  const proposal = () => harness.runtime.onTurnEnd(completedBoundary(), active.context);
+  harness.setActiveContext(active.context);
+  harness.runtime.start(active.context, ownerId, { root, isCurrent: () => true });
+  try {
+    assert.equal(proposal(), undefined);
+    const queued = state().steers[0]!;
+    assert.equal(queued.phase, "queued"); assert.equal(queued.event_id, checkpoint.id);
+    assert.equal(queued.run_instance_id, "exact-generation");
+    assert.equal(state().completion_batch, undefined);
+    const sent = harness.sentMessages()[0]!;
+    assert.equal(harness.sendAttempts(), 1);
+    assert.equal(sent.options.deliverAs, "steer"); assert.equal(sent.message.content, queued.content);
+    assert.equal(proposal(), undefined); assert.equal(harness.sendAttempts(), 1, "current-lifetime queued steer must not resend");
+    const markers = () => readTraceTail(dir).filter(event => event.kind === "delivery.steer_presented");
+    assert.equal(markers().length, 0);
+    assert.deepEqual(harness.runtime.projectContext([{ ...sent.message, content: `${queued.content}\nwrong` }], active.context), []);
+    assert.equal(state().steers[0]?.phase, "queued");
+    assert.equal(markers().length, 0);
+    const write = fs.writeFileSync;
+    let markerFault = 0;
+    fs.writeFileSync = ((target, ...args) => {
+      if (String(target).startsWith(`${join(dir, "trace.jsonl")}.`) && String(target).endsWith(".tmp")) {
+        markerFault++;
+        throw Object.assign(new Error("controlled marker publication fault"), { code: "EIO" });
+      }
+      return Reflect.apply(write, fs, [target, ...args]);
+    }) as typeof fs.writeFileSync;
+    syncBuiltinESMExports();
+    try { assert.deepEqual(harness.runtime.projectContext([sent.message, sent.message], { ...active.context }), [sent.message]); }
+    finally { fs.writeFileSync = write; syncBuiltinESMExports(); }
+    assert.equal(markerFault, 1);
+    assert.equal(state().steers[0]?.phase, "presented", "accepted presentation survives a separate local acknowledgement fault");
+    assert.equal(markers().length, 0);
+    assert.ok(proposal(), "completion may proceed once the urgent marker and receipt recover");
+    assert.deepEqual(markers().map(event => event.data), [{ event_id: checkpoint.id, run_instance_id: "exact-generation", steer_id: queued.steer_id }]);
+    assert.equal(state().steers.length, 0);
+    assert.equal(state().receipts[0]?.delivery_id, queued.steer_id);
+    assert.equal(fs.existsSync(join(dir, "terminal-handled.json")), false, "steer is not terminal acceptance");
+    assert.equal(state().completion_batch?.phase, "pending");
+    assert.equal(harness.sendAttempts(), 1);
+  } finally { harness.runtime.close(); }
+});
+
+test("Flat urgent steer recovery respects saved bytes, uncertain evidence and late journal replacement", async () => {
+  for (const scenario of ["absent", "unknown", "pending-unknown", "host-queued", "send-replacement", "generation-replacement"] as const) {
+    const root = await mkdtemp(join(agentDir, "flat-steer-recovery-"));
+    const ownerId = `steer-${scenario}`, active = staleContext(ownerId);
+    const paths = directRunSessionPaths(root, ownerId)!, run = "urgent-0", dir = join(paths.directory, run);
+    const generation = "original-generation";
+    const state = () => observeDirectRunDeliveryJournal(root, ownerId).journal;
+    const flush = () => harness.runtime.flushCompletionBatch(active.context);
+    let authorized = false, replaced = false;
+    const harness = runtimeHarness({ onSend() {
+      if (scenario !== "send-replacement" || replaced) return;
+      const spare = `${paths.deliveryPath}.other`;
+      fs.writeFileSync(spare, fs.readFileSync(paths.deliveryPath));
+      fs.renameSync(spare, paths.deliveryPath);
+      replaced = true;
+    } });
+    await mkdir(paths.directory);
+    claimRunStateDirectory(dir, run);
+    await writeFlatTerminalRun(ownerId, run, generation, dir);
+    await writeFile(paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [] }));
+    const event = appendRunTraceEvent(dir, { kind: "checkpoint.review", attention: "steer", summary: "Would be rendered differently today" });
+    const input = { ownerId, tempDir: root, eventId: event.id, occurredAt: event.ts, run, stateDir: dir, runInstanceId: generation,
+      kind: event.kind, level: "warning" as const, content: "Retained checkpoint\r\n\r\nnot regenerated" };
+    const admitted = admitDirectRunSteerEnvelope(input, () => true)!;
+    const steerId = getRunSteerDeliveryId(input);
+    const uncertain = scenario === "unknown" || scenario === "pending-unknown";
+    if (scenario !== "send-replacement" && scenario !== "pending-unknown") {
+      advanceDirectRunSteer({ ownerId, tempDir: root, steerId }, { kind: "queued" }, () => true);
+    }
+    if (uncertain) active.setSessionBranch([{ type: "custom_message", id: "unidentified", parentId: null,
+      customType: "pi-actors-run-steer", content: admitted.content }]);
+    if (scenario === "generation-replacement") await writeFlatTerminalRun(ownerId, run, "replacement", dir);
+    active.context.isIdle = () => false;
+    active.context.hasPendingMessages = () => scenario === "host-queued";
+    harness.setActiveContext(active.context);
+    harness.runtime.start(active.context, ownerId, { root, isCurrent: () => authorized });
+    try {
+      authorized = true;
+      const initial = await readFile(paths.deliveryPath);
+      assert.equal(flush(), true);
+      if (uncertain || scenario === "host-queued" || scenario === "generation-replacement") {
+        if (uncertain) {
+          assert.equal(flush(), true);
+          const phase = scenario === "pending-unknown" ? "pending" : "queued";
+          const notices = active.notifications().filter(item => item.message.includes('stage: "recovery"'));
+          assert.equal(notices.length, 1);
+          assert.equal(notices[0]!.level, "warning");
+          assert.ok(notices[0]!.message.includes(`\nevidence: "unknown"\nphase: "${phase}"\nreason: `));
+          assert.equal(state().steers[0]?.phase, phase);
+        }
+        assert.equal(harness.sendAttempts(), 0);
+        assert.deepEqual(await readFile(paths.deliveryPath), initial);
+        assert.equal(state().completion_batch, undefined);
+        continue;
+      }
+      assert.equal(harness.sendAttempts(), 1);
+      const sent = harness.sentMessages()[0]!.message;
+      assert.equal(sent.content, admitted.content, "send the stored bytes, not a fresh formatting of Trace");
+      assert.equal(state().steers[0]?.phase, scenario === "send-replacement" ? "pending" : "queued");
+      if (scenario === "send-replacement") assert.deepEqual(await readFile(paths.deliveryPath), initial);
+      assert.equal(flush(), true);
+      assert.equal(harness.sendAttempts(), 1, "a returned send does not become retryable merely because the journal leaf changed");
+      harness.runtime.projectContext([sent], active.context);
+      assert.equal(state().steers.length, 0);
+      assert.equal(state().receipts[0]?.delivery_id, admitted.steer_id);
+    } finally { harness.runtime.close(); }
+  }
+});
+
+test("Flat completion epochs: only the pinned lifetime captures or ACKs; saved packets replay as data", async (t) => {
+  for (const scenario of ["context", "send", "throw", "recovery", "observation", "capture-return"] as const) {
     await t.test(scenario, async () => {
-      const ownerId = `candidate-temporal-${scenario}`, generation = `generation-${scenario}`;
+      const ownerId = `flat-epoch-${scenario}`, generation = `generation-${scenario}`;
+      const flat = await flatSession(ownerId);
       const first = staleContext(ownerId), fresh = staleContext(ownerId);
       first.context.isIdle = fresh.context.isIdle = () => false;
-      const directory = await writeTerminalRun(ownerId, `candidate-temporal-${scenario}`, generation);
+      const directory = await flat.terminal("epoch-run", generation);
+      const sentinel = new Error("reentrant send sentinel");
       let harness: ReturnType<typeof runtimeHarness>;
-      const replace = () => { harness.setActiveContext(fresh.context); harness.runtime.start(fresh.context, ownerId); };
-      harness = runtimeHarness({
-        captureCompletionBatch: scenario === "capture-return" ? ((...args) => {
-          const captured = captureRunCompletionYamlCandidateBatch(...args);
-          replace();
-          return captured;
-        }) : captureRunCompletionYamlCandidateBatch,
-        onSend: scenario === "send" ? replace : undefined,
-      });
-      harness.setActiveContext(first.context); harness.runtime.start(first.context, ownerId);
-      const pending = () => readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch;
-      const unhandled = () => assert.equal(fs.existsSync(join(directory, "terminal-handled.json")), false);
-      const held = () => { assert.equal(pending()!.phase, "pending"); unhandled(); };
-      const handled = () => {
-        assert.equal(pending(), undefined);
-        assert.equal(JSON.parse(fs.readFileSync(join(directory, "terminal-handled.json"), "utf8")).run_instance_id, generation);
-      };
+      const replace = () => flat.start(harness, fresh.context);
+      harness = runtimeHarness({ onSend: scenario === "send" ? replace : scenario === "throw"
+        ? () => { replace(); throw sentinel; } : undefined });
+      flat.start(harness, first.context);
+      const pending = () => flat.journal().completion_batch;
+      const held = () => { assert.equal(pending()!.phase, "pending"); unhandled(directory); };
+      const handled = () => { assert.equal(pending(), undefined); assert.equal(handledGeneration(directory), generation); };
       try {
         if (scenario === "observation") {
-          const read = fs.readFileSync, descriptor = Object.getOwnPropertyDescriptor(fs, "readFileSync")!;
+          const read = fs.readFileSync;
           let intercepted = 0;
-          fs.readFileSync = ((path, ...args) => {
-            if (String(path) === join(directory, "result.json") && intercepted++ === 0) replace();
-            return Reflect.apply(read, fs, [path, ...args]);
-          }) as typeof fs.readFileSync;
+          const hook = t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+            if (String(args[0]) === join(directory, "result.json") && intercepted++ === 0) replace();
+            return Reflect.apply(read, fs, args);
+          });
           syncBuiltinESMExports();
           try { assert.equal(harness.runtime.onTurnEnd(completedBoundary(), first.context), undefined); }
-          finally { Object.defineProperty(fs, "readFileSync", descriptor); syncBuiltinESMExports(); }
-          assert.ok(intercepted > 0); assert.equal(pending(), undefined); unhandled();
+          finally { hook.mock.restore(); syncBuiltinESMExports(); }
+          assert.ok(intercepted > 0); assert.equal(pending(), undefined); unhandled(directory);
           assert.equal(harness.sendAttempts(), 0);
           return;
         }
-        const proposal = harness.runtime.onTurnEnd(completedBoundary(), first.context);
-        assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_stream, undefined);
-        assert.equal(pending()!.result_layout, "completion_yaml_files_v4");
-        held();
         if (scenario === "capture-return") {
-          assert.equal(proposal, undefined); assert.equal(harness.sendAttempts(), 0);
+          const rename = fs.renameSync;
+          let replaced = false;
+          const hook = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+            Reflect.apply(rename, fs, args);
+            if (String(args[1]) === flat.paths.deliveryPath && !replaced) { replaced = true; replace(); }
+          });
+          syncBuiltinESMExports();
+          try { assert.equal(harness.runtime.onTurnEnd(completedBoundary(), first.context), undefined); }
+          finally { hook.mock.restore(); syncBuiltinESMExports(); }
+          assert.equal(replaced, true); held();
+          assert.equal(harness.sendAttempts(), 0);
           assert.equal(harness.runtime.isCurrentSessionContext(first.context), false);
           return;
         }
-        const entry = proposal!.entries![0] as any;
+        const entry = harness.runtime.onTurnEnd(completedBoundary(), first.context)!.entries![0] as any;
+        held();
         if (scenario === "context") {
           assert.equal(harness.runtime.onTurnEnd(completedBoundary(), fresh.context), undefined);
           const wrong = [{ ...entry, content: entry.content + "\nwrong full content" }];
@@ -352,19 +1009,23 @@ test("Candidate epoch property: only pinned lifetimes capture or ACK; saved pack
           const wrapper = { ...first.context };
           assert.equal(harness.runtime.isCurrentSessionContext(wrapper), true);
           harness.runtime.projectContext([entry], wrapper); handled();
-        } else if (scenario === "send") {
+        } else if (scenario === "send" || scenario === "throw") {
+          const captured = pending();
           const oldWatcher = harness.watcherOnChange()!, oldLoop = harness.reconciliationInput();
           first.context.isIdle = () => true;
-          assert.equal(harness.runtime.flushCompletionBatch(first.context), true);
-          assert.equal(harness.sentMessages().length, 1, "Transport effect survives epoch revocation"); held();
+          if (scenario === "throw") assert.throws(() => harness.runtime.flushCompletionBatch(first.context), error => error === sentinel);
+          else assert.equal(harness.runtime.flushCompletionBatch(first.context), true);
+          assert.equal(harness.sendAttempts(), 1, "Transport effect survives epoch revocation; it is not delivery proof");
+          assert.deepEqual(pending(), captured); held();
           harness.runtime.projectContext([entry], first.context); held();
           const closes = harness.watcherCloseCalls();
-          oldWatcher(); oldLoop.refreshWatcher(); oldLoop.reconcile(); oldLoop.onError(new Error("retired callback"));
-          assert.equal(harness.watcherCloseCalls(), closes);
+          oldWatcher(); oldLoop.refreshWatcher(); oldLoop.reconcile(); oldLoop.onError(sentinel);
+          assert.equal(harness.watcherCloseCalls(), closes); assert.equal(harness.callbackErrors(), 0);
           assert.equal(harness.runtime.isCurrentSessionContext(fresh.context), true); held();
           harness.runtime.projectContext([entry], fresh.context); handled();
-          harness.setActiveContext(first.context); harness.runtime.start(first.context, ownerId);
+          flat.start(harness, first.context);
           assert.equal(harness.runtime.isCurrentSessionContext(first.context), false);
+          assert.equal(harness.sendAttempts(), 1);
         } else {
           for (const entries of [
             [{ type: "custom", id: "missing", parentId: "absent" }],
@@ -386,134 +1047,53 @@ test("Candidate epoch property: only pinned lifetimes capture or ACK; saved pack
   }
 });
 
-test("Candidate generation property: captured data cannot handle a replacement generation", async () => {
-  const ownerId = "candidate-generation-replacement", run = "candidate-generation-run";
-  const oldGeneration = "candidate-generation-old", newGeneration = "candidate-generation-new";
-  const active = staleContext(ownerId); active.context.isIdle = () => false;
-  claimRunStateDirectory(join(extensionTempDir, "runs", run), run);
-  const directory = await writeTerminalRun(ownerId, run, oldGeneration);
-  const harness = runtimeHarness({ captureCompletionBatch: captureRunCompletionYamlCandidateBatch });
-  harness.setActiveContext(active.context); harness.runtime.start(active.context, ownerId);
-  try {
-    const entry = harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any;
-    const captured = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!;
-    assert.equal(captured.result_layout, "completion_yaml_files_v4");
-    assert.equal(captured.members[0].run_instance_id, oldGeneration);
-    await writeTerminalRun(ownerId, run, newGeneration);
-    assert.equal(JSON.parse(await readFile(join(directory, "run.json"), "utf8")).run_instance_id, newGeneration);
-    assert.equal(harness.runtime.isCurrentSessionContext(active.context), true);
-    assert.equal(harness.runtime.projectContext([entry], active.context).length, 1);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-    assert.equal(fs.existsSync(join(directory, "terminal-handled.json")), false);
-    const fresh = harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any;
-    const replacement = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!;
-    assert.equal(replacement.members.length, 1);
-    assert.equal(replacement.members[0].run_instance_id, newGeneration);
-    assert.notEqual(replacement.batch_id, captured.batch_id);
-    harness.runtime.projectContext([fresh], active.context);
-    assert.equal(JSON.parse(await readFile(join(directory, "terminal-handled.json"), "utf8")).run_instance_id, newGeneration);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-    assert.equal(harness.sendAttempts(), 0);
-  } finally { harness.runtime.close(); }
-});
-
-test("Candidate throw property: reentrant same-ID replacement revokes the throwing sender", async () => {
-  const ownerId = "candidate-send-throw", generation = "candidate-send-throw-generation";
-  const first = staleContext(ownerId), fresh = staleContext(ownerId);
-  first.context.isIdle = fresh.context.isIdle = () => false;
-  const directory = await writeTerminalRun(ownerId, ownerId, generation);
-  const sentinel = new Error("candidate reentrant send sentinel");
-  let intercepted = 0;
-  const harness = runtimeHarness({ captureCompletionBatch: captureRunCompletionYamlCandidateBatch,
-    onSend: () => {
-      intercepted++;
-      harness.setActiveContext(fresh.context); harness.runtime.start(fresh.context, ownerId);
-      throw sentinel;
-    } });
-  harness.setActiveContext(first.context); harness.runtime.start(first.context, ownerId);
-  try {
-    const entry = harness.runtime.onTurnEnd(completedBoundary(), first.context)!.entries![0] as any;
-    const captured = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!;
-    const oldWatcher = harness.watcherOnChange()!, oldLoop = harness.reconciliationInput();
-    first.context.isIdle = () => true;
-    assert.throws(() => harness.runtime.flushCompletionBatch(first.context), error => error === sentinel);
-    assert.equal(intercepted, 1); assert.equal(harness.sendAttempts(), 1);
-    assert.equal(harness.sentMessages().length, 1, "Private port invocation is not SDK/network delivery proof");
-    assert.deepEqual(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, captured);
-    assert.equal(fs.existsSync(join(directory, "terminal-handled.json")), false);
-    assert.equal(harness.runtime.isCurrentSessionContext(first.context), false);
-    assert.equal(harness.runtime.isCurrentSessionContext(fresh.context), true);
-    const closes = harness.watcherCloseCalls();
-    oldWatcher(); oldLoop.refreshWatcher(); oldLoop.reconcile(); oldLoop.onError(sentinel);
-    harness.runtime.projectContext([entry], first.context);
-    assert.equal(harness.watcherCloseCalls(), closes); assert.equal(harness.callbackErrors(), 0);
-    assert.equal(harness.runtime.isCurrentSessionContext(fresh.context), true);
-    assert.deepEqual(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, captured);
-    assert.equal(fs.existsSync(join(directory, "terminal-handled.json")), false);
-    harness.runtime.projectContext([entry], fresh.context);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-    assert.equal(JSON.parse(await readFile(join(directory, "terminal-handled.json"), "utf8")).run_instance_id, generation);
-    assert.equal(harness.sendAttempts(), 1);
-  } finally { harness.runtime.close(); }
-});
-
-test("Candidate composition property: same-ID manager replacement during reached location observation refuses capture", async () => {
-  const ownerId = "candidate-location-manager", generation = "candidate-location-generation";
-  const first = staleContext(ownerId), replacement = staleContext(ownerId);
-  first.context.isIdle = replacement.context.isIdle = () => false;
-  claimRunStateDirectory(join(extensionTempDir, "runs", ownerId), ownerId);
-  const directory = await writeTerminalRun(ownerId, ownerId, generation);
-  let captures = 0, observations = 0;
-  const harness = runtimeHarness({ captureCompletionBatch: (...args) => {
-    captures++; return captureRunCompletionYamlCandidateBatch(...args);
-  } });
-  harness.setActiveContext(first.context); harness.runtime.start(first.context, ownerId);
-  const descriptor = Object.getOwnPropertyDescriptor(fs, "lstatSync")!, lstat = fs.lstatSync;
-  fs.lstatSync = ((path, ...args) => {
-    if (String(path) === join(directory, "stdout.log") && observations++ === 0) {
-      harness.setActiveContext(replacement.context); harness.runtime.start(replacement.context, ownerId);
-    }
-    return Reflect.apply(lstat, fs, [path, ...args]);
-  }) as typeof fs.lstatSync;
-  syncBuiltinESMExports();
-  try {
-    assert.equal(harness.runtime.onTurnEnd(completedBoundary(), first.context), undefined);
-    assert.ok(observations > 0, "Actual Run-directory role observation was reached");
-    assert.equal(first.context.sessionManager.getSessionId(), replacement.context.sessionManager.getSessionId());
-    assert.notEqual(first.context.sessionManager, replacement.context.sessionManager);
-    assert.equal(harness.runtime.isCurrentSessionContext(first.context), false);
-    assert.equal(harness.runtime.isCurrentSessionContext(replacement.context), true);
-    assert.equal(captures, 0); assert.equal(harness.sendAttempts(), 0);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-    assert.equal(fs.existsSync(join(directory, "terminal-handled.json")), false);
-  } finally {
-    Object.defineProperty(fs, "lstatSync", descriptor); syncBuiltinESMExports(); harness.runtime.close();
+test("Flat capture refuses a recipient replaced during location observation", async (t) => {
+  for (const scenario of ["manager", "session-id"] as const) {
+    const ownerId = `location-${scenario}`, flat = await flatSession(ownerId);
+    const first = staleContext(ownerId), replacement = staleContext(ownerId);
+    let current = ownerId;
+    first.context.sessionManager.getSessionId = () => current;
+    first.context.isIdle = replacement.context.isIdle = () => false;
+    const directory = await flat.terminal("location-run", "location-generation");
+    const harness = runtimeHarness();
+    flat.start(harness, first.context);
+    const lstat = fs.lstatSync;
+    let observations = 0;
+    const hook = t.mock.method(fs, "lstatSync", (...args: unknown[]) => {
+      if (String(args[0]) === join(directory, "stdout.txt") && observations++ === 0) {
+        if (scenario === "manager") flat.start(harness, replacement.context);
+        else current = `foreign-${ownerId}`;
+      }
+      return Reflect.apply(lstat, fs, args);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(harness.runtime.onTurnEnd(completedBoundary(), first.context), undefined);
+      assert.ok(observations > 0, "Actual Run-directory role observation was reached");
+      assert.equal(harness.runtime.isCurrentSessionContext(first.context), false);
+      assert.equal(harness.sendAttempts(), 0);
+      assert.equal(flat.journal().completion_batch, undefined);
+      unhandled(directory);
+    } finally { hook.mock.restore(); syncBuiltinESMExports(); harness.runtime.close(); }
   }
 });
 
-test("Candidate composition property: private extension port and passive supervision follow awaited manager lifetime", async () => {
-  const ownerId = "candidate-extension-manager", first = staleContext(ownerId), replacement = staleContext(ownerId);
+test("Flat extension ports follow the awaited manager lifetime", async (t) => {
+  const ownerId = "extension-manager", root = await mkdtemp(join(agentDir, "flat-extension-"));
+  const first = staleContext(ownerId), replacement = staleContext(ownerId);
   first.context.isIdle = replacement.context.isIdle = () => false;
   const sent: any[] = [];
-  let captures = 0, scheduled = 0, due = 0;
-  const extension = createActorExtensionRuntime({
-    getActiveTools: () => [], getAllTools: () => [], getThinkingLevel: () => "off",
-    registerTool: () => undefined, registerMessageRenderer: () => undefined, setActiveTools: () => undefined,
-    sendMessage: (message: any) => { sent.push(message); },
-  } as never, { schedule: () => { scheduled++; return () => undefined; }, onDeadlineDue: () => { due++; } },
-  undefined, (...args) => { captures++; return captureRunCompletionYamlCandidateBatch(...args); });
+  const extension = extensionHarness(root, message => { sent.push(message); });
+  const journal = () => observeDirectRunDeliveryJournal(root, ownerId).journal;
   try {
-    await extension.onSessionStart(first.context);
-    const oldObserver = extension.getRunAdmissionObserver(first.context)!;
-    const directory = await writeTerminalRun(ownerId, ownerId, "candidate-extension-generation");
+    await extension.onSessionStart(first.context, newSession);
+    const directory = join(directRunSessionPaths(root, ownerId)!.directory, "extension-run");
+    claimRunStateDirectory(directory, "extension-run");
+    await writeFlatTerminalRun(ownerId, "extension-run", "extension-generation", directory);
     const entry = extension.onTurnEnd(completedBoundary(), first.context)!.entries![0] as any;
-    const pending = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!;
-    assert.equal(captures, 1); assert.equal(pending.result_layout, "completion_yaml_files_v4");
-    await extension.onSessionStart(replacement.context);
+    const pending = journal().completion_batch!;
+    await extension.onSessionStart(replacement.context, newSession);
     const wrapper = { ...replacement.context, isIdle: () => true };
-    const currentObserver = extension.getRunAdmissionObserver(wrapper)!;
-    assert.equal(typeof currentObserver, "function");
-    assert.throws(() => oldObserver(undefined as never), /admission is unavailable or changed/u);
     first.context.isIdle = () => true;
     first.makeStale();
     assert.doesNotThrow(() => extension.onAgentSettled(first.context));
@@ -521,132 +1101,106 @@ test("Candidate composition property: private extension port and passive supervi
     extension.onSessionShutdown("quit", first.context);
     extension.onSessionShutdown("quit", staleContext(ownerId).context);
     assert.equal(sent.length, 0);
-    assert.deepEqual(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, pending);
-    assert.equal(fs.existsSync(join(directory, "terminal-handled.json")), false);
+    assert.deepEqual(journal().completion_batch, pending);
+    unhandled(directory);
     extension.onAgentSettled(wrapper);
     assert.equal(sent.length, 1, "Fresh wrapper sharing the actual replacement manager may flush");
-    assert.equal(sent[0].content, entry.content); assert.equal(captures, 1);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-    assert.equal(JSON.parse(await readFile(join(directory, "terminal-handled.json"), "utf8")).run_instance_id, "candidate-extension-generation");
-    assert.deepEqual(extension.observeRunSnapshot({ run: ownerId, run_instance_id: "candidate-extension-generation", ownerId }, "2026-09-01T12:01:00.000Z"), { state: "unavailable", reason: "origin_not_retained" });
-    const before = teardownReports();
+    assert.equal(sent[0].content, entry.content);
+    assert.equal(journal().completion_batch, undefined);
+    assert.equal(handledGeneration(directory), "extension-generation");
+    const unproven = seedUnprovenRun(root, ownerId);
+    refuseSignals(t);
     extension.onSessionShutdown("quit", wrapper);
-    const report = teardownReports().filter(item => !before.some(old => old.file === item.file));
-    assert.equal(report.length, 1); assert.equal(report[0].ownerId, ownerId); assert.equal(report[0].attempted, 0);
-    assert.throws(() => currentObserver(undefined as never), /admission is unavailable or changed/u);
+    assert.deepEqual(teardownAttempts(unproven).map(row => [row.outcome, row.trigger]), [["failed", "session_shutdown:quit"]]);
     extension.onAgentSettled(wrapper); extension.onContext([entry], wrapper);
     extension.onSessionShutdown("quit", wrapper);
-    assert.equal(teardownReports().length, before.length + 1);
-    assert.equal(sent.length, 1); assert.equal(scheduled, 0); assert.equal(due, 0);
+    assert.equal(teardownAttempts(unproven).length, 1);
+    assert.equal(sent.length, 1);
   } finally { extension.onSessionShutdown("quit", replacement.context); }
 });
 
-test("Notifying update projects once before UI callbacks and completion flush observes afresh", async (t) => {
-  const ownerId = "shared-observation-callback", active = staleContext(ownerId);
-  active.context.isIdle = () => false;
-  const stateDir = await writeTerminalRun(ownerId, "shared-observation-run", "shared-observation-generation");
-  const metaPath = join(stateDir, "run.json"), resultPath = join(stateDir, "result.json");
-  const syntheticPid = 21_111_111;
-  fs.writeFileSync(metaPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(metaPath, "utf8")), pid: syntheticPid }));
-  fs.unlinkSync(resultPath);
-  const exists = fs.existsSync, kill = process.kill;
-  let probes = 0, callbackProbes = 0;
-  const existsHook = t.mock.method(fs, "existsSync", (path: fs.PathLike) => String(path) === "/proc" ? false : exists(path));
-  const probeHook = t.mock.method(process, "kill", (...args: Parameters<typeof process.kill>) => {
-    if (args[0] === syntheticPid) { probes++; return true; } // Synthetic metadata only; no process was born.
-    return Reflect.apply(kill, process, args);
-  });
-  syncBuiltinESMExports();
-  active.context.ui.setStatus = () => {
-    callbackProbes = probes;
-    fs.writeFileSync(resultPath, JSON.stringify({ code: 0, completed_at: "2026-09-01T12:01:00.000Z" }));
-  };
-  const harness = runtimeHarness(); harness.setActiveContext(active.context);
-  try {
-    harness.runtime.start(active.context, ownerId);
-    assert.equal(callbackProbes, 2, "One startup prime plus one shared update, before setStatus");
-    assert.equal(probes, 2, "No delayed second observation after the UI callback");
-    assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
-    assert.ok(probes > 2, "Flush must independently reobserve after the callback, not capture the earlier frame");
-    const batch = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch;
-    assert.equal(batch?.members.find(member => member.run === "shared-observation-run")?.status, "done");
-  } finally { harness.runtime.close(); existsHook.mock.restore(); probeHook.mock.restore(); syncBuiltinESMExports(); await rm(stateDir, { recursive: true, force: true }); }
-});
-
-function seedStreamJournal(ownerId: string) {
-  const input = { tempDir: extensionTempDir, ownerId };
-  const seed = admitRunCompletionBatch({ ...input, members: [{ run: "seed", run_instance_id: "seed-generation",
-    state_dir: join(agentDir, "seed", ownerId), status: "done", summary: "Controlled journal seed", terminal_at: "2026-09-01T12:00:00.000Z" }] });
-  markRunCompletionBatchQueued({ ...input, batchId: seed.batch_id });
-  markRunCompletionBatchPresented({ ...input, batchId: seed.batch_id });
-  finalizeRunCompletionBatch({ ...input, batchId: seed.batch_id });
-  return requestRunCompletionStream(input);
-}
-
-test("Internal stream session admission requires explicit fresh creation and never bootstraps or falls back", async () => {
-  for (const reason of [undefined, "startup", "reload", "resume", "new", "fork"] as const) {
-    const ownerId = "binding-reason-" + reason, active = staleContext(ownerId);
-    active.context.isIdle = () => false;
-    let admissions = 0;
-    const harness = runtimeHarness({ completionStreamSessionAdmission: () => { admissions++; return true; } });
-    harness.setActiveContext(active.context);
-    try {
-      harness.runtime.start(active.context, ownerId, reason ? { type: "session_start", reason } : undefined);
-      const path = getRunDeliveryJournalPath(extensionTempDir, ownerId);
-      await writeTerminalRun(ownerId, ownerId, "generation-" + ownerId);
-      assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
-      assert.equal(fs.existsSync(path), false);
-      const target = seedStreamJournal(ownerId), before = fs.readFileSync(path);
-      const result = harness.runtime.onTurnEnd(completedBoundary(), active.context);
-      if (reason === "new" || reason === "fork") {
-        assert.equal(admissions, 1);
-        assert.ok(result?.entries?.length);
-        const saved = readRunDeliveryJournal(extensionTempDir, ownerId);
-        assert.equal(saved.completion_batch!.numbering!.stream_id, target.pending_stream_id);
-        assert.equal(saved.completion_batch!.numbering!.kind === "stream" && saved.completion_batch!.numbering!.first_index, 0);
-      } else {
-        assert.equal(admissions, 0);
-        assert.equal(result, undefined);
-        assert.deepEqual(fs.readFileSync(path), before);
+test("Wrapped flat launch receipts withhold navigation after a same-ID manager replacement", async (t) => {
+  const flatRoot = await mkdtemp(join(agentDir, "flat-receipt-fence-"));
+  const event = { type: "session_start", reason: "startup" } as const;
+  const definitions = new Map<string, any>();
+  let activeNames: string[] = [];
+  const extension = createActorExtensionRuntime({
+    getActiveTools: () => activeNames, getAllTools: () => [...definitions.values()], getThinkingLevel: () => "off",
+    registerTool: (definition: any) => definitions.set(definition.name, definition), registerMessageRenderer: () => undefined,
+    setActiveTools: (names: string[]) => { activeNames = names; }, sendMessage: () => assert.fail("No completion send"),
+  } as never, flatRoot);
+  extension.registerCoreTools();
+  for (const source of ["spawn", "tool"] as const) {
+    const ownerId = `receipt-flat-${source}`, original = staleContext(ownerId), next = staleContext(ownerId);
+    const template = "unused-fixture-command", stable = "stable", changed = "changed";
+    const directory = directRunSessionPaths(flatRoot, ownerId)!.directory;
+    const dir = join(directory, changed);
+    const originalManager = original.context.sessionManager;
+    let replacement: Promise<void> | undefined, reached = 0, copiedCalls = 0;
+    Object.assign(original.context, { readRunReceiptSession: () => { copiedCalls++; return ownerId; },
+      launchRun: () => { copiedCalls++; assert.fail("A copied launch port is not authority"); } });
+    await extension.onSessionStart(original.context, event);
+    const spawn = t.mock.method(childProcess, "spawn", () => ({ pid: undefined, unref() {} }));
+    const lstat = fs.lstatSync;
+    const observe = t.mock.method(fs, "lstatSync", (path: fs.PathLike, ...args: unknown[]) => {
+      if (path === join(dir, "stderr.txt") && !replacement && spawn.mock.callCount() === 2) {
+        assert.ok(readTraceTail(dir).some(event => event.kind === "run.start"), "Launch evidence preceded the map observation");
+        reached++;
+        replacement = extension.onSessionStart(next.context, event);
+        original.makeStale();
       }
-      assert.equal(harness.sendAttempts(), 0);
-    } finally { harness.runtime.close(); }
+      return Reflect.apply(lstat, fs, [path, ...args]);
+    });
+    syncBuiltinESMExports();
+    try {
+      const registeredName = `review_receipt_${source}`;
+      if (source === "tool") await definitions.get("actors_tool_register").execute("register-receipt",
+        { name: registeredName, template, async: true, description: "Controlled async receipt" }, undefined, undefined, original.context);
+      const tool = definitions.get(source === "spawn" ? "actors_spawn" : registeredName);
+      assert.ok(tool);
+      const execute = (run: string) => tool.execute(`${source}-${run}`, source === "spawn" ? { as: `run:${run}`, template } : { run_id: run },
+        undefined, undefined, original.context);
+      const accepted = await execute(stable);
+      assert.equal(accepted.details.file_navigation.state, "available");
+      const received = await execute(changed);
+      await replacement;
+      assert.equal(reached, 1); assert.equal(spawn.mock.callCount(), 2);
+      assert.equal(copiedCalls, 0);
+      assert.notEqual(next.context.sessionManager, originalManager);
+      assert.equal(next.context.sessionManager.getSessionId(), originalManager.getSessionId());
+      assert.equal(received.details.state_dir, dir, "Keep the committed launch receipt, not a refusal or a replacement run");
+      assert.equal(received.details.launch_source, source);
+      assert.deepEqual(received.details.file_navigation, { state: "unavailable", reason: "session_changed" });
+      assert.equal(JSON.parse(await readFile(join(dir, "run.json"), "utf8")).run_instance_id, received.details.run_instance_id);
+      assert.ok(readTraceTail(dir).some(event => event.kind === "run.start"));
+      const unadmitted = staleContext(ownerId).context;
+      const args = source === "spawn" ? { as: "run:must-refuse", template } : { run_id: "must-refuse" };
+      await assert.rejects(tool.execute("unadmitted", args, undefined, undefined, unadmitted), /Flat Run launch session is unavailable or changed/);
+      assert.equal(spawn.mock.callCount(), 2);
+      assert.equal(fs.existsSync(join(directory, "must-refuse")), false);
+      assert.equal(fs.existsSync(join(getRunStateRoot(), ownerId)), false);
+    } finally {
+      observe.mock.restore(); spawn.mock.restore(); syncBuiltinESMExports();
+      try { await replacement; } finally { extension.onSessionShutdown("quit", replacement ? next.context : original.context); }
+    }
   }
-  const ownerId = "binding-default-closed", active = staleContext(ownerId);
-  active.context.isIdle = () => false;
-  seedStreamJournal(ownerId);
-  const path = getRunDeliveryJournalPath(extensionTempDir, ownerId), before = fs.readFileSync(path);
-  const harness = runtimeHarness(); harness.setActiveContext(active.context);
-  try {
-    harness.runtime.start(active.context, ownerId, { type: "session_start", reason: "new" });
-    await writeTerminalRun(ownerId, ownerId, "generation-default-closed");
-    assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
-    assert.deepEqual(fs.readFileSync(path), before);
-  } finally { harness.runtime.close(); }
 });
 
-test("Internal stream binding accepts same-manager wrappers but rejects A B A contexts and old lifecycle callbacks", async () => {
-  const ownerId = "binding-aba", alpha = staleContext(ownerId), beta = staleContext("binding-beta"), returned = staleContext(ownerId);
+test("Returning to a session under a new manager revokes the old context and its lifecycle callbacks", async () => {
+  const ownerId = "return-aba", flat = await flatSession(ownerId), other = await flatSession("return-beta");
+  const alpha = staleContext(ownerId), beta = staleContext("return-beta"), returned = staleContext(ownerId);
   for (const item of [alpha, beta, returned]) item.context.isIdle = () => false;
-  const harness = runtimeHarness({ completionStreamSessionAdmission: () => true });
-  const unstartedWatcher = harness.watcherOnChange()!, unstartedLoop = harness.reconciliationInput();
-  harness.setActiveContext(alpha.context);
+  const harness = runtimeHarness();
   try {
-    harness.runtime.start(alpha.context, ownerId, { type: "session_start", reason: "new" });
-    seedStreamJournal(ownerId);
-    const dir = await writeTerminalRun(ownerId, ownerId, "generation-aba");
+    flat.start(harness, alpha.context);
+    const directory = await flat.terminal("aba-run", "generation-aba");
     const wrapper = { ...alpha.context };
     assert.equal(harness.runtime.isCurrentSessionContext(wrapper), true);
-    const result = harness.runtime.onTurnEnd(completedBoundary(), wrapper)!;
-    assert.ok(result.entries?.length);
-    const entry = result.entries!.at(-1) as any;
-    const path = getRunDeliveryJournalPath(extensionTempDir, ownerId), before = fs.readFileSync(path);
+    const entry = harness.runtime.onTurnEnd(completedBoundary(), wrapper)!.entries!.at(-1) as any;
+    const before = fs.readFileSync(flat.paths.deliveryPath);
     const oldWatcher = harness.watcherOnChange()!, oldLoop = harness.reconciliationInput();
-    harness.setActiveContext(beta.context);
-    harness.runtime.start(beta.context, "binding-beta", { type: "session_start", reason: "new" });
-    harness.setActiveContext(returned.context);
-    harness.runtime.start(returned.context, ownerId, { type: "session_start", reason: "resume" });
-    const statusCalls = returned.statusCalls();
+    other.start(harness, beta.context);
+    flat.start(harness, returned.context);
     alpha.makeStale();
     assert.equal(harness.runtime.isCurrentSessionContext(alpha.context), false);
     assert.equal(harness.runtime.isCurrentSessionContext(wrapper), false);
@@ -654,148 +1208,50 @@ test("Internal stream binding accepts same-manager wrappers but rejects A B A co
     assert.equal(harness.runtime.onTurnEnd(completedBoundary(), alpha.context), undefined);
     const messages = [entry];
     assert.equal(harness.runtime.projectContext(messages, alpha.context), messages);
-    assert.deepEqual(harness.runtime.projectContext(messages, returned.context), messages);
-    unstartedWatcher(); unstartedLoop.reconcile(); unstartedLoop.onError(new Error("Unstarted callback"));
     oldWatcher(); oldLoop.refreshWatcher(); oldLoop.reconcile(); oldLoop.onError(new Error("Revoked callback"));
     await delay(15);
-    assert.equal(returned.statusCalls(), statusCalls);
     assert.equal(harness.callbackErrors(), 0);
     assert.equal(harness.runtime.isCurrentSessionContext(returned.context), true);
-    assert.deepEqual(fs.readFileSync(path), before);
-    assert.equal(fs.existsSync(join(dir, "terminal-handled.json")), false);
+    assert.deepEqual(fs.readFileSync(flat.paths.deliveryPath), before);
+    unhandled(directory);
     assert.equal(harness.sendAttempts(), 0);
   } finally { harness.runtime.close(); }
 });
 
-test("Internal stream recovery holds unknown packets and activates pending targets only after exact acceptance", async () => {
-  const ownerId = "binding-switch", active = staleContext(ownerId);
-  active.context.isIdle = () => false;
-  const harness = runtimeHarness({ completionStreamSessionAdmission: () => true }); harness.setActiveContext(active.context);
-  try {
-    harness.runtime.start(active.context, ownerId, { type: "session_start", reason: "new" });
-    seedStreamJournal(ownerId);
-    const firstDir = await writeTerminalRun(ownerId, "binding-first", "generation-first");
-    const result = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
-    const entry = result.entries!.at(-1) as any;
-    const original = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!;
-    const target = requestRunCompletionStream({ tempDir: extensionTempDir, ownerId });
-    const path = getRunDeliveryJournalPath(extensionTempDir, ownerId), bytes = fs.readFileSync(path);
-    active.setSessionBranch([{ type: "custom", id: "missing-parent", parentId: "unavailable" }]);
-    assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
-    assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
-    assert.deepEqual(fs.readFileSync(path), bytes);
-    assert.equal(fs.existsSync(join(firstDir, "terminal-handled.json")), false);
-    active.setSessionBranch([{ ...entry, id: "accepted-stream-entry", parentId: null }]);
-    await writeTerminalRun(ownerId, "binding-second", "generation-second");
-    const next = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
-    assert.ok(next.entries?.length);
-    assert.equal(fs.existsSync(join(firstDir, "terminal-handled.json")), true);
-    const saved = readRunDeliveryJournal(extensionTempDir, ownerId);
-    assert.equal(saved.completion_batch!.numbering!.stream_id, target.pending_stream_id);
-    assert.equal(saved.completion_batch!.numbering!.kind === "stream" && saved.completion_batch!.numbering!.first_index, 0);
-    assert.equal(saved.completion_stream!.pending_stream_id, undefined);
-    assert.equal(formatRunCompletionBatchMessage(original), entry.content);
-    assert.equal(harness.sendAttempts(), 0);
-  } finally { harness.runtime.close(); }
-});
-
-test("Internal stream admission refuses deferred and reused-manager grants and contains reentrant replacement", async () => {
-  for (const decision of [false, Promise.resolve(true)] as const) {
-    const ownerId = "binding-decision-" + typeof decision, active = staleContext(ownerId);
-    active.context.isIdle = () => false;
-    const harness = runtimeHarness({ completionStreamSessionAdmission: (() => decision) as any }); harness.setActiveContext(active.context);
-    try {
-      harness.runtime.start(active.context, ownerId, { type: "session_start", reason: "new" });
-      seedStreamJournal(ownerId); await writeTerminalRun(ownerId, ownerId, "generation-" + ownerId);
-      const path = getRunDeliveryJournalPath(extensionTempDir, ownerId), bytes = fs.readFileSync(path);
-      assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
-      assert.deepEqual(fs.readFileSync(path), bytes);
-    } finally { harness.runtime.close(); }
-  }
-  const alpha = staleContext("binding-reentrant-a"), beta = staleContext("binding-reentrant-b");
-  alpha.context.isIdle = beta.context.isIdle = () => false;
-  let harness: ReturnType<typeof runtimeHarness>;
-  harness = runtimeHarness({ completionStreamSessionAdmission: ctx => {
-    if (ctx === alpha.context) {
-      harness.setActiveContext(beta.context);
-      harness.runtime.start(beta.context, "binding-reentrant-b", { type: "session_start", reason: "new" });
-    }
-    return true;
-  } });
-  harness.setActiveContext(alpha.context);
-  try {
-    harness.runtime.start(alpha.context, "binding-reentrant-a", { type: "session_start", reason: "new" });
-    assert.equal(harness.runtime.isCurrentSessionContext(alpha.context), false);
-    assert.equal(harness.runtime.isCurrentSessionContext(beta.context), true);
-    seedStreamJournal("binding-reentrant-b"); await writeTerminalRun("binding-reentrant-b", "binding-reentrant-b", "generation-reentrant");
-    assert.ok(harness.runtime.onTurnEnd(completedBoundary(), beta.context)?.entries?.length);
-    const path = getRunDeliveryJournalPath(extensionTempDir, "binding-reentrant-b"), bytes = fs.readFileSync(path);
-    const wrapper = { ...beta.context };
-    harness.setActiveContext(wrapper);
-    harness.runtime.start(wrapper, "binding-reentrant-b", { type: "session_start", reason: "new" });
-    assert.equal(harness.runtime.onTurnEnd(completedBoundary(), wrapper), undefined);
-    assert.deepEqual(fs.readFileSync(path), bytes);
-  } finally { harness.runtime.close(); }
-  const sender = staleContext("binding-send-a"), replacement = staleContext("binding-send-b");
-  sender.context.isIdle = () => true; replacement.context.isIdle = () => false;
-  const transport = runtimeHarness({ completionStreamSessionAdmission: () => true, onSend: () => {
-    transport.setActiveContext(replacement.context);
-    transport.runtime.start(replacement.context, "binding-send-b", { type: "session_start", reason: "new" });
-  } });
-  transport.setActiveContext(sender.context);
-  try {
-    transport.runtime.start(sender.context, "binding-send-a", { type: "session_start", reason: "new" });
-    seedStreamJournal("binding-send-a");
-    const dir = await writeTerminalRun("binding-send-a", "binding-send-a", "generation-send-a");
-    assert.equal(transport.runtime.flushCompletionBatch(sender.context), true);
-    assert.equal(transport.sendAttempts(), 1);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, "binding-send-a").completion_batch!.phase, "pending");
-    assert.equal(fs.existsSync(join(dir, "terminal-handled.json")), false);
-    assert.equal(sender.notifications().some(item => item.message.includes("- delivery: accepted")), false);
-  } finally { transport.runtime.close(); }
-});
-
-test("Concurrent A B A startup admits only the last initialization even when the original context object is reused", async () => {
-  const alpha = staleContext("binding-async-a"), beta = staleContext("binding-async-b");
-  alpha.context.isIdle = beta.context.isIdle = () => false;
-  let admissions = 0;
-  const kernel = createActorExtensionRuntime({ getActiveTools: () => [], getAllTools: () => [], getThinkingLevel: () => "off",
-    registerTool: () => undefined, sendMessage: () => { throw new Error("No idle send expected"); },
-    registerMessageRenderer: () => undefined, setActiveTools: () => undefined } as never,
-    undefined, () => { admissions++; return true; });
+test("Concurrent startup admits only the last initialization and never a reused manager", async () => {
+  const root = await mkdtemp(join(agentDir, "flat-concurrent-"));
+  const kernel = extensionHarness(root, () => assert.fail("No idle send expected"));
+  const alpha = staleContext("concurrent-a"), beta = staleContext("concurrent-b"), gamma = staleContext("concurrent-c");
   try {
     // Awaited preparation always yields; these controlled contexts test generation, not SDK DTO provenance.
-    await Promise.all([
-      kernel.onSessionStart(alpha.context, { type: "session_start", reason: "new" }),
-      kernel.onSessionStart(beta.context, { type: "session_start", reason: "new" }),
-      kernel.onSessionStart(alpha.context, { type: "session_start", reason: "new" }),
-    ]);
-    assert.equal(admissions, 1);
-    beta.makeStale();
-    assert.doesNotThrow(() => kernel.onAgentSettled(beta.context));
-    seedStreamJournal("binding-async-a");
-    await writeTerminalRun("binding-async-a", "binding-async-a", "generation-async-a");
-    assert.ok(kernel.onTurnEnd(completedBoundary(), alpha.context)?.entries?.length);
+    await Promise.all([alpha, beta, gamma].map(item => kernel.onSessionStart(item.context, newSession)));
+    assert.equal(kernel.getDirectRunLauncher(alpha.context), undefined);
+    assert.equal(kernel.getDirectRunLauncher(beta.context), undefined);
+    assert.equal(typeof kernel.getDirectRunLauncher(gamma.context), "function");
+    const first = staleContext("concurrent-d"), second = staleContext("concurrent-e");
+    await Promise.all([first, second, first].map(item => kernel.onSessionStart(item.context, newSession)));
+    for (const item of [first, second, gamma]) assert.equal(kernel.getDirectRunLauncher(item.context), undefined);
   } finally {
     // Reused controlled managers are deliberately not shutdown authority; close via a fresh lifetime.
-    const cleanup = staleContext("binding-async-cleanup");
-    await kernel.onSessionStart(cleanup.context);
+    const cleanup = staleContext("concurrent-cleanup");
+    await kernel.onSessionStart(cleanup.context, newSession);
     kernel.onSessionShutdown("quit", cleanup.context);
   }
 });
 
-test("Actual SDK lifecycle keeps numbered history immutable across tree fork clone resume and ambiguous import without model calls", async () => {
+test("Actual SDK lifecycle replays saved flat packets across tree, resume and import while fork and clone start empty", async () => {
   const { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const root = await mkdtemp(join(agentDir, "flat-history-"));
   const scopes: any[] = [], errors: unknown[] = [];
   const factory = async ({ cwd, sessionManager, sessionStartEvent }: any) => {
-    const scope: any = { event: sessionStartEvent, admissions: 0 }; scopes.push(scope);
+    const scope: any = { event: sessionStartEvent }; scopes.push(scope);
     const services = await createAgentSessionServices({ cwd, agentDir,
       settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
       resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
         extensionFactories: [pi => {
           scope.kernel = createActorExtensionRuntime({ ...pi,
             sendMessage: () => assert.fail("Controlled busy lifecycle must not dispatch idle completions"),
-          }, undefined, () => { scope.admissions++; return true; });
+          }, root);
           pi.on("session_start", async (event, ctx) => {
             // The whole controlled lifetime is busy, including watcher/settlement callbacks between manual boundaries.
             scope.ctx = { ...ctx, isIdle: () => false }; scope.event = event;
@@ -807,219 +1263,1288 @@ test("Actual SDK lifecycle keeps numbered history immutable across tree fork clo
     created.session.prompt = async () => { throw new Error("This lifecycle fixture forbids model requests"); };
     return { ...created, services, diagnostics: services.diagnostics };
   };
-  const sdk = await createAgentSessionRuntime(factory, { cwd: agentDir, agentDir, sessionManager: SessionManager.create(agentDir, join(agentDir, "binding-sessions")) });
+  const sdk = await createAgentSessionRuntime(factory, { cwd: agentDir, agentDir, sessionManager: SessionManager.create(agentDir, join(agentDir, "history-sessions")) });
   const bind = async (session: typeof sdk.session) => { await session.bindExtensions({ onError: error => errors.push(error.error) }); };
   sdk.setRebindSession(bind);
   try {
     await bind(sdk.session);
     assert.equal(scopes.at(-1).event.reason, "startup");
-    assert.equal(scopes.at(-1).admissions, 0);
     assert.equal((await sdk.newSession()).cancelled, false);
     const alpha = scopes.at(-1), ownerId = sdk.session.sessionManager.getSessionId();
-    assert.equal(alpha.event.reason, "new"); assert.equal(alpha.admissions, 1);
-    seedStreamJournal(ownerId);
-    await writeTerminalRun(ownerId, "sdk-binding-first", "generation-sdk-first");
+    assert.equal(alpha.event.reason, "new");
+    const paths = directRunSessionPaths(root, ownerId)!;
+    const terminal = async (run: string, generation: string) => {
+      const dir = join(paths.directory, run);
+      claimRunStateDirectory(dir, run);
+      return writeFlatTerminalRun(ownerId, run, generation, dir);
+    };
+    const journal = () => observeDirectRunDeliveryJournal(root, ownerId).journal;
+    await terminal("history-first", "generation-history-first");
     // Controlled busy-boundary probe uses a real SDK manager/lifecycle, not a generated model turn.
     const busy = alpha.ctx;
     const draft = alpha.kernel.onTurnEnd(completedBoundary(), busy).entries.at(-1);
     sdk.session.sessionManager.appendCustomMessageEntry(draft.customType, draft.content, draft.display, draft.details);
     alpha.kernel.onContext([draft], alpha.ctx);
+    assert.equal(journal().completion_batch, undefined);
     const file = sdk.session.sessionManager.getSessionFile()!;
-    await writeTerminalRun(ownerId, "sdk-binding-second", "generation-sdk-second");
-    // Exercise background delivery before the manual boundary without depending on watcher timing.
+    await terminal("history-second", "generation-history-second");
     assert.doesNotThrow(() => alpha.kernel.onAgentSettled(alpha.ctx));
     const second = alpha.kernel.onTurnEnd(completedBoundary(), busy).entries.at(-1);
-    assert.ok(second.content.startsWith("---\nindex: 1\n"));
-    const path = getRunDeliveryJournalPath(extensionTempDir, ownerId), beforeTree = fs.readFileSync(path);
-    const branchEntry = sdk.session.sessionManager.getLeafId()!;
-    sdk.session.sessionManager.branch(branchEntry);
+    const retained = fs.readFileSync(paths.deliveryPath), secondId = journal().completion_batch!.batch_id;
+    sdk.session.sessionManager.branch(sdk.session.sessionManager.getLeafId()!);
     assert.equal(alpha.kernel.onTurnEnd(completedBoundary(), busy).entries.at(-1).content, second.content);
-    assert.deepEqual(fs.readFileSync(path), beforeTree);
+    assert.deepEqual(fs.readFileSync(paths.deliveryPath), retained);
     sdk.session.sessionManager.appendMessage({ role: "user", content: "Controlled fork point", timestamp: Date.now() });
     const forkPoint = sdk.session.sessionManager.getLeafId()!;
-    const target = requestRunCompletionStream({ tempDir: extensionTempDir, ownerId });
-    const retained = fs.readFileSync(path);
     assert.equal((await sdk.fork(forkPoint)).cancelled, false);
     const forked = scopes.at(-1), forkId = sdk.session.sessionManager.getSessionId();
-    assert.notEqual(forkId, ownerId); assert.equal(forked.event.reason, "fork"); assert.equal(forked.admissions, 1);
-    assert.equal(fs.existsSync(getRunDeliveryJournalPath(extensionTempDir, forkId)), false);
+    assert.notEqual(forkId, ownerId); assert.equal(forked.event.reason, "fork");
+    assert.equal(observeDirectRunDeliveryJournal(root, forkId).journal.completion_batch, undefined);
     assert.ok(sdk.session.sessionManager.getBranch().some((entry: any) => entry.type === "custom_message" && entry.content === draft.content));
-    assert.equal(forked.kernel.onTurnEnd(completedBoundary(), { ...forked.ctx, isIdle: () => false }), undefined);
-    assert.deepEqual(fs.readFileSync(path), retained);
+    assert.equal(forked.kernel.onTurnEnd(completedBoundary(), forked.ctx), undefined, "Copied history grants no packet");
+    assert.deepEqual(fs.readFileSync(paths.deliveryPath), retained);
     assert.equal((await sdk.switchSession(file)).cancelled, false);
     const resumed = scopes.at(-1);
-    assert.equal(resumed.event.reason, "resume"); assert.equal(resumed.admissions, 0);
-    assert.equal(resumed.kernel.onTurnEnd(completedBoundary(), { ...resumed.ctx, isIdle: () => false }), undefined);
+    assert.equal(resumed.event.reason, "resume");
+    assert.equal(resumed.kernel.onTurnEnd(completedBoundary(), resumed.ctx).entries.at(-1).content, second.content);
     alpha.kernel.onContext([second], busy);
     assert.doesNotThrow(() => alpha.kernel.onAgentSettled(alpha.ctx));
     alpha.kernel.onSessionShutdown("quit", alpha.ctx);
-    assert.deepEqual(fs.readFileSync(path), retained);
+    assert.deepEqual(fs.readFileSync(paths.deliveryPath), retained, "A revoked lifetime neither ACKs nor rewrites");
     assert.equal((await sdk.fork(forkPoint, { position: "at" })).cancelled, false);
     const cloneId = sdk.session.sessionManager.getSessionId();
     assert.notEqual(cloneId, ownerId); assert.notEqual(cloneId, forkId);
-    assert.equal(fs.existsSync(getRunDeliveryJournalPath(extensionTempDir, cloneId)), false);
-    const importedFile = join(agentDir, "controlled-binding-import.jsonl"); fs.copyFileSync(file, importedFile);
+    assert.equal(observeDirectRunDeliveryJournal(root, cloneId).journal.completion_batch, undefined);
+    const importedFile = join(agentDir, "controlled-history-import.jsonl"); fs.copyFileSync(file, importedFile);
     assert.equal((await sdk.importFromJsonl(importedFile)).cancelled, false);
     const imported = scopes.at(-1);
     assert.equal(sdk.session.sessionManager.getSessionId(), ownerId);
-    assert.equal(imported.event.reason, "resume"); assert.equal(imported.admissions, 0);
-    assert.equal(imported.kernel.onTurnEnd(completedBoundary(), { ...imported.ctx, isIdle: () => false }), undefined);
+    assert.equal(imported.event.reason, "resume");
+    assert.equal(imported.kernel.onTurnEnd(completedBoundary(), imported.ctx).entries.at(-1).content, second.content);
     imported.kernel.onContext([second], imported.ctx);
-    assert.deepEqual(fs.readFileSync(path), retained);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_stream!.pending_stream_id, target.pending_stream_id);
+    assert.equal(journal().completion_batch, undefined);
+    assert.ok(journal().receipts.some(row => row.delivery_id === secondId));
+    assert.equal(handledGeneration(join(paths.directory, "history-second")), "generation-history-second");
     assert.equal(sdk.session.isStreaming, false);
     assert.deepEqual(errors, []);
   } finally { await sdk.dispose(); }
 });
 
-test("Headless JSON/print/RPC running observations never require a terminal theme or disable mandatory completions", async (t) => {
+test("Actual SDK reload admits Inspector and delivers a fresh public Run from the reloaded entrypoint", async t => {
+  const { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const { fileURLToPath } = await import("node:url");
+  const { getExtensionTmpDir } = await import("../lib/paths.ts");
+  const entrypoint = fileURLToPath(new URL("../index.ts", import.meta.url));
+  const cwd = await mkdtemp(join(agentDir, "re-"));
+  const manager = SessionManager.create(cwd, join(cwd, "sessions"));
+  const owner = manager.getSessionId(), root = getExtensionTmpDir();
+  const paths = directRunSessionPaths(root, owner)!;
+  const run = "sdk-reload", stateDir = join(paths.directory, run);
+  const resultPath = join(stateDir, "result.json");
+  const starts: string[] = [], shutdowns: string[] = [], notices: string[] = [], errors: unknown[] = [];
+  const providerTexts: string[] = [];
+  let inspectorOpens = 0, requests = 0, providerFault: { value: unknown } | undefined;
+  const births = captureFixtureBirths(t);
+  const model = { id: "reload-fixture", name: "Reload fixture", api: "reload-fixture", provider: "reload-fixture",
+    baseUrl: "https://unused.invalid", reasoning: false, input: ["text" as const], contextWindow: 200000, maxTokens: 128,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  let sdk: Awaited<ReturnType<typeof createAgentSessionRuntime>> | undefined;
+  const failures: unknown[] = [];
+  retainReloadFixtureState = true;
+  try {
+    sdk = await createAgentSessionRuntime(async ({ cwd, sessionManager, sessionStartEvent }) => {
+      const services = await createAgentSessionServices({ cwd, agentDir,
+        settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+        resourceLoaderOptions: { noExtensions: true, additionalExtensionPaths: [entrypoint], noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+          extensionFactories: [pi => {
+            pi.on("session_start", event => { starts.push(event.reason); });
+            pi.on("session_shutdown", event => { shutdowns.push(event.reason); });
+            pi.registerProvider(model.provider, { api: model.api, apiKey: "fixture-only", baseUrl: model.baseUrl, models: [model],
+              streamSimple: (_model, context) => {
+                const result = (async () => {
+                  requests++;
+                  assert.ok(requests <= 3);
+                  assert.equal(context.messages.find(message => message.role === "toolResult" && message.isError), undefined);
+                  providerTexts.push(...context.messages.flatMap(message => typeof message.content === "string" ? [message.content]
+                    : (message.content ?? []).flatMap(part => part.type === "text" ? [part.text] : [])));
+                  if (requests === 2) {
+                    assert.equal(births.births.length, 1);
+                    await joinFixtureRunners([{ birth: births.births[0]!, path: resultPath }]);
+                  }
+                  const message = { role: "assistant", api: model.api, provider: model.provider, model: model.id,
+                    content: requests === 1 ? [{ type: "toolCall", id: "reload-launch", name: "actors_spawn", arguments: {
+                      as: `run:${run}`, template: `{node} -e "console.log('reload-result')"`, values: { node: process.execPath },
+                    } }] : [{ type: "text", text: "Reload fixture" }],
+                    stopReason: requests === 1 ? "toolUse" : "stop", timestamp: Date.now(),
+                    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+                      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } as any;
+                  return message;
+                })().catch(error => { providerFault ??= { value: error }; throw error; });
+                return { async *[Symbol.asyncIterator]() { const message = await result; yield { type: "done", reason: message.stopReason, message }; }, result: () => result } as any;
+              } });
+          }] } });
+      const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, thinkingLevel: "off" });
+      return { ...created, services, diagnostics: services.diagnostics };
+    }, { cwd, agentDir, sessionManager: manager });
+    const session = sdk.session;
+    await session.bindExtensions({ onError: issue => errors.push(issue.error), uiContext: {
+      notify: (message: string) => { notices.push(message); },
+      setWidget: () => {}, setStatus: () => {}, theme: { fg: (_color: string, text: string) => text },
+      custom: async () => { inspectorOpens++; },
+    } as any });
+    const oldRunner = session.extensionRunner!, oldContext = oldRunner.createCommandContext();
+    const inspect = async () => {
+      const runner = session.extensionRunner!, command = runner.getCommand("actor-inspector");
+      assert.ok(command);
+      await command.handler("", runner.createCommandContext());
+    };
+    await inspect(); assert.equal(inspectorOpens, 1);
+    const physical = fs.statSync(paths.directory, { bigint: true });
+    await session.reload();
+    assert.notEqual(session.extensionRunner, oldRunner);
+    assert.throws(() => oldContext.sessionManager, /stale/u);
+    assert.deepEqual(starts, ["startup", "reload"]);
+    assert.deepEqual(shutdowns, ["reload"]);
+    assert.equal(session.sessionManager, manager);
+    assert.equal(fs.statSync(paths.directory, { bigint: true }).ino, physical.ino);
+    await inspect();
+    assert.equal(inspectorOpens, 2, notices.join("\n"));
+    session.setActiveToolsByName(["actors_spawn"]);
+    try { await session.prompt("Run the isolated reload fixture."); }
+    catch (error) { throw providerFault ? providerFault.value : error; }
+    if (providerFault) throw providerFault.value;
+    assert.deepEqual(errors, []);
+    assert.equal(births.births.length, 1);
+    const meta = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
+    assert.equal(meta.run, run); assert.equal(meta.ownerId, owner); assert.equal(meta.pid, births.births[0]?.pid);
+    assert.equal(JSON.parse(await readFile(resultPath, "utf8")).terminal_acceptance, "natural");
+    assert.equal(JSON.parse(await readFile(join(stateDir, "terminal-handled.json"), "utf8")).run_instance_id, meta.run_instance_id);
+    const saved = manager.getBranch().filter(row => row.type === "custom_message" && row.customType === "pi-actors-run-batch");
+    assert.equal(saved.length, 1);
+    const card = saved[0]; assert.ok(card?.type === "custom_message" && typeof card.content === "string");
+    assert.match(card.content, /reload-result/u);
+    assert.equal(providerTexts.filter(text => text === card.content).length, 1);
+    const batch = freshCoreHeaders(card.content)[0]._completion.batch_id;
+    const { journal } = observeDirectRunDeliveryJournal(root, owner);
+    assert.equal(journal?.completion_batch, undefined);
+    assert.deepEqual(journal?.receipts.map(row => row.delivery_id), [batch]);
+  } catch (error) { failures.push(error); }
+  finally {
+    let settled = false;
+    try {
+      if (births.births.length) {
+        assert.equal(births.births.length, 1);
+        await joinFixtureRunners([{ birth: births.births[0]!, path: resultPath }]);
+      }
+      settled = true;
+    } catch (error) { failures.push(error); }
+    try { births.restore(); } catch (error) { failures.push(error); }
+    if (settled) try { await sdk?.dispose(); } catch (error) { failures.push(error); }
+    if (!failures.length) try {
+      for (const birth of births.births) requireFreshFixtureAbsence(birth);
+      retainReloadFixtureState = false;
+    } catch (error) { failures.push(error); }
+    if (failures.length) t.diagnostic(`SDK reload fixture retained: ${agentDir}`);
+  }
+  await (await import("./fixtures/runner-completion.ts")).throwFixtureErrors(failures);
+});
+
+test("Flat SDK bootstraps and launches after first use and whole loss under a fresh lifetime of the same saved session", async t => {
+  const { planDirectRunSessionSeed } = await import("../lib/async-runs.ts");
+  const { observeDirectRunSessionVacancy } = await import("../lib/runs-ownership.ts");
+  const { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const root = await mkdtemp(join(agentDir, "flat-loss-"));
+  const stateRoot = join(root, "tmp", "pi-actors"); await mkdir(stateRoot, { recursive: true });
+  const script = join(root, "boot-work.cjs");
+  await writeFile(script, `const fs=require('node:fs'), [ready,gate,text]=process.argv.slice(2);
+const next=ready+'.'+process.pid; fs.writeFileSync(next,String(process.pid)); fs.renameSync(next,ready);
+const timer=setInterval(()=>{if(fs.existsSync(gate)){clearInterval(timer);clearTimeout(deadline);process.stdout.write(text);}},10);
+const deadline=setTimeout(()=>{clearInterval(timer);process.exitCode=97;},20000);`);
+  type Kernel = ReturnType<typeof createActorExtensionRuntime>;
+  type Context = Parameters<Kernel["onSessionStart"]>[0];
+  const starts: { kernel: Kernel; ctx: Context; reason: string }[] = [], errors: unknown[] = [];
+  const manager = SessionManager.create(agentDir, join(root, "sessions"));
+  manager.appendMessage({ role: "user", content: "Saved before first flat admission", timestamp: Date.now() });
+  manager.appendMessage({ role: "assistant", content: [{ type: "text", text: "Controlled saved reply" }], timestamp: Date.now(),
+    api: "openai-completions", provider: "openai", model: "fixture", stopReason: "stop",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+  const owner = manager.getSessionId(), file = manager.getSessionFile()!, transcript = await readFile(file);
+  const seed = planDirectRunSessionSeed(stateRoot, owner)!;
+  const provision = async (files = seed.files) => {
+    await mkdir(seed.directory);
+    for (const { path, text } of files) await writeFile(path, text, { flag: "wx" });
+  };
+  const legacy = claimRunStateDirectory(join(getRunStateRoot(), owner, "saved-run"), "saved-run");
+  const legacyMeta = join(legacy, "run.json"), legacyResult = join(legacy, "result.json");
+  await writeFile(legacyMeta, JSON.stringify({ run: "saved-run", ownerId: owner, state_dir: legacy, run_instance_id: "legacy" }));
+  await writeFile(legacyResult, '{"code":0,"run_instance_id":"legacy"}');
+  const readLegacy = () => Promise.all([legacyMeta, legacyResult].map(path => readFile(path)));
+  const legacyBytes = await readLegacy();
+  let sends = 0;
+  const sdk = await createAgentSessionRuntime(async ({ cwd, sessionManager, sessionStartEvent }) => {
+    const services = await createAgentSessionServices({ cwd, agentDir,
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        extensionFactories: [pi => {
+          const kernel = createActorExtensionRuntime({ ...pi, sendMessage() { sends++; assert.fail("No fixture delivery"); } }, stateRoot);
+          pi.on("session_start", async (event, ctx) => {
+            const busy = { ...ctx, isIdle: () => false, hasPendingMessages: () => false };
+            starts.push({ kernel, ctx: busy, reason: event.reason }); await kernel.onSessionStart(busy, event);
+          });
+          pi.on("session_shutdown", (event, ctx) => kernel.onSessionShutdown(event.reason, ctx));
+        }] } });
+    const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, noTools: "all" });
+    created.session.prompt = async () => assert.fail("SDK lifecycle fixture forbids model requests");
+    return { ...created, services, diagnostics: services.diagnostics };
+  }, { cwd: agentDir, agentDir, sessionManager: manager });
+  const bind = async (session: typeof sdk.session) => { await session.bindExtensions({ onError: issue => errors.push(issue.error) }); };
+  sdk.setRebindSession(bind);
+  const current = () => starts.at(-1)!;
+  const refused = ({ kernel, ctx } = current()) => {
+    assert.equal(kernel.getDirectRunLauncher(ctx), undefined);
+    assert.ok(kernel.getDirectRunInspector);
+    assert.equal(kernel.getDirectRunInspector(ctx), undefined);
+    assert.deepEqual(kernel.readDirectRunInventory(ctx), { state: "unavailable", reason: "session_unavailable" });
+  };
+  const reopen = async () => {
+    const previous = current().ctx.sessionManager;
+    assert.equal((await sdk.newSession()).cancelled, false);
+    assert.notEqual(sdk.session.sessionManager.getSessionId(), owner);
+    assert.equal((await sdk.switchSession(file)).cancelled, false);
+    const next = current(); assert.equal(next.reason, "resume");
+    assert.equal(next.ctx.sessionManager.getSessionId(), owner); assert.notEqual(next.ctx.sessionManager, previous);
+    assert.equal(sdk.session.sessionManager.getSessionFile(), file);
+    return next;
+  };
+  const open = fs.openSync, kill = process.kill, spawn = childProcess.spawn;
+  const watchCapture = captureFixtureDirectoryWatches(t, stateRoot), { watches } = watchCapture;
+  const oldOpens: string[] = [], signals: unknown[] = [];
+  const settled: { birth: ReturnType<typeof bindFixtureBirth>; workloadPid: number }[] = [];
+  const births: ReturnType<typeof observeFixtureBirth>[] = [];
+  const closedAt = new Map<ReturnType<typeof observeFixtureBirth>, number>();
+  let launching = false;
+  childProcess.spawn = ((...args: unknown[]) => {
+    assert.equal(launching, true, "No dispatch outside the two explicit fixture launches");
+    const runner: childProcess.ChildProcess = Reflect.apply(spawn, childProcess, args);
+    const birth = observeFixtureBirth(runner);
+    runner.once("close", () => { closedAt.set(birth, performance.now()); });
+    births.push(birth);
+    return runner;
+  }) as typeof childProcess.spawn;
+  fs.openSync = ((path, ...args) => {
+    if (String(path).startsWith(`${legacy}${sep}`)) oldOpens.push(String(path));
+    return Reflect.apply(open, fs, [path, ...args]);
+  }) as typeof fs.openSync;
+  process.kill = (pid, signal) => {
+    if (signal !== 0) { signals.push([pid, signal]); return assert.fail("No stop or signal in the natural launch fixture"); }
+    return kill(pid, signal);
+  };
+  syncBuiltinESMExports();
+  const runWork = async ({ kernel, ctx }: ReturnType<typeof current>, phase: "first" | "after-loss") => {
+    const launch = kernel.getDirectRunLauncher(ctx);
+    assert.ok(launch);
+    const ready = join(root, `${phase}-ready`), gate = join(root, `${phase}-gate`), text = `Flat SDK actual work: ${phase} 🌱`;
+    const before = births.length;
+    retainBootstrapFixtureState = true;
+    let meta;
+    try {
+      launching = true;
+      meta = launch({ template: "{node} {script} {ready} {gate} {text}", values: { node: process.execPath, script, ready, gate, text } });
+    } finally { launching = false; }
+    assert.equal(births.length, before + 1);
+    const birth = bindFixtureBirth(births.slice(before), meta.pid);
+    assert.deepEqual([meta.run, meta.ownerId, meta.state_dir], ["run-0", owner, join(seed.directory, "run-0")]);
+    for (let i = 0; i < 500 && !fs.existsSync(ready) && !birth.close; i++) await delay(20);
+    const workloadPid = Number(await readFile(ready, "utf8"));
+    assert.ok(Number.isSafeInteger(workloadPid) && workloadPid > 0 && workloadPid !== birth.pid);
+    assert.equal(readProcessLiveness(workloadPid), "alive");
+    await writeFile(gate, "go", { flag: "wx" });
+    const outcome = join(meta.state_dir, "result.json");
+    await joinFixtureRunners([{ birth, path: outcome }]);
+    assert.ok(Number.isFinite(closedAt.get(birth)), "Runner close was observed from original birth");
+    assert.equal(readProcessLiveness(workloadPid), "dead", "Fresh ESRCH for the observed workload, not whole-scope closure");
+    settled.push({ birth, workloadPid });
+    const saved = JSON.parse(await readFile(outcome, "utf8"));
+    assert.deepEqual([saved.run_instance_id, saved.terminal_acceptance, saved.code], [meta.run_instance_id, "natural", 0]);
+    assert.equal(saved.output.source.run_instance_id, meta.run_instance_id);
+    assert.equal(saved.output.source.path, join(meta.state_dir, "stdout.txt"));
+    assert.equal(await readFile(saved.output.source.path, "utf8"), text);
+    assert.equal(saved.output.source.sha256, createHash("sha256").update(text).digest("hex"));
+    assert.deepEqual(kernel.readDirectRunInventory(ctx, "done"), { state: "available", coverage: "observed",
+      runs: [{ run: meta.run, state_dir: meta.state_dir, ownerId: owner, run_instance_id: meta.run_instance_id, status: "done" }] });
+    const lookup = kernel.readDirectRunEvidence(ctx, meta.run, { view: "recipe" });
+    assert.ok(lookup && "identity" in lookup && "launch" in lookup);
+    assert.equal(lookup.identity.run, meta.run);
+    assert.equal((lookup.launch.values as Record<string, unknown>).text, text);
+    return { meta };
+  };
+  const propose = ({ kernel, ctx }: ReturnType<typeof current>, expected: Awaited<ReturnType<typeof runWork>>["meta"]) => {
+    const entry = kernel.onTurnEnd(completedBoundary(), ctx)?.entries?.at(-1);
+    assert.equal(entry?.type, "custom_message");
+    const content = entry.content;
+    assert.ok(typeof content === "string");
+    const { completion_batch: batch } = observeDirectRunDeliveryJournal(stateRoot, owner).journal;
+    assert.equal(batch?.phase, "pending");
+    assert.deepEqual(batch!.members.map(member => [member.run, member.run_instance_id, member.state_dir]),
+      [[expected.run, expected.run_instance_id, expected.state_dir]]);
+    return { entry, batch: batch!, content };
+  };
+  try {
+    assert.equal(observeDirectRunSessionVacancy(stateRoot, owner).state, "absent");
+    await bind(sdk.session);
+    assert.equal(current().reason, "startup");
+    assert.ok(current().kernel.getDirectRunLauncher(current().ctx));
+    assert.deepEqual(current().kernel.readDirectRunInventory(current().ctx), { state: "available", coverage: "observed", runs: [] });
+    for (const { path, text } of seed.files) assert.equal(await readFile(path, "utf8"), text);
+    assert.deepEqual(watches.map(entry => entry.path), [seed.directory]);
+    const retained = current();
+    const { meta: first } = await runWork(retained, "first");
+    const { entry: oldEntry, batch: oldBatch, content: oldText } = propose(retained, first);
+    assert.ok(oldText.includes("Flat SDK actual work: first 🌱"));
+    const firstDelivery = await readFile(directRunSessionPaths(stateRoot, owner)!.deliveryPath);
+    const firstResult = await readFile(join(first.state_dir, "result.json"));
+    const launch = retained.kernel.getDirectRunLauncher(retained.ctx);
+    const inspector = retained.kernel.getDirectRunInspector?.(retained.ctx);
+    assert.ok(launch && inspector && inspector.isCurrent());
+    assert.equal(inspector.observeList().items[0]?.runInstanceId, first.run_instance_id);
+    const detached = join(root, "detached-session");
+    await watchCapture.moveFrame(seed.directory, detached); // The old physical object is preserved separately.
+    assert.equal(inspector.isCurrent(), false); refused(retained);
+    assert.throws(() => launch({ template: "never-run" }), /session is unavailable or changed/);
+    assert.equal(observeDirectRunSessionVacancy(stateRoot, owner).state, "absent");
+    const reborn = await reopen();
+    assert.ok(reborn.kernel.getDirectRunLauncher(reborn.ctx));
+    assert.deepEqual(reborn.kernel.readDirectRunInventory(reborn.ctx), { state: "available", coverage: "observed", runs: [] });
+    for (const { path, text } of seed.files) assert.equal(await readFile(path, "utf8"), text);
+    assert.throws(() => launch({ template: "never-run" }), /session is unavailable or changed/);
+    reborn.kernel.onContext([oldEntry], reborn.ctx); // A previously proposed entry is data, not fresh admission.
+    for (const { path, text } of seed.files) assert.equal(await readFile(path, "utf8"), text);
+    const { meta: second } = await runWork(reborn, "after-loss");
+    assert.equal(second.state_dir, first.state_dir);
+    assert.notEqual(second.run_instance_id, first.run_instance_id);
+    const { entry: newEntry, batch: newBatch, content: newText } = propose(reborn, second);
+    assert.ok(newText.includes("Flat SDK actual work: after-loss 🌱"));
+    assert.ok(!newText.includes("Flat SDK actual work: first 🌱"));
+    assert.notEqual(newBatch.batch_id, oldBatch.batch_id);
+    const { deliveryPath } = directRunSessionPaths(stateRoot, owner)!;
+    const secondDelivery = await readFile(deliveryPath);
+    reborn.kernel.onContext([oldEntry], reborn.ctx);
+    assert.deepEqual(await readFile(deliveryPath), secondDelivery);
+    assert.equal(fs.existsSync(join(second.state_dir, "terminal-handled.json")), false);
+    reborn.kernel.onContext([newEntry], reborn.ctx);
+    const admitted = observeDirectRunDeliveryJournal(stateRoot, owner).journal;
+    assert.equal(admitted.completion_batch, undefined);
+    assert.deepEqual(admitted.receipts.map(receipt => receipt.delivery_id), [newBatch.batch_id]);
+    assert.equal(JSON.parse(await readFile(join(second.state_dir, "terminal-handled.json"), "utf8")).run_instance_id, second.run_instance_id);
+    await watchCapture.moveFrame(seed.directory, join(root, "detached-reborn-session"));
+    refused(reborn);
+    const watchedSlot = () => watches.filter(entry => entry.path === seed.directory).length;
+    const beforePartial = watchedSlot();
+    await provision(seed.files.slice(0, 1));
+    await reopen(); refused();
+    assert.equal(observeDirectRunSessionVacancy(stateRoot, owner).state, "occupied");
+    assert.deepEqual(fs.readdirSync(seed.directory), [".names.json"]);
+    assert.equal(watchedSlot(), beforePartial, "No watcher may admit occupied partial support");
+    for (const { path, text } of seed.files.slice(1)) await writeFile(path, text, { flag: "wx" });
+    refused(); // Filling support does not arm an already-refused SDK manager.
+    const fresh = await reopen();
+    assert.ok(fresh.kernel.getDirectRunLauncher(fresh.ctx));
+    assert.deepEqual(fresh.kernel.readDirectRunInventory(fresh.ctx), { state: "available", coverage: "observed", runs: [] });
+    assert.equal(inspector.isCurrent(), false);
+    assert.throws(() => launch({ template: "never-run" }), /session is unavailable or changed/);
+    for (const { path, text } of seed.files) assert.equal(await readFile(path, "utf8"), text);
+    assert.deepEqual(await readFile(join(detached, first.run, "result.json")), firstResult);
+    assert.deepEqual(await readFile(join(detached, ".delivery.json")), firstDelivery);
+    assert.equal(fs.existsSync(join(detached, first.run, "terminal-handled.json")), false);
+  } catch (error) {
+    if (retainBootstrapFixtureState) t.diagnostic(`Retaining bootstrap launch fixture state: ${root}`);
+    throw error;
+  } finally {
+    try { await sdk.dispose(); }
+    finally { fs.openSync = open; process.kill = kill; childProcess.spawn = spawn; watchCapture.restore(); }
+  }
+  await watchCapture.awaitClose(watches);
+  assert.ok(watches.some(entry => entry.path === seed.directory), "Admitted lifetimes own an actual watcher");
+  assert.deepEqual([oldOpens, signals, errors, sends, births.length], [[], [], [], 0, 2]);
+  assert.deepEqual(await readLegacy(), legacyBytes);
+  const reopenedTranscript = await readFile(file);
+  assert.deepEqual(reopenedTranscript.subarray(0, transcript.length), transcript);
+  const appended = reopenedTranscript.subarray(transcript.length).toString("utf8").trim().split("\n").filter(Boolean);
+  assert.ok(appended.every(line => JSON.parse(line).type === "thinking_level_change"), "Only SDK thinking-level bookkeeping may be appended");
+  assert.equal(settled.length, 2);
+  for (const { birth, workloadPid } of settled) {
+    requireFreshFixtureAbsence(birth);
+    assert.equal(readProcessLiveness(workloadPid), "dead");
+  }
+  await Promise.all([rm(root, { recursive: true }), rm(legacy, { recursive: true })]);
+  retainBootstrapFixtureState = false;
+});
+
+test("Flat SDK public spawn and registered async tool use the original private launch binding", async t => {
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const requireSdk = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
+  const manifest = requireSdk.resolve("@earendil-works/pi-agent-core/package.json");
+  const { runToolCall } = await import(new URL(JSON.parse(await readFile(manifest, "utf8")).exports["."].import, pathToFileURL(manifest)).href);
+  const root = await mkdtemp(join(agentDir, "flat-tool-launch-")), stateRoot = join(root, "tmp", "pi-actors");
+  await mkdir(stateRoot, { recursive: true });
+  const script = join(root, "child.cjs");
+  await writeFile(script, `const fs=require('node:fs'), [ready,gate,text]=process.argv.slice(2);
+const next=ready+'.'+process.pid; fs.writeFileSync(next,String(process.pid)); fs.renameSync(next,ready);
+const timer=setInterval(()=>{if(fs.existsSync(gate)){clearInterval(timer);clearTimeout(deadline);process.stdout.write(text);}},10);
+const deadline=setTimeout(()=>{clearInterval(timer);process.exitCode=97;},20000);`);
+  const manager = sdk.SessionManager.inMemory(root), owner = manager.getSessionId();
+  const paths = directRunSessionPaths(stateRoot, owner)!, legacy = join(getRunStateRoot(), owner);
+  const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  let kernel!: ReturnType<typeof createActorExtensionRuntime>, original!: Parameters<typeof kernel.onSessionStart>[0];
+  let sends = 0;
+  const loader = new sdk.DefaultResourceLoader({ cwd: root, agentDir, settingsManager: settings,
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    extensionFactories: [pi => {
+      kernel = createActorExtensionRuntime({ ...pi, sendMessage() { sends++; assert.fail("No auto delivery in this idle tool-call probe"); } },
+        stateRoot);
+      pi.on("session_start", async (event, ctx) => {
+        original = { ...ctx, isIdle: () => false };
+        await kernel.onSessionStart(original, event);
+      });
+      kernel.registerCoreTools();
+    }] });
+  await loader.reload();
+  assert.deepEqual(loader.getExtensions().errors, []);
+  const { session } = await sdk.createAgentSession({ cwd: root, agentDir, resourceLoader: loader, sessionManager: manager, settingsManager: settings });
+  session.prompt = async () => assert.fail("This SDK runToolCall fixture forbids inference");
+  const errors: unknown[] = [], births: ReturnType<typeof observeFixtureBirth>[] = [];
+  const closeTimes = new Map<ReturnType<typeof observeFixtureBirth>, number>();
+  const settled: { birth: typeof births[number]; workloadPid: number }[] = [];
+  const spawn = childProcess.spawn, watchCapture = captureFixtureDirectoryWatches(t, stateRoot);
+  let expectedBirth = false;
+  childProcess.spawn = ((...args: unknown[]) => {
+    assert.equal(expectedBirth, true, "Unexpected dispatch outside the two admitted tool calls");
+    const child: childProcess.ChildProcess = Reflect.apply(spawn, childProcess, args);
+    const birth = observeFixtureBirth(child);
+    child.once("close", () => { closeTimes.set(birth, performance.now()); });
+    births.push(birth);
+    return child;
+  }) as typeof childProcess.spawn;
+  syncBuiltinESMExports();
+  try {
+    await session.bindExtensions({ onError: issue => errors.push(issue.error) });
+    assert.equal(original.sessionManager, manager);
+    assert.equal(typeof kernel.getDirectRunLauncher(original), "function");
+    const call = async (name: string, id: string, args: Record<string, unknown>) => {
+      const tool = session.agent.state.tools.find(item => item.name === name);
+      assert.ok(tool, `Expected actual active SDK tool ${name}`);
+      const toolCall = { type: "toolCall", id, name, arguments: args };
+      return runToolCall(toolCall, { tools: [tool], context: { systemPrompt: "", messages: [], tools: [tool] }, assistantMessage: { role: "assistant", content: [toolCall] } });
+    };
+    const template = "{node} {script} {ready} {gate} {text}";
+    const toolName = "fixture_flat_launch";
+    const registered = await call("actors_tool_register", "flat-register", { name: toolName, template, async: true,
+      description: "Local flat SDK fixture command", defaults: { node: process.execPath, script } });
+    assert.equal(registered.isError, false, JSON.stringify(registered.result.content));
+    assert.equal(registered.result.details.callable_now, true);
+    assert.equal(births.length, 0, "Registration is not invocation");
+    const keys = ["spawn", "tool"] as const;
+    for (const source of keys) {
+      const tool = source === "spawn" ? "actors_spawn" : toolName;
+      const run = `via-${source}`, id = `flat-${source}`, text = `Body for ${source} 🌱`;
+      const ready = join(root, `${run}-ready`), gate = join(root, `${run}-gate`);
+      const args = source === "spawn" ? { as: `run:${run}`, template, values: { node: process.execPath, script, ready, gate, text } }
+        : { run_id: run, ready, gate, text };
+      const before: number = births.length;
+      let response;
+      retainToolLaunchFixtureState = true;
+      try { expectedBirth = true; response = await call(tool, id, args); }
+      finally { expectedBirth = false; }
+      assert.equal(response.isError, false, JSON.stringify(response.result.content));
+      const meta = response.result.details;
+      assert.equal(births.length, before + 1);
+      const birth = bindFixtureBirth(births.slice(before), meta.pid);
+      assert.deepEqual([meta.run, meta.ownerId, meta.state_dir, meta.launch_source, meta.launch_correlation.tool_call_id],
+        [run, owner, join(paths.directory, run), source, id]);
+      assert.deepEqual([meta.file_navigation.state, meta.file_navigation.directory, meta.file_navigation.run_instance_id],
+        ["available", meta.state_dir, meta.run_instance_id]);
+      assert.equal(Object.hasOwn(meta, "launchRun"), false);
+      for (let i = 0; i < 500 && !fs.existsSync(ready) && !birth.close; i++) await delay(20);
+      const workloadPid = Number(await readFile(ready, "utf8"));
+      assert.ok(Number.isSafeInteger(workloadPid) && workloadPid > 0 && workloadPid !== birth.pid);
+      assert.equal(readProcessLiveness(workloadPid), "alive");
+      await writeFile(gate, "go", { flag: "wx" });
+      const outcome = join(meta.state_dir, "result.json");
+      await joinFixtureRunners([{ birth, path: outcome }]);
+      assert.ok(Number.isFinite(closeTimes.get(birth)));
+      assert.equal(readProcessLiveness(workloadPid), "dead");
+      settled.push({ birth, workloadPid });
+      const accepted = JSON.parse(await readFile(outcome, "utf8"));
+      assert.deepEqual([accepted.run_instance_id, accepted.terminal_acceptance, accepted.code], [meta.run_instance_id, "natural", 0]);
+      assert.equal(accepted.output.source.path, join(meta.state_dir, "stdout.txt"));
+      assert.equal(await readFile(accepted.output.source.path, "utf8"), text);
+      if (source === "spawn") {
+        assert.ok(meta.next_actions.includes(`actors_inspect run=${run}`));
+        const summary = await call("actors_inspect", "flat-spawn-summary", { run });
+        assert.equal(summary.isError, false);
+        assert.deepEqual([summary.result.details.run, summary.result.details.status, summary.result.details.exit_code], [run, "done", 0]);
+        assert.ok(summary.result.details.events.length > 0);
+        assert.equal(summary.result.details.files.stdout.path, join(meta.state_dir, "stdout.txt"));
+        assert.doesNotMatch(summary.result.content[0].text, /Body for spawn/);
+      }
+    }
+    const ledger = JSON.parse(await readFile(paths.ledgerPath, "utf8"));
+    assert.deepEqual(Object.keys(ledger.names).sort(), ["via-spawn", "via-tool"]);
+    assert.equal(fs.existsSync(legacy), false);
+    const visible = await call("actors_inspect", "flat-list", {});
+    assert.equal(visible.isError, false);
+    assert.deepEqual(visible.result.details.runs.map((row: Record<string, unknown>) => [row.run, row.status]).sort(), [["via-spawn", "done"], ["via-tool", "done"]]);
+    assert.deepEqual(parseDocument(visible.result.content[0].text).toJS(), visible.result.details);
+    const invalid = claimRunStateDirectory(join(paths.directory, "partial"), "partial");
+    await writeFile(join(invalid, "run.json"), "{broken fixture");
+    const partial = await call("actors_inspect", "flat-list-partial", {});
+    assert.equal(partial.result.details.partial, true);
+    assert.equal(partial.result.details.runs.length, 2);
+    assert.equal(await readFile(join(invalid, "run.json"), "utf8"), "{broken fixture");
+    const detached = join(root, "old-slot");
+    await watchCapture.moveFrame(paths.directory, detached);
+    const oldNames = await readFile(join(detached, ".names.json"));
+    for (const [tool, args] of [["actors_spawn", { as: "run:must-refuse", template }], [toolName, { run_id: "must-refuse", ready: "no", gate: "no", text: "no" }]] as const) {
+      const refused = await call(tool, "flat-revoked", args);
+      assert.equal(refused.isError, true);
+      assert.match(refused.result.content[0].text, /Flat Run launch session is unavailable or changed/);
+    }
+    const unadmitted = await call("actors_inspect", "flat-list-revoked", {});
+    assert.equal(unadmitted.isError, true);
+    assert.match(unadmitted.result.content[0].text, /Runs are unavailable for this session/);
+    const unavailable = await call("actors_inspect", "flat-summary-revoked", { run: "via-tool" });
+    assert.equal(unavailable.isError, true);
+    assert.match(unavailable.result.content[0].text, /Run not found in this session/);
+    assert.equal(births.length, 2);
+    assert.deepEqual(await readFile(join(detached, ".names.json")), oldNames);
+    assert.equal(fs.existsSync(join(detached, "must-refuse")), false);
+    assert.equal(fs.existsSync(paths.directory), false);
+    assert.equal(fs.existsSync(legacy), false);
+    assert.equal(sends, 0); assert.deepEqual(errors, []);
+    assert.deepEqual(session.messages, [], "runToolCall exercises real host validation and dispatch, not a model turn or transcript commit");
+  } catch (error) {
+    if (retainToolLaunchFixtureState) t.diagnostic(`Retaining flat tool launch fixture state: ${root}`);
+    throw error;
+  } finally {
+    try { if (original) kernel.onSessionShutdown("quit", original); }
+    finally { childProcess.spawn = spawn; watchCapture.restore(); session.dispose(); }
+  }
+  await watchCapture.awaitClose(watchCapture.watches);
+  assert.equal(settled.length, 2);
+  for (const { birth, workloadPid } of settled) {
+    requireFreshFixtureAbsence(birth);
+    assert.equal(readProcessLiveness(workloadPid), "dead");
+  }
+  await rm(root, { recursive: true });
+  retainToolLaunchFixtureState = false;
+});
+
+test("Flat SDK Control refuses actuation without probing either Run route", async t => {
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const requireSdk = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"));
+  const manifest = requireSdk.resolve("@earendil-works/pi-agent-core/package.json");
+  const { runToolCall } = await import(new URL(JSON.parse(await readFile(manifest, "utf8")).exports["."].import, pathToFileURL(manifest)).href);
+  const root = await mkdtemp(join(agentDir, "flat-control-guard-")), manager = sdk.SessionManager.inMemory(root);
+  const owner = manager.getSessionId(), paths = directRunSessionPaths(root, owner)!;
+  const settings = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  let kernel!: ReturnType<typeof createActorExtensionRuntime>, original!: Parameters<typeof kernel.onSessionStart>[0];
+  const errors: unknown[] = [];
+  const loader = new sdk.DefaultResourceLoader({ cwd: root, agentDir, settingsManager: settings,
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    extensionFactories: [pi => {
+      kernel = createActorExtensionRuntime({ ...pi, sendMessage() { assert.fail("No delivery in a predispatch refusal fixture"); } },
+        root);
+      pi.on("session_start", async (event, ctx) => {
+        original = { ...ctx, isIdle: () => false };
+        await kernel.onSessionStart(original, event);
+      });
+      kernel.registerCoreTools();
+    }] });
+  await loader.reload(); assert.deepEqual(loader.getExtensions().errors, []);
+  const { session } = await sdk.createAgentSession({ cwd: root, agentDir, resourceLoader: loader, sessionManager: manager, settingsManager: settings });
+  session.prompt = async () => assert.fail("No model requests in this audit");
+  const legacyRoot = join(getRunStateRoot(), owner);
+  const saved = new Map<string, string>();
+  const seed = async (path: string, value: object, flag = "w") => {
+    const text = JSON.stringify(value);
+    await writeFile(path, text, { flag }); saved.set(path, text);
+  };
+  const run = "same-name", legacy = join(legacyRoot, run), flat = join(paths.directory, run), flatOnly = join(paths.directory, "flat-only");
+  const held = join(root, "held-session"), metadataPath = join(legacy, "run.json");
+  let detached = false;
+  try {
+    await session.bindExtensions({ onError: issue => errors.push(issue.error) });
+    assert.equal(original.sessionManager, manager);
+    assert.equal(typeof kernel.getDirectRunLauncher(original), "function");
+    const call = (name: string, args: Record<string, unknown>) => {
+      const tool = session.agent.state.tools.find(item => item.name === name); assert.ok(tool);
+      const toolCall = { type: "toolCall", id: `flat-audit-${name}-${String(args.action ?? args.view)}`, name, arguments: args };
+      return runToolCall(toolCall, { tools: [tool], context: { systemPrompt: "", messages: [], tools: [tool] }, assistantMessage: { role: "assistant", content: [toolCall] } });
+    };
+    const control = (action: string, options: Record<string, unknown> = {}, name = "actors_control_apply") => call(name, { target: `run:${run}`, action, ...options });
+    const inspect = () => call("actors_inspect", { run });
+    session.setActiveToolsByName(["actors_control_apply", "actors_inspect", "message"]);
+    for (const [dir, name, id] of [[flat, run, "flat-generation"], [flatOnly, "flat-only", "flat-only-generation"]]) {
+      claimRunStateDirectory(dir, name);
+      await seed(join(dir, "run.json"), { ownerId: owner, delivery_owner_id: owner, run: name, run_instance_id: id,
+        state_dir: dir, outcome_protocol: RUN_OUTCOME_PROTOCOL, control: ["flat-pause"] });
+    }
+    claimRunStateDirectory(legacy, run);
+    // Same logical owner and name, deliberately different generation and declaration. No PID/physical producer.
+    // A mismatched recorded directory keeps a guard regression from acting on the old fixture.
+    await seed(metadataPath, { ownerId: owner, run, run_instance_id: "legacy-generation",
+      state_dir: join(legacyRoot, "guarded-other-slot"), outcome_protocol: RUN_OUTCOME_PROTOCOL, control: ["legacy-pause"] });
+    await seed(join(legacy, "result.json"), { run_instance_id: "legacy-generation", code: 0,
+      completedAt: "2026-01-01T00:00:00.000Z", terminal_acceptance: "natural" });
+    await seed(join(legacy, "endpoint.json"), { type: "named-pipe", path: join(root, "no-transport"), run_instance_id: "legacy-generation" });
+    const checked = await inspect(); assert.equal(checked.isError, false);
+    assert.equal(checked.result.details.files.directory, flat);
+    assert.doesNotMatch(JSON.stringify(checked.result.details), /legacy-pause|legacy-generation/);
+
+    const shared = [getRunStateRoot(), join(root, "no-transport")];
+    const unsafe: string[] = [];
+    let applying = false;
+    const observe = (name: string, target: unknown) => {
+      const path = String(target);
+      if (applying && (shared.some(base => path === base || path.startsWith(base + sep)) ||
+        [paths.directory, held].some(base => path.startsWith(base + sep)))) unsafe.push(`${name}: ${path}`);
+    };
+    const fileMocks = (["readFileSync", "openSync", "lstatSync", "statSync", "existsSync", "readdirSync", "mkdirSync", "rmSync"] as const).map(name => {
+      const original = fs[name] as (...args: unknown[]) => unknown;
+      return t.mock.method(fs, name, (...args: unknown[]) => {
+        observe(name, args[0]); return Reflect.apply(original, fs, args);
+      });
+    });
+    const forbidden = (operation: string) => () => { unsafe.push(operation); throw new Error(`Unexpected ${operation} in this fixture`); };
+    const native = t.mock.method(process, "kill", forbidden("PID probe or signal"));
+    const spawn = t.mock.method(childProcess, "spawn", forbidden("native dispatch"));
+    const spawnSync = t.mock.method(childProcess, "spawnSync", forbidden("synchronous native dispatch"));
+    const connect = t.mock.method(net, "createConnection", forbidden("endpoint connection"));
+    syncBuiltinESMExports();
+    try {
+      const denied = "Control actuation unavailable in isolated flat mode";
+      const guarded = async (operation: () => ReturnType<typeof call>) => {
+        applying = true;
+        try { return await operation(); }
+        finally { applying = false; }
+      };
+      const apply = (action: string, options: Record<string, unknown> = {}, name?: string) => guarded(() => control(action, options, name));
+      for (const phase of ["admitted", "revoked"] as const) {
+        if (phase === "revoked") {
+          fs.renameSync(paths.directory, held); detached = true;
+          assert.equal(kernel.getDirectRunLauncher(original), undefined);
+          assert.equal(original.sessionManager, manager);
+          const refused = await inspect(); assert.equal(refused.isError, true);
+          assert.match(refused.result.content[0].text, /Run not found in this session/);
+        }
+        for (const action of ["review.retry", "review.reset", "unknown"]) {
+          const reply = await apply(action, { target: "runtime", verbose: action === "unknown", input: { scope: "tool", note: "do not echo this input" } });
+          assert.equal(reply.isError, true, `${phase}: ${action}`);
+          const text = reply.result.content[0].text;
+          assert.match(text, /^\n[^\n]/u);
+          assert.deepEqual(parseDocument(text).toJS(), { target: "runtime", action, result: denied });
+          assert.deepEqual(reply.result.details, {});
+        }
+        const savedCall = await apply("shutdown", { target: "runtime" }, "message");
+        assert.equal(savedCall.isError, true);
+        assert.deepEqual(parseDocument(savedCall.result.content[0].text).toJS(), { target: "runtime", action: "shutdown", result: denied });
+        const malformed = await apply("kill", { target: "run:../invalid" });
+        assert.equal(malformed.isError, true);
+        assert.match(malformed.result.content[0].text, /invalid control Run target/);
+      }
+      const long = await apply("pause", { target: `run:${"x".repeat(Limits.RUN_DELIVERY_MODEL_MAX_BYTES)}`, verbose: true });
+      assert.equal(long.isError, true);
+      const text = long.result.content[0].text;
+      assert.ok(Buffer.byteLength(text) <= Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
+      assert.deepEqual(parseDocument(text).toJS(), {
+        run: "[omitted]", run_omission: { reason: "response_too_large", shown: 0, omitted: 1, total: 1 }, action: "pause",
+        result: "Run generation unavailable",
+      });
+      assert.deepEqual(unsafe, []);
+    } finally {
+      for (const mock of [...fileMocks, native, spawn, spawnSync, connect]) mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    for (const [path, text] of saved) {
+      const selected: string = detached && path.startsWith(paths.directory + sep) ? held + path.slice(paths.directory.length) : path;
+      assert.equal(await readFile(selected, "utf8"), text);
+    }
+    assert.deepEqual(errors, []);
+    assert.deepEqual(session.messages, []);
+  } finally {
+    // Outgoing shutdown observes the missing original frame; do not resurrect it to make teardown succeed.
+    try { if (original) kernel.onSessionShutdown("quit", original); }
+    finally {
+      session.dispose();
+      await rm(legacyRoot, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Flat SDK launch and shutdown ports follow the exact lifetime without partial-state repair or inferred stop authority", async t => {
+  const { planDirectRunSessionSeed } = await import("../lib/async-runs.ts");
+  const unavailableInventory = { state: "unavailable", reason: "session_unavailable" };
+  const { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const root = await mkdtemp(join(agentDir, "flat-placement-"));
+  const scopes: any[] = [], errors: unknown[] = [];
+  let newSessions = 0, primeDir: string | undefined;
+  const factory = async ({ cwd, sessionManager, sessionStartEvent }: any) => {
+    const scope: any = { urgent: [] }; scopes.push(scope);
+    const reason = sessionStartEvent?.reason;
+    if (reason === "new" || reason === "fork") {
+      const owner = sessionManager.getSessionId(), seed = planDirectRunSessionSeed(root, owner)!;
+      await mkdir(seed.directory);
+      const partial = reason === "new" && ++newSessions === 2;
+      for (const { path, text } of partial ? seed.files.slice(0, 1) : seed.files) await writeFile(path, text);
+      if (reason === "new" && newSessions === 1) {
+        const dir = join(seed.directory, "primed-at-start");
+        claimRunStateDirectory(dir, "primed-at-start");
+        await writeFlatTerminalRun(owner, "primed-at-start", "sdk-attention-prime", dir);
+        appendRunTraceEvent(dir, { kind: "checkpoint.prime", summary: "Retained at the SDK lifetime admission", attention: "followup" });
+        primeDir = dir;
+      }
+    }
+    const services = await createAgentSessionServices({ cwd, agentDir,
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        extensionFactories: [pi => {
+          scope.kernel = createActorExtensionRuntime({ ...pi, sendMessage(message, options) {
+            assert.equal(options?.deliverAs, "steer", "fixture transports only the isolated urgent checkpoint");
+            scope.urgent.push(message);
+          } }, root);
+          pi.on("session_start", async (event, ctx) => {
+            scope.ctx = ctx; scope.reason = event.reason;
+            const started = scope.kernel.onSessionStart(ctx, event);
+            assert.equal(scope.kernel.getDirectRunLauncher(ctx), undefined);
+            assert.deepEqual(scope.kernel.readDirectRunInventory(ctx), unavailableInventory);
+            await started;
+          });
+          pi.on("session_shutdown", (event, ctx) => scope.kernel.onSessionShutdown(event.reason, ctx));
+        }] } });
+    const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, noTools: "all" });
+    created.session.prompt = async () => assert.fail("No model requests in a placement-only lifecycle fixture");
+    return { ...created, services, diagnostics: services.diagnostics };
+  };
+  const sdk = await createAgentSessionRuntime(factory, { cwd: agentDir, agentDir,
+    sessionManager: SessionManager.create(agentDir, join(agentDir, "flat-placement-sessions")) });
+  const bind = async (session: typeof sdk.session) => { await session.bindExtensions({ onError: error => errors.push(error.error) }); };
+  sdk.setRebindSession(bind);
+  const watchCapture = captureFixtureDirectoryWatches(t, root), nativeWatches = watchCapture.watches;
+  try {
+    const owner = sdk.session.sessionManager.getSessionId(), legacy = claimRunStateDirectory(join(getRunStateRoot(), owner, "keep-at-startup"), "keep-at-startup");
+    const partialStartupDir = directRunSessionPaths(root, owner)!.directory;
+    await mkdir(partialStartupDir); // An occupied partial scope must not bootstrap or fall back to legacy.
+    const oldMetadata = JSON.stringify({ ownerId: owner, run: "keep-at-startup", run_instance_id: "legacy", state_dir: legacy, pid: 2_000_000_000 });
+    await writeFile(join(legacy, "run.json"), oldMetadata);
+    await writeFile(join(legacy, "result.json"), '{"code":0,"run_instance_id":"legacy"}');
+    fs.utimesSync(legacy, new Date(0), new Date(0));
+    const reviewSlots = [["draft-sleep", "launched"], ["tool-review", "lineage_pending"]].map(([slot, phase]) => ({
+      directory: join(extensionTempDir, slot), text: JSON.stringify({ phase, fixture: "old review must stay untouched" }),
+    }));
+    for (const { directory, text } of reviewSlots) {
+      await mkdir(directory);
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      await writeFile(join(directory, "state.json"), text);
+      fs.utimesSync(directory, new Date(0), new Date(0));
+    }
+    const legacyOpens: string[] = [];
+    // Session start also ages out finished Runs of other sessions in the flat root, and their emptied directory.
+    const expiredSession = directRunSessionPaths(root, "expired-owner")!.directory;
+    const expiredRun = claimRunStateDirectory(join(expiredSession, "old-0"), "old-0");
+    await writeFile(join(expiredRun, "run.json"), JSON.stringify({ ownerId: "expired-owner", run: "old-0", run_instance_id: "old", state_dir: expiredRun, pid: 0 }));
+    for (const entry of fs.readdirSync(expiredRun)) fs.utimesSync(join(expiredRun, entry), new Date(0), new Date(0));
+    fs.utimesSync(expiredRun, new Date(0), new Date(0));
+    const startupOpen = fs.openSync, startupKill = process.kill;
+    let primeReads = 0;
+    fs.openSync = ((path, ...args) => {
+      if (String(path).startsWith(`${legacy}${sep}`)) legacyOpens.push(String(path));
+      if (primeDir && String(path) === join(primeDir, "trace.jsonl")) primeReads++;
+      return Reflect.apply(startupOpen, fs, [path, ...args]);
+    }) as typeof fs.openSync;
+    process.kill = (pid, signal) => {
+      if (pid === 2_000_000_000 && signal === 0) throw Object.assign(new Error("controlled absence"), { code: "ESRCH" });
+      return startupKill(pid, signal);
+    };
+    syncBuiltinESMExports();
+    try {
+      await bind(sdk.session);
+      const startup = scopes.at(-1);
+      assert.equal(startup.reason, "startup");
+      assert.equal(fs.existsSync(expiredSession), false);
+      assert.equal(startup.kernel.getDirectRunLauncher(startup.ctx), undefined);
+      assert.deepEqual(startup.kernel.readDirectRunInventory(startup.ctx), unavailableInventory);
+      assert.deepEqual(fs.readdirSync(partialStartupDir), []);
+      for (const { directory, text } of reviewSlots) assert.equal(await readFile(join(directory, "state.json"), "utf8"), text);
+      assert.equal((await sdk.newSession()).cancelled, false);
+    } finally { fs.openSync = startupOpen; process.kill = startupKill; syncBuiltinESMExports(); }
+    assert.equal(await readFile(join(legacy, "run.json"), "utf8"), oldMetadata, "Startup must not retire an old owned Run by age");
+    assert.deepEqual(legacyOpens, [], "Neither startup nor outgoing teardown may adopt legacy paths");
+    await rm(legacy, { recursive: true, force: true }); // Controlled workload-free record, not a real PID.
+    const fresh = scopes.at(-1), ownerId = sdk.session.sessionManager.getSessionId(), manager = fresh.ctx.sessionManager;
+    assert.equal(fresh.reason, "new");
+    const freshLaunch = fresh.kernel.getDirectRunLauncher({ ...fresh.ctx, sessionManager: manager });
+    assert.equal(typeof freshLaunch, "function");
+    const copied = { ...fresh.ctx, sessionManager: { getSessionId: () => ownerId } };
+    assert.equal(fresh.kernel.getDirectRunLauncher(copied), undefined);
+    const paths = directRunSessionPaths(root, ownerId)!;
+    assert.equal(primeReads, 1, "SDK admission primes the existing exact-owner Trace before any reservation");
+    assert.deepEqual(nativeWatches.map(watch => watch.path), [paths.directory, primeDir]);
+    assert.deepEqual(fresh.urgent, []);
+    await rm(primeDir!, { recursive: true, force: true }); // Controlled no-process terminal fixture only.
+    const navigationContext = { ...fresh.ctx, sessionManager: manager };
+    assert.deepEqual(fresh.kernel.readDirectRunInventory(navigationContext), { state: "available", coverage: "observed", runs: [] });
+    assert.deepEqual(fs.readdirSync(paths.directory).sort(), [".delivery.json", ".names.json"]);
+    const bytes = await readFile(paths.ledgerPath);
+    const completed = join(paths.directory, "completed-0");
+    claimRunStateDirectory(completed, "completed-0");
+    await writeFlatTerminalRun(ownerId, "completed-0", "completed-sdk-generation", completed);
+    assert.equal(fresh.kernel.readDirectRunEvidence(navigationContext, "completed-0", { view: "recipe" })?.identity.run, "completed-0");
+    assert.equal(fresh.kernel.readDirectRunEvidence(copied, "completed-0", { view: "recipe" }), undefined);
+    assert.equal(fresh.kernel.readDirectRunEvidence(copied, "completed-0", { view: "control" }), undefined);
+    assert.deepEqual(fresh.kernel.readDirectRunEvidence(navigationContext, "completed-0", { view: "control" })?.journal,
+      { state: "absent", bytes: null, retained: 0, partial: false });
+    assert.deepEqual(fresh.kernel.readDirectRunInventory(navigationContext, "done"), { state: "available", coverage: "observed",
+      runs: [{ run: "completed-0", state_dir: completed, ownerId, run_instance_id: "completed-sdk-generation", status: "done" }] });
+    const busy = { ...fresh.ctx, sessionManager: manager, isIdle: () => false, hasPendingMessages: () => false };
+    const seedJournal = await readFile(paths.deliveryPath);
+    await rm(paths.deliveryPath);
+    assert.equal(fresh.kernel.onTurnEnd(completedBoundary(), busy), undefined, "missing journal never bootstraps or adopts legacy state");
+    assert.equal(fs.existsSync(paths.deliveryPath), false);
+    await writeFile(paths.deliveryPath, seedJournal);
+    const checkpoint = appendRunTraceEvent(completed, { kind: "checkpoint.sdk", summary: "Actual SDK lifetime, controlled transport", attention: "steer" });
+    assert.equal(fresh.kernel.readDirectRunEvidence(copied, "completed-0", { view: "trace", source: "runtime" }), undefined);
+    const checkedTrace = fresh.kernel.readDirectRunEvidence(navigationContext, "completed-0", { view: "trace", source: "runtime", limit: 1 });
+    assert.equal(checkedTrace?.state, "observed");
+    assert.deepEqual(checkedTrace.items.map((item: { id: string }) => item.id), [checkpoint.id]);
+    assert.equal(fresh.urgent.length, 0, "A checked Trace read does not dispatch attention");
+    assert.equal(fresh.kernel.onTurnEnd(completedBoundary(), busy), undefined);
+    assert.equal(fresh.urgent.length, 1);
+    const capturedSteer = observeDirectRunDeliveryJournal(root, ownerId).journal.steers[0]!;
+    assert.equal(capturedSteer.event_id, checkpoint.id);
+    assert.equal(capturedSteer.phase, "queued");
+    fresh.kernel.onContext(fresh.urgent, busy);
+    assert.equal(observeDirectRunDeliveryJournal(root, ownerId).journal.steers.length, 0);
+    assert.ok(readTraceTail(completed).some(event => event.kind === "delivery.steer_presented" &&
+      (event.data as Record<string, unknown>).steer_id === capturedSteer.steer_id));
+    const draft = fresh.kernel.onTurnEnd(completedBoundary(), busy)?.entries?.at(-1);
+    assert.ok(draft);
+    const directBatch = observeDirectRunDeliveryJournal(root, ownerId).journal.completion_batch!;
+    assert.equal(directBatch.phase, "pending");
+    assert.equal(directBatch.members[0]?.run_instance_id, "completed-sdk-generation");
+    assert.equal(fs.existsSync(join(completed, "terminal-handled.json")), false);
+    fresh.kernel.onContext([draft], busy);
+    assert.ok(observeDirectRunDeliveryJournal(root, ownerId).journal.receipts.some(receipt => receipt.kind === "completion_batch" && receipt.delivery_id === directBatch.batch_id));
+    assert.equal(JSON.parse(await readFile(join(completed, "terminal-handled.json"), "utf8")).run_instance_id, "completed-sdk-generation");
+    await rm(completed, { recursive: true, force: true }); // Controlled no-process terminal records only.
+    const retainedDir = join(paths.directory, "completed-1");
+    claimRunStateDirectory(retainedDir, "completed-1");
+    await writeFlatTerminalRun(ownerId, "completed-1", "retained-pending-generation", retainedDir);
+    const retained = fresh.kernel.onTurnEnd(completedBoundary(), busy)?.entries?.at(-1);
+    assert.ok(retained);
+    const retainedBatch = observeDirectRunDeliveryJournal(root, ownerId).journal.completion_batch!;
+    assert.equal(retainedBatch.members[0]?.run_instance_id, "retained-pending-generation");
+    const directPendingBytes = await readFile(paths.deliveryPath);
+    const planted = join(paths.directory, "foreign-0"), controlled = join(paths.directory, "review-0");
+    for (const [run, state_dir, owner] of [["review-0", controlled, ownerId], ["foreign-0", planted, `${ownerId}-other`]]) {
+      claimRunStateDirectory(state_dir, run);
+      // Controlled live PID without a Run fingerprint must never be signalled.
+      await writeFile(join(state_dir, "run.json"), JSON.stringify({ run, state_dir, ownerId: owner, run_instance_id: `generation-${run}`, pid: process.pid }));
+    }
+    sdk.session.sessionManager.appendMessage({ role: "user", content: "Controlled session marker", timestamp: Date.now() });
+    const file = sdk.session.sessionManager.getSessionFile()!;
+    const kill = process.kill;
+    const reached: number[] = [];
+    try {
+      process.kill = ((pid, signal) => {
+        assert.equal(signal, 0, "controlled teardown must not signal an unproven process");
+        reached.push(pid);
+        return kill(pid, signal);
+      }) as typeof process.kill;
+      assert.equal((await sdk.newSession()).cancelled, false);
+    } finally { process.kill = kill; }
+    let closeTimeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([Promise.all(nativeWatches.map(watch => watch.closed)), new Promise((_, reject) => {
+        closeTimeout = setTimeout(() => reject(new Error("Actual admitted watcher closure was not observed")), 2_000);
+      })]);
+    } finally { if (closeTimeout) clearTimeout(closeTimeout); }
+    assert.ok(reached.includes(process.pid), "the canonical liveness path was reached");
+    const attempt = readTraceTail(controlled).filter(event => event.kind === "run.parent_teardown");
+    assert.equal(attempt.length, 1);
+    const evidence = attempt[0]!.data as Record<string, unknown>;
+    assert.equal(evidence.run_instance_id, "generation-review-0");
+    assert.equal(evidence.outcome, "failed");
+    assert.match(String(evidence.reason), /unsupported proof/);
+    assert.equal(fs.existsSync(join(planted, "trace.jsonl")), false);
+    assert.equal(fs.existsSync(join(controlled, "terminal-handled.json")), false);
+    const replacement = scopes.at(-1);
+    assert.throws(() => freshLaunch({ template: "never-run" }), /session is unavailable or changed/);
+    assert.equal(replacement.kernel.getDirectRunLauncher(fresh.ctx), undefined);
+    assert.deepEqual(fresh.kernel.readDirectRunInventory(navigationContext), unavailableInventory);
+    assert.deepEqual(replacement.kernel.readDirectRunInventory(fresh.ctx), unavailableInventory);
+    const nextOwner = sdk.session.sessionManager.getSessionId(), nextSeed = planDirectRunSessionSeed(root, nextOwner)!;
+    assert.equal(replacement.reason, "new");
+    assert.equal(replacement.kernel.getDirectRunLauncher(replacement.ctx), undefined);
+    assert.equal(replacement.kernel.getDirectRunInspector(replacement.ctx), undefined);
+    assert.deepEqual(fs.readdirSync(nextSeed.directory), [".names.json"]);
+    for (const { path, text } of nextSeed.files.slice(1)) await writeFile(path, text);
+    assert.equal(replacement.kernel.getDirectRunLauncher(replacement.ctx), undefined, "Late support cannot admit this same manager");
+    assert.deepEqual(replacement.kernel.readDirectRunInventory(replacement.ctx), unavailableInventory);
+    assert.equal((await sdk.switchSession(file)).cancelled, false);
+    for (const { path, text } of nextSeed.files) assert.equal(await readFile(path, "utf8"), text);
+    const resumed = scopes.at(-1);
+    assert.equal(resumed.reason, "resume");
+    assert.equal(sdk.session.sessionManager.getSessionId(), ownerId);
+    assert.notEqual(resumed.ctx.sessionManager, manager);
+    const resumedInspector = resumed.kernel.getDirectRunInspector(resumed.ctx);
+    const resumedLaunch = resumed.kernel.getDirectRunLauncher(resumed.ctx);
+    assert.ok(resumedInspector?.isCurrent() && resumedLaunch);
+    assert.equal(resumed.kernel.getDirectRunInspector({ ...resumed.ctx, sessionManager: manager }), undefined);
+    const resumedList = resumedInspector.observeList();
+    const retainedItem = resumedList.items.find((item: any) => item.runInstanceId === "retained-pending-generation");
+    assert.ok(retainedItem);
+    const retainedRecipe = resumed.kernel.readDirectRunEvidence(resumed.ctx, "completed-1", { view: "recipe" });
+    assert.equal(retainedRecipe?.identity.run, "completed-1");
+    assert.deepEqual(retainedRecipe, resumedList.readRecipe(retainedItem));
+    assert.equal(resumed.kernel.readDirectRunEvidence(fresh.ctx, "completed-1", { view: "recipe" }), undefined);
+    assert.equal(resumed.kernel.readDirectRunEvidence(fresh.ctx, "completed-1", { view: "control" }), undefined);
+    assert.equal(resumed.kernel.readDirectRunEvidence(resumed.ctx, "completed-1", { view: "control" })?.scope, "recorded_control");
+    assert.deepEqual(fresh.kernel.readDirectRunInventory(fresh.ctx), unavailableInventory);
+    assert.deepEqual(resumed.kernel.readDirectRunInventory(fresh.ctx), unavailableInventory);
+    assert.deepEqual(resumed.kernel.readDirectRunInventory(resumed.ctx, "done"), { state: "available", coverage: "observed",
+      runs: [{ run: "completed-1", state_dir: retainedDir, ownerId, run_instance_id: "retained-pending-generation", status: "done" }] });
+    assert.deepEqual(await readFile(paths.ledgerPath), bytes);
+    fresh.kernel.onContext([retained], busy);
+    resumed.kernel.onContext([], resumed.ctx);
+    assert.deepEqual(await readFile(paths.deliveryPath), directPendingBytes, "Admission, old context and a missing envelope never reset or ACK a packet");
+    assert.equal(fs.existsSync(join(retainedDir, "terminal-handled.json")), false);
+    resumed.kernel.onContext([retained], resumed.ctx); // Controlled exact model-context input, not transcript reconstruction.
+    const resumedJournal = observeDirectRunDeliveryJournal(root, ownerId).journal;
+    assert.equal(resumedJournal.completion_batch, undefined);
+    assert.ok(resumedJournal.receipts.some(receipt => receipt.delivery_id === retainedBatch.batch_id));
+    assert.equal(JSON.parse(await readFile(join(retainedDir, "terminal-handled.json"), "utf8")).run_instance_id, "retained-pending-generation");
+    const support = await Promise.all([paths.ledgerPath, paths.deliveryPath].map(async path => [path, await readFile(path)] as const));
+    await watchCapture.moveFrame(paths.directory, `${paths.directory}-retired`);
+    await mkdir(paths.directory);
+    for (const [path, content] of support) await writeFile(path, content);
+    assert.equal(resumedInspector.isCurrent(), false);
+    assert.deepEqual(resumed.kernel.readDirectRunInventory(resumed.ctx), unavailableInventory);
+    assert.equal(resumed.kernel.readDirectRunEvidence(resumed.ctx, "completed-1", { view: "recipe" }), undefined);
+    assert.throws(() => resumedLaunch({ template: "never-run", singleton: true }), /session is unavailable or changed/);
+    const substituted = join(paths.directory, "review-0");
+    claimRunStateDirectory(substituted, "review-0");
+    await writeFile(join(substituted, "run.json"), JSON.stringify({ run: "review-0", state_dir: substituted,
+      ownerId, run_instance_id: "same-session-substitution", pid: process.pid }));
+    const fileBeforeFork = await readFile(file), forkPoint = sdk.session.sessionManager.getLeafId()!;
+    assert.equal((await sdk.fork(forkPoint)).cancelled, false);
+    const forked = scopes.at(-1), forkOwner = sdk.session.sessionManager.getSessionId();
+    assert.equal(forked.reason, "fork");
+    assert.notEqual(forkOwner, ownerId);
+    assert.deepEqual(forked.kernel.getDirectRunInspector(forked.ctx)?.observeList().items, []);
+    assert.equal(typeof forked.kernel.getDirectRunLauncher(forked.ctx), "function");
+    assert.deepEqual(JSON.parse(await readFile(directRunSessionPaths(root, forkOwner)!.ledgerPath, "utf8")).names, {});
+    assert.equal(fs.existsSync(join(substituted, "trace.jsonl")), false);
+    assert.deepEqual(await readFile(file), fileBeforeFork);
+    for (const [path, content] of support) assert.deepEqual(await readFile(path), content);
+    await witnessMixedFlatRows(t, root, forkOwner, forked);
+    assert.deepEqual(errors, []);
+  } finally {
+    try { await sdk.dispose(); }
+    finally { watchCapture.restore(); }
+  }
+  await watchCapture.awaitClose(nativeWatches);
+});
+
+async function witnessMixedFlatRows(t: import("node:test").TestContext, root: string, ownerId: string,
+  scope: { kernel: ReturnType<typeof createActorExtensionRuntime>; ctx: any }) {
+  const { kernel, ctx } = scope, paths = directRunSessionPaths(root, ownerId)!;
+  const launch = kernel.getDirectRunLauncher(ctx);
+  assert.ok(launch);
+  const script = join(root, "emit.cjs"), ready = join(root, "emitter-ready"), gate = join(root, "emitter-go");
+  const text = "# Genuine output 🌍\r\n" + "следующая строка 🌱\r\n".repeat(400) + "COMPLETE_SOURCE_TAIL";
+  await writeFile(script, `const fs=require('node:fs'), [ready,gate]=process.argv.slice(2);
+const next=ready+'.'+process.pid; fs.writeFileSync(next,String(process.pid)); fs.renameSync(next,ready);
+const timer=setInterval(()=>{if(fs.existsSync(gate)){clearInterval(timer);clearTimeout(deadline);process.stdout.write(${JSON.stringify(text)});}},10);
+const deadline=setTimeout(()=>{clearInterval(timer);process.exitCode=97;},20000);`);
+  // Hold the existing SDK lifetime at a controlled busy boundary; no model or default public route.
+  const originalIdle = ctx.isIdle;
+  ctx.isIdle = () => false;
+  retainNativeFixtureState = true;
+  try {
+    const capture = captureFixtureBirths(t);
+    let meta;
+    try { meta = launch({ run_id: "first", template: "{node} {script} {ready} {gate}", values: { node: process.execPath, script, ready, gate } }); }
+    finally { capture.restore(); }
+    const birth = bindFixtureBirth(capture.births, meta.pid);
+    assert.equal(capture.births.length, 1);
+    assert.equal(meta.state_dir, join(paths.directory, "first"));
+    assert.equal(meta.ownerId, ownerId);
+    for (let i = 0; i < 500 && !fs.existsSync(ready) && !birth.close; i++) await delay(20);
+    const workloadPid = Number(await readFile(ready, "utf8"));
+    assert.ok(Number.isSafeInteger(workloadPid) && workloadPid > 0 && workloadPid !== birth.pid);
+    assert.equal(readProcessLiveness(workloadPid), "alive", "the original fixture workload waits at its own gate");
+    await writeFile(gate, "go", { flag: "wx" });
+    const resultPath = join(meta.state_dir, "result.json");
+    await joinFixtureRunners([{ birth, path: resultPath }]);
+    assert.equal(readProcessLiveness(workloadPid), "dead");
+    const accepted = JSON.parse(await readFile(resultPath, "utf8"));
+    assert.equal(accepted.run_instance_id, meta.run_instance_id);
+    assert.equal(accepted.terminal_acceptance, "natural");
+    const primary = accepted.output;
+    assert.ok(primary);
+    assert.equal(primary.source.run_instance_id, meta.run_instance_id);
+    assert.equal(primary.source.path, join(meta.state_dir, "stdout.txt"));
+    assert.equal(await readFile(primary.source.path, "utf8"), text);
+    assert.equal(primary.source.sha256, createHash("sha256").update(text).digest("hex"));
+    const expected = new Map([[meta.run, meta.run_instance_id]]);
+    let companionBound = 0;
+    for (let i = 0; i < 64; i++) {
+      const run = `r${i}`, generation = `g${i}`, dir = join(paths.directory, run);
+      claimRunStateDirectory(dir, run);
+      // Timestamp order is fixture data, independent of the observed producer/runner lifetime.
+      await writeFlatTerminalRun(ownerId, run, generation, dir, ownerId, new Date(Date.parse(accepted.completedAt) + i + 1).toISOString());
+      expected.set(run, generation);
+      companionBound += flatCompanionRowBound(run, dir);
+    }
+    const busy = { ...ctx, hasPendingMessages: () => false };
+    const propose = () => kernel.onTurnEnd(completedBoundary(), busy)?.entries?.at(-1);
+    const entry = propose();
+    assert.ok(entry?.type === "custom_message" && typeof entry.content === "string");
+    const batch = observeDirectRunDeliveryJournal(root, ownerId).journal.completion_batch!;
+    const source = batch.inventory_source!;
+    assert.equal(source.path, join(paths.directory, ".inventories", `inventory-${source.sha256}.json`));
+    const bytes = await readFile(source.path);
+    assert.equal(bytes.length, source.bytes_total);
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), source.sha256);
+    const { members } = JSON.parse(bytes.toString("utf8"));
+    assert.equal(members.length, 65);
+    assert.deepEqual(new Map(members.map((row: any) => [row.run, row.run_instance_id])), expected);
+    assert.deepEqual(members[0].primary_text.output.source, primary.source);
+    assert.ok(members.slice(1).every((row: any) => row.status === "done" && !row.primary_text && !row.result_diagnostics));
+    const headers = freshCoreHeaders(entry.content), first = headers[0];
+    assert.equal(headers.length, 64);
+    assert.deepEqual(headers.map(row => row.run), members.slice(0, 64).map((row: any) => row.run));
+    assert.equal(first.run, meta.run);
+    assert.equal(first.kind, undefined);
+    assert.equal(first._completion.service.omitted_results, 1);
+    assert.equal(first._completion.service.result_inventory.path, `inventory-${source.sha256}.json`);
+    const bodyStart = entry.content.indexOf("\n---\n", 4) + 5;
+    const [{ body }, ...markers] = first._completion.parts;
+    const prefix = entry.content.slice(bodyStart, bodyStart + body);
+    const limit = Math.floor(Limits.RUN_COMPLETION_MODEL_MAX_BYTES / 64);
+    assert.ok(prefix && text.startsWith(prefix) && prefix.length < text.length && prefix.isWellFormed());
+    assert.ok(!(prefix.endsWith("\r") && text[prefix.length] === "\n"));
+    assert.ok(Buffer.byteLength(prefix) <= limit);
+    const line = prefix.split("\n").length;
+    const locator = first.files.flatMap((group: any) => group.entries.map((item: any) => [group.root, item]))
+      .find(([, item]: any) => item.continue_from_line !== undefined);
+    assert.equal(join(locator[0], locator[1].path), primary.source.path);
+    assert.equal(locator[1].continue_from_line, line);
+    const cut = `\n[Read from line ${line}]`;
+    assert.equal(markers.reduce((sum: number, row: { marker: number }) => sum + row.marker, 0), cut.length);
+    assert.equal(entry.content.slice(bodyStart + body, bodyStart + body + cut.length), cut);
+    // Full actual service/primary header and bytes, all companion row variants (including
+    // the omitted row), plus another worst-case primary share/cut and decimal metadata.
+    const maximumLine = text.split("\n").length;
+    const extraPrimary = limit + Buffer.byteLength(`\n[Read from line ${maximumLine}]\n    continue_from_line: ${maximumLine}\n    - body: ${limit}\n    - marker: 1\n    - marker: ${cut.length}\n`);
+    const upperBound = Buffer.byteLength(entry.content) + companionBound + extraPrimary;
+    assert.ok(upperBound < Limits.RUN_COMPLETION_MODEL_MAX_BYTES, `${upperBound} bytes including row 65`);
+    const replay = propose();
+    assert.ok(replay?.type === "custom_message");
+    assert.equal(replay.content, entry.content);
+    kernel.onContext([entry], busy);
+    const journal = observeDirectRunDeliveryJournal(root, ownerId).journal;
+    assert.equal(journal.completion_batch, undefined);
+    assert.ok(journal.receipts.some(row => row.delivery_id === batch.batch_id));
+    requireFreshFixtureAbsence(birth);
+    assert.equal(readProcessLiveness(workloadPid), "dead", "observed workload ESRCH is not whole-scope proof");
+    settledMixedBirths = { runner: birth, workloadPid };
+    retainNativeFixtureState = false;
+    t.diagnostic(`mixed flat SDK: 1 real producer + 64 synthetic companions, ${Buffer.byteLength(entry.content)} bytes (bound ${upperBound})`);
+  } catch (error) {
+    t.diagnostic(`Mixed flat SDK fixture state retained: ${root}`);
+    throw error;
+  } finally { ctx.isIdle = originalIdle; }
+}
+
+test("Terminal activity animates only observed running Runs independently of delivery", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] });
+  const ownerId = "terminal-activity", flat = await flatSession(ownerId), harness = runtimeHarness();
+  const active = staleContext(ownerId);
+  active.context.mode = "tui"; active.context.hasUI = true; active.context.isIdle = () => false;
+  const statuses: Array<[string, string | undefined]> = [];
+  const painted: string[] = [];
+  active.context.ui.theme.fg = (color: string, text: string) => {
+    assert.equal(color, "dim", "Use the same semantic color as the Pi footer");
+    painted.push(text);
+    return `dim(${text})`;
+  };
+  active.context.ui.setStatus = (key: string, text?: string) => {
+    if (text !== undefined) assert.equal(text, `dim(${painted.at(-1)})`);
+    statuses.push([key, text]);
+  };
+  const shown = () => statuses.at(-1)?.[1]?.replace(/^dim\((.*)\)$/u, "$1");
+  let current = false;
+  const processIdentity = readProcessIdentity(process.pid);
+  assert.ok(processIdentity, "Use the current fixture process identity without launching or signalling a Run");
+  const seed = async (run: string, extra: Record<string, unknown> = {}, owner = ownerId) => {
+    const dir = claimRunStateDirectory(join(directRunSessionPaths(flat.root, owner)!.directory, run), run);
+    await writeFile(join(dir, "run.json"), JSON.stringify({ run, ownerId: owner, delivery_owner_id: owner,
+      run_instance_id: `generation-${run}`, state_dir: dir, pid: process.pid, process_identity: processIdentity, ...extra }));
+  };
+  await seed("one");
+  await seed("unproven", { process_identity: undefined });
+  await seed("ancestral", { delivery_parent: {} });
+  await seed("foreign", {}, "foreign-activity");
+  await flat.terminal("done", "already-done");
+  harness.setActiveContext(active.context);
+  try {
+    harness.runtime.start(active.context, ownerId, { root: flat.root, isCurrent: () => current });
+    assert.deepEqual(statuses, [], "No indicator before physical admission is ready");
+    current = true;
+    harness.runtime.primeDirectAttention(active.context);
+    assert.deepEqual(statuses, [["zz-pi-actors-runs", "dim(▶)"]]);
+    const forbid = () => assert.fail("Animation must not scan storage or probe processes");
+    const scan = t.mock.method(fs, "readdirSync", forbid);
+    const open = t.mock.method(fs, "openSync", forbid);
+    const kill = t.mock.method(process, "kill", forbid);
+    syncBuiltinESMExports();
+    try { t.mock.timers.tick(1_000); }
+    finally { scan.mock.restore(); open.mock.restore(); kill.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(shown(), "▷");
+    assert.equal(scan.mock.callCount() + open.mock.callCount() + kill.mock.callCount(), 0);
+
+    // A missing delivery journal may block sends, but cannot suppress the observed activity display.
+    await rm(flat.paths.deliveryPath);
+    await seed("service", { singleton: true });
+    harness.reconciliationInput().reconcile();
+    assert.equal(shown(), "▶ ▷");
+    t.mock.timers.tick(1_000);
+    assert.equal(shown(), "▷ ▶");
+    await flat.terminal("one", "generation-one");
+    harness.reconciliationInput().reconcile();
+    assert.equal(shown(), "▶");
+    await flat.terminal("service", "generation-service");
+    harness.reconciliationInput().reconcile();
+    assert.equal(shown(), undefined);
+    let writes = statuses.length;
+    t.mock.timers.tick(2_000);
+    assert.equal(statuses.length, writes, "No timer redraw once the last actor is gone");
+
+    await seed("next");
+    harness.reconciliationInput().reconcile();
+    assert.equal(shown(), "▶");
+    current = false;
+    t.mock.timers.tick(1_000);
+    assert.equal(shown(), undefined);
+    writes = statuses.length;
+    t.mock.timers.tick(2_000);
+    assert.equal(statuses.length, writes, "An invalidated frame has no more paints");
+    assert.equal(harness.sendAttempts(), 0);
+    assert.equal(harness.callbackErrors(), 0);
+    assert.deepEqual(painted, ["▶", "▷", "▶ ▷", "▷ ▶", "▶", "▶"], "Style each frame, never a cleared status");
+  } finally { harness.runtime.close(); }
+});
+
+test("Terminal activity setter failure cannot disable completion", async () => {
+  const ownerId = "terminal-activity-fault", flat = await flatSession(ownerId), harness = runtimeHarness();
+  const active = staleContext(ownerId);
+  active.context.mode = "tui"; active.context.hasUI = true; active.context.isIdle = () => false;
+  let attempts = 0;
+  active.context.ui.setStatus = () => { attempts++; throw Error("controlled status failure"); };
+  const run = "live", dir = claimRunStateDirectory(flat.directory(run), run);
+  const processIdentity = readProcessIdentity(process.pid);
+  assert.ok(processIdentity);
+  await writeFile(join(dir, "run.json"), JSON.stringify({ run, ownerId, delivery_owner_id: ownerId,
+    run_instance_id: "generation-live", state_dir: dir, pid: process.pid, process_identity: processIdentity }));
+  try {
+    flat.start(harness, active.context);
+    assert.ok(attempts > 0);
+    assert.equal(harness.callbackErrors(), 0);
+    await flat.terminal("done", "generation-done");
+    const completion = harness.runtime.onTurnEnd(completedBoundary(), active.context);
+    assert.equal(completion?.continue, true);
+    assert.equal(harness.sendAttempts(), 0);
+  } finally { harness.runtime.close(); }
+});
+
+test("Headless JSON/print/RPC observation never requires a terminal theme or disables mandatory completions", async () => {
   for (const mode of ["json", "print", "rpc"]) {
-    const ownerId = `headless-${mode}`; const run = `${ownerId}-work`;
+    const ownerId = `headless-${mode}`, flat = await flatSession(ownerId);
     const active = staleContext(ownerId); active.context.mode = mode; active.context.hasUI = mode === "rpc";
     active.context.isIdle = () => false; active.context.hasPendingMessages = () => false;
     let themeReads = 0;
     Object.defineProperty(active.context.ui, "theme", { get() { themeReads++; throw Error("Theme not initialized"); } });
-    const dir = await writeTerminalRun(ownerId, run, `generation-${mode}`);
-    const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf8"));
-    await writeFile(join(dir, "run.json"), JSON.stringify({ ...meta, pid: process.pid })); await rm(join(dir, "result.json"));
-    const harness = runtimeHarness(); harness.setActiveContext(active.context);
+    const harness = runtimeHarness();
     try {
-      harness.runtime.start(active.context, ownerId);
-      assert.equal(active.statusCalls(), 1); assert.equal(themeReads, 0); assert.equal(harness.callbackErrors(), 0);
-      t.mock.timers.tick(30_000);
-      assert.equal(active.statusCalls(), 1, `${mode} has no animation ticks`);
+      flat.start(harness, active.context);
       harness.reconciliationInput().reconcile();
-      assert.equal(active.statusCalls(), 2, `${mode} still reconciles`);
       harness.watcherOnChange()!();
       await delay(20);
-      assert.equal(active.statusCalls(), 3, `${mode} still watches`);
-      await writeTerminalRun(ownerId, run, `generation-${mode}`);
+      await flat.terminal("headless-work", `generation-${mode}`);
       const result = harness.runtime.onTurnEnd(completedBoundary(), active.context);
       assert.equal(result?.continue, true); assert.equal(harness.sendAttempts(), 0); assert.equal(harness.callbackErrors(), 0);
+      assert.equal(themeReads, 0); assert.equal(active.statusCalls(), 0);
     } finally { harness.runtime.close(); }
   }
-  t.mock.timers.reset();
 });
 
-test("stale animation ticks stop the Run UI runtime without escaping", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  const stale = staleContext();
-  stale.context.mode = "tui";
-  const harness = runtimeHarness({ animationIntervalMs: 5 });
-  harness.setActiveContext(stale.context);
-  harness.runtime.start(stale.context, "session-a");
-  assert.equal(stale.statusCalls(), 1);
-
-  const reads: string[] = [];
-  const hooks = ["readFileSync", "readdirSync", "statSync", "lstatSync", "existsSync"].map(key => {
-    const original = (fs as any)[key];
-    return t.mock.method(fs as any, key, (...args: any[]) => { reads.push(key); return original(...args); });
-  });
-  const kill = process.kill;
-  hooks.push(t.mock.method(process, "kill", (...args: Parameters<typeof process.kill>) => { reads.push("kill"); return kill(...args); }));
-  syncBuiltinESMExports();
+test("stale delayed watcher updates and retired reconciliation callbacks fail closed", async () => {
+  const ownerId = "stale-callbacks", flat = await flatSession(ownerId);
+  const watched = staleContext(ownerId), harness = runtimeHarness({ notificationDelayMs: 5 });
   try {
-    t.mock.timers.tick(15);
-    assert.equal(stale.statusCalls(), 4);
-    assert.deepEqual(reads, [], "animation must not observe discovery, status or native ports");
-    stale.makeStale();
-    t.mock.timers.tick(5);
-    assert.equal(stale.statusCalls(), 4);
+    flat.start(harness, watched.context);
+    await flat.terminal("stale-work", "generation-stale");
+    harness.watcherOnChange()!();
+    watched.makeStale();
+    await delay(20);
+    assert.equal(harness.sendAttempts(), 0);
+    assert.equal(flat.journal().completion_batch, undefined);
+
+    const closes = harness.watcherCloseCalls();
+    assert.doesNotThrow(() => harness.reconciliationInput().onError(new Error("reconciliation failed")));
+    assert.ok(harness.watcherCloseCalls() > closes);
     assert.equal(harness.callbackErrors(), 1);
-    t.mock.timers.tick(20);
-    assert.equal(harness.callbackErrors(), 1);
-    assert.equal(harness.watcherCloseCalls() >= 2, true);
-    for (const hook of hooks) hook.mock.restore();
-    syncBuiltinESMExports();
-    const replacement = staleContext("replacement-animation");
-    replacement.context.mode = "tui";
-    harness.setActiveContext(replacement.context);
-    harness.runtime.start(replacement.context, "replacement-animation");
-    t.mock.timers.tick(5);
-    assert.equal(replacement.statusCalls(), 2);
-    const retiredWatcher = harness.watcherOnChange()!;
-    harness.runtime.close();
-    retiredWatcher();
-    t.mock.timers.tick(20);
-    assert.equal(replacement.statusCalls(), 2, "close revokes animation and stale watcher tickets");
-    assert.equal(harness.callbackErrors(), 1);
-    replacement.context.ui.setStatus = () => harness.runtime.close();
-    harness.runtime.start(replacement.context, "replacement-animation");
-    t.mock.timers.tick(20);
-    assert.equal(harness.callbackErrors(), 1, "reentrant startup close creates no animation");
-    const ui = replacement.context.ui;
-    ui.setStatus = () => undefined;
-    harness.runtime.start(replacement.context, "replacement-animation");
-    ui.setStatus = () => {
-      ui.setStatus = () => undefined;
-      harness.runtime.start(replacement.context, "replacement-animation");
-      throw new Error("Retired animation callback");
-    };
-    t.mock.timers.tick(5);
-    assert.equal(harness.callbackErrors(), 1, "retired callback errors cannot close a same-context replacement");
+
+    const replacement = staleContext(ownerId);
+    replacement.context.isIdle = () => false;
+    const retired = harness.reconciliationInput();
+    flat.start(harness, replacement.context);
+    retired.onError(new Error("Retired callback"));
+    assert.equal(harness.callbackErrors(), 1, "retired callback errors cannot close a replacement");
     assert.equal(harness.runtime.isCurrentSessionContext(replacement.context), true);
-  } finally {
-    harness.runtime.close();
-    for (const hook of hooks) hook.mock.restore();
-    syncBuiltinESMExports();
-    t.mock.timers.reset();
-  }
+  } finally { harness.runtime.close(); }
 });
 
-test("stale delayed watcher updates and reconciliation callbacks fail closed", async () => {
-  const watcherStale = staleContext();
-  const watcherHarness = runtimeHarness({ notificationDelayMs: 5 });
-  watcherHarness.setActiveContext(watcherStale.context);
-  watcherHarness.runtime.start(watcherStale.context, "session-a");
-  watcherHarness.watcherOnChange()!();
-  watcherStale.makeStale();
-  await delay(20);
-  assert.equal(watcherHarness.watcherCloseCalls() >= 2, true);
-
-  const reconciliationStale = staleContext();
-  const reconciliationHarness = runtimeHarness();
-  reconciliationHarness.setActiveContext(reconciliationStale.context);
-  reconciliationHarness.runtime.start(reconciliationStale.context, "session-a");
-  reconciliationStale.makeStale();
-  assert.doesNotThrow(() =>
-    reconciliationHarness.reconciliationInput().onError(
-      new Error("reconciliation failed"),
-    ),
-  );
-  assert.equal(reconciliationHarness.watcherCloseCalls() >= 2, true);
-  reconciliationHarness.runtime.close();
-});
-
-test("AX runtime callback and teardown notices preserve original faults and report paths without closure claims", () => {
-  const ownerId = "ax-runtime-notices", active = staleContext(ownerId);
-  const report = "/reports/with```ticks\nsummary.json", cause = new Error("Original callback cause");
+test("AX runtime callback and teardown notices preserve original faults and report paths without closure claims", async () => {
+  const ownerId = "ax-runtime-notices", flat = await flatSession(ownerId), active = staleContext(ownerId);
+  const cause = new Error("Original callback cause");
   const error = new Error("## Failure\r\n\r\n- next: authored · kept", { cause });
-  const harness = runtimeHarness({ teardownFailed: true, summaryPath: report }); harness.setActiveContext(active.context);
+  const harness = runtimeHarness({ teardownFailed: true });
   try {
-    harness.runtime.start(active.context, ownerId); harness.reconciliationInput().onError(error);
+    flat.start(harness, active.context); harness.reconciliationInput().onError(error);
     assert.equal(harness.callbackErrors(), 1); assert.equal(harness.callbackFailures()[0], error);
     assert.equal(error.cause, cause); assert.equal(error.message, "## Failure\r\n\r\n- next: authored · kept");
-    assert.ok(harness.watcherCloseCalls() >= 2);
+    assert.ok(harness.watcherCloseCalls() >= 1);
     const notice = active.notifications().find(item => item.message.startsWith("callback:")); assert.ok(notice);
     assert.equal(notice.level, "error");
     assert.equal(notice.message, noticeDocument({ callback: "terminal reconciliation callback", result: "failed",
       diagnostic: "## Failure\r\n\r\n- next: authored · kept" }));
     assert.doesNotMatch(notice.message, /^next:|rollback|no effects|handling: confirmed/mu);
-    harness.runtime.shutdown("quit", ownerId, active.context);
+    harness.shutdown("quit", ownerId, active.context);
     assert.deepEqual(harness.teardownInput(), { ownerId, trigger: "session_shutdown:quit" });
     const shutdown = active.notifications().find(item => item.message.startsWith("stage: \"shutdown teardown\"")); assert.ok(shutdown);
     assert.equal(shutdown.level, "warning");
     assert.equal(shutdown.message, noticeDocument({ stage: "shutdown teardown", killed: 0, failed: 1, skipped: 0,
-      discovery_failed: 0, summary: "/reports/with```ticks\nsummary.json", basis: "teardown report; not scope closure" }));
+      discovery_failed: 0, basis: "teardown report; not scope closure" }));
   } finally { harness.runtime.close(); }
   // UI reports retain complete selected diagnostics beyond either model-emitter ceiling.
   for (const diagnostic of ["long · ".repeat(12000), "\ud800"]) {
     const context = staleContext(ownerId), runtime = runtimeHarness();
     const fault = new Error(diagnostic);
-    runtime.setActiveContext(context.context);
     try {
-      runtime.runtime.start(context.context, ownerId); runtime.reconciliationInput().onError(fault);
+      flat.start(runtime, context.context); runtime.reconciliationInput().onError(fault);
       assert.equal(runtime.callbackFailures()[0], fault);
       const notice = context.notifications().find(item => item.message.startsWith("callback:")); assert.ok(notice);
       const document = parseDocument(notice.message); assert.deepEqual(document.errors, []);
@@ -1035,16 +2560,13 @@ test("AX runtime callback and teardown notices preserve original faults and repo
   }
 });
 
-test("shutdown uses captured owner identity and stale UI notification is no-throw", () => {
-  const stale = staleContext();
+test("shutdown uses captured owner identity and stale UI notification is no-throw", async () => {
+  const flat = await flatSession("session-a"), stale = staleContext();
   const harness = runtimeHarness({ teardownFailed: true });
-  harness.setActiveContext(stale.context);
-  harness.runtime.start(stale.context, "session-a");
+  flat.start(harness, stale.context);
   stale.makeStale();
 
-  assert.doesNotThrow(() =>
-    harness.runtime.shutdown("quit", "session-a", stale.context),
-  );
+  assert.doesNotThrow(() => harness.shutdown("quit", "session-a", stale.context));
   assert.deepEqual(harness.teardownInput(), {
     ownerId: "session-a",
     trigger: "session_shutdown:quit",
@@ -1052,17 +2574,19 @@ test("shutdown uses captured owner identity and stale UI notification is no-thro
   assert.doesNotThrow(() => harness.runtime.close());
 });
 
-test("Core YAML native renderer isolates bodies and literal service with bounded idempotent spacing", async () => {
+test("Card renderer isolates bodies and literal service with bounded idempotent spacing", async () => {
   const { initTheme } = await import("@earendil-works/pi-coding-agent");
-  const { encodeCompletionYamlCarrier } = await import("../lib/run-delivery.ts");
+  const {
+  encodeCompletionYamlCarrier,
+} = await import("../lib/run-delivery.ts");
   initTheme("dark", false);
   let renderer: any;
   registerRunCompletionRenderer({ registerMessageRenderer: (_type: string, value: unknown) => { renderer = value; } } as never);
-  const first = '\uFEFF## Heading\r\n\r\n```text\nreferences: BODY_REF\nrun_files: BODY_PATH\n<!-- next: body -->\n{"index":99}\n---\nOPEN😀';
+  const first = '\uFEFF## Heading\r\n\r\n```text\nfiles: BODY_REF\nfiles_status: BODY_PATH\n<!-- next: body -->\n{"index":99}\n---\nOPEN😀';
   const encoded = encodeCompletionYamlCarrier({ batchId: "TECHNICAL_BATCH", records: [
-    { metadata: { index: "?", run: "first", state: "done", references: { nested: { child: "HIDE_REF" } }, run_files: { locations: { child: "HIDE_PATH" } } }, parts: [{ body: first }, { marker: "\n" }, { marker: "[2 characters omitted]" }] },
-    { metadata: { index: 41, run: "peer", state: "failed", kind: "diagnostic" }, parts: [{ body: "## PEER_HEADING\n\n**PEER_BOLD**" }] }],
-    service: { omitted_results: 2, omitted_states: { failed: 1 }, inventory_warning: "**LITERAL_WARNING**", numbering_unavailable: "counter_unavailable", result_inventory: { path: join(extensionTempDir, "inventory.json") }, other: { keep: true } } });
+    { metadata: { index: 7, run: "first", state: "done" }, parts: [{ body: first }, { marker: "\n" }, { marker: "[2 characters omitted]" }] },
+    { metadata: { index: 41, run: "peer", state: "failed" }, parts: [{ body: "## PEER_HEADING\n\n**PEER_BOLD**" }] }],
+    service: { header_layout: "rooted_files_v4", omitted_results: 2, omitted_states: { failed: 1 }, inventory_warning: "**LITERAL_WARNING**", result_inventory: { path: join(extensionTempDir, "inventory.json") }, other: { keep: true } } });
   assert.equal(encoded.state, "available"); if (encoded.state !== "available") return;
   const message = { content: encoded.text, details: { pi_actors_presentation: { format: "completion_yaml_core_v1", content_sha256: createHash("sha256").update(encoded.text).digest("hex") } } };
   const original = JSON.stringify(message), theme = { fg: (_color: string, text: string) => text };
@@ -1074,13 +2598,14 @@ test("Core YAML native renderer isolates bodies and literal service with bounded
       const component = renderer(message, { expanded: false, outputPad }, theme);
       const lines = component.render(width).map(stripTerminalSequences), text = lines.join("\n");
       assert.ok(lines.every((line: string) => visibleWidth(line) <= width && !/[\r\n]/u.test(line)));
-      assert.ok(text.includes('index: "?"')); assert.ok(text.includes("index: 41"));
+      assert.ok(text.includes("index: 7")); assert.ok(text.includes("index: 41"));
       assert.ok(text.includes("BODY_REF")); assert.ok(text.includes("BODY_PATH"));
       assert.ok(text.includes("PEER_HEADING")); assert.ok(text.includes("PEER_BOLD"));
-      assert.doesNotMatch(text, /## PEER_HEADING|\*\*PEER_BOLD\*\*|HIDE_REF|HIDE_PATH|TECHNICAL_BATCH|_completion|Run Batch|Run result/u);
+      assert.doesNotMatch(text, /## PEER_HEADING|\*\*PEER_BOLD\*\*|header_layout|TECHNICAL_BATCH|_completion|Run Batch|Run result/u);
       assert.ok(text.includes("**LITERAL_WARNING**")); assert.ok(text.includes("omitted_results: 2"));
       assert.ok(text.includes("omitted_states:")); assert.ok(text.includes("result_inventory:")); assert.ok(text.includes("other:"));
-      assert.equal((text.match(/Expand message/gu) ?? []).length, 1);
+      assert.doesNotMatch(text, /Expand message/u);
+      assert.equal(lines.filter((line: string) => line.trim()).at(-1)?.trim(), "PEER_BOLD");
       assert.ok(!/\n(?: *\n){3}/u.test(text), "Compiler separators must not triple native gaps");
       component.invalidate(); assert.deepEqual(component.render(width).map(stripTerminalSequences), lines);
       for (const expanded of [true, false]) {
@@ -1088,7 +2613,7 @@ test("Core YAML native renderer isolates bodies and literal service with bounded
         const full = renderer({ ...message, details }, { expanded, outputPad }, theme).render(width).map(stripTerminalSequences);
         assert.ok(full.every((line: string) => visibleWidth(line) <= width && !/[\r\n]/u.test(line)));
         const literal = full.join("\n");
-        assert.ok(literal.includes("TECHNICAL_BATCH")); assert.ok(literal.includes("HIDE_REF"));
+        assert.ok(literal.includes("TECHNICAL_BATCH")); assert.ok(literal.includes("header_layout"));
         assert.ok(literal.includes("**PEER_BOLD**"));
       }
     }
@@ -1099,16 +2624,18 @@ test("Core YAML native renderer isolates bodies and literal service with bounded
   }
 });
 
-test("Core YAML native renderer keeps service-only and explicit body partitions without empty cards", async () => {
+test("Card renderer keeps service-only and explicit body partitions without empty cards", async () => {
   const { initTheme } = await import("@earendil-works/pi-coding-agent");
-  const { encodeCompletionYamlCarrier } = await import("../lib/run-delivery.ts");
+  const {
+  encodeCompletionYamlCarrier,
+} = await import("../lib/run-delivery.ts");
   initTheme("dark", false);
   let renderer: any;
   registerRunCompletionRenderer({ registerMessageRenderer: (_type: string, value: unknown) => { renderer = value; } } as never);
   const theme = { fg: (_color: string, text: string) => text };
-  for (const header_layout of [undefined, "rooted_files_v1", "rooted_files_v2", "rooted_files_v3", "rooted_files_v4"]) for (const parts of [undefined, [], [{ body: "" }], [{ body: " \n" }], [{ marker: "WARNING_ONLY" }]]) {
-    const localSingleton = header_layout === "rooted_files_v2" || header_layout === "rooted_files_v3" || header_layout === "rooted_files_v4";
-    const encoded = encodeCompletionYamlCarrier({ batchId: "HIDDEN_BATCH_ID", records: parts === undefined ? [] : [{ metadata: { ...(localSingleton ? {} : { index: 0 }), run: "r", state: "done" }, parts }], service: { ...(header_layout ? { header_layout } : {}), omitted_results: 9, omitted_states: { killed: 2 }, inventory_warning: "NO_INVENTORY" } });
+  for (const parts of [undefined, [], [{ body: "" }], [{ body: " \n" }], [{ body: "**COMPLETE_BODY**" }], [{ marker: "WARNING_ONLY" }]]) {
+    // A single shown result needs no display index.
+    const encoded = encodeCompletionYamlCarrier({ batchId: "HIDDEN_BATCH_ID", records: parts === undefined ? [] : [{ metadata: { run: "r", state: "done" }, parts }], service: { header_layout: "rooted_files_v4", omitted_results: 9, omitted_states: { killed: 2 }, inventory_warning: "NO_INVENTORY" } });
     assert.equal(encoded.state, "available"); if (encoded.state !== "available") continue;
     const message = { content: encoded.text, details: { pi_actors_presentation: { format: "completion_yaml_core_v1", content_sha256: createHash("sha256").update(encoded.text).digest("hex") } } };
     for (const width of [24, 52, 90, 140]) {
@@ -1116,10 +2643,13 @@ test("Core YAML native renderer keeps service-only and explicit body partitions 
       const lines = component.render(width).map(stripTerminalSequences), text = lines.join("\n");
       assert.ok(lines.every((line: string) => visibleWidth(line) <= width && !/[\r\n]/u.test(line)));
       assert.ok(text.includes("omitted_results: 9")); assert.ok(text.includes("NO_INVENTORY"));
-      assert.equal(text.includes("index:"), parts !== undefined && !localSingleton);
+      assert.equal(text.includes("index:"), false);
       assert.equal(text.includes("---"), !!parts?.length);
       assert.equal(text.includes("WARNING_ONLY"), !!parts?.some(part => "marker" in part));
-      assert.doesNotMatch(text, /HIDDEN_BATCH_ID|_completion|Run Batch|Run result/u);
+      assert.doesNotMatch(text, /HIDDEN_BATCH_ID|_completion|Run Batch|Run result|Expand message/u);
+      if (parts?.some(part => "body" in part && part.body === "**COMPLETE_BODY**")) {
+        assert.equal(lines.filter((line: string) => line.trim()).at(-1)?.trim(), "COMPLETE_BODY");
+      }
       component.invalidate(); assert.deepEqual(component.render(width).map(stripTerminalSequences), lines);
     }
   }
@@ -1144,7 +2674,7 @@ test("Fresh completion renderer separates metadata, Markdown and cut markers wit
       primary_text: { output: { text_basis: "actor_response" as const, upstream_truncated: false, redacted: false,
         preview: text, bytes_total: Buffer.byteLength(source), shown_bytes: { start: 0, end: Buffer.byteLength(text) },
         chars_shown: shown, chars_total: [...source].length, chars_omitted: [...tail].length, truncated: !!tail,
-        source: { path: join(stateDir, "evidence", `primary-${hash}.txt`), run_instance_id: generation, sha256: hash } } } };
+        source: { path: join(stateDir, "stdout.txt"), run_instance_id: generation, sha256: hash } } } };
   };
   const batch = admitRunCompletionBatch({ members: [make("markdown", body, "TAIL"), make("peer", "**SECOND_BOLD**", "")],
     ownerId: "renderer-frontmatter", tempDir: extensionTempDir });
@@ -1168,8 +2698,8 @@ test("Fresh completion renderer separates metadata, Markdown and cut markers wit
       assert.match(text, /^\[Read from line 12\]\s*$/mu);
       assert.ok(text.includes("[7 characters omitted]")); assert.ok(text.includes("KEEP_BODY_REFERENCE"));
       assert.ok(text.includes("KEEP_BODY_LOCATION")); assert.ok(text.includes("index: 99"));
-      assert.equal(text.includes("primary-"), true); assert.ok(text.includes("files:")); assert.equal(text.includes(batch.batch_id), false);
-      assert.doesNotMatch(text, /^#0:|^- (?:result|preview):|^Run Batch\s*$/mu);
+      assert.equal(text.includes("stdout.txt"), true); assert.ok(text.includes("files:")); assert.equal(text.includes(batch.batch_id), false);
+      assert.doesNotMatch(text, /^#0:|^- (?:result|preview):|^Run Batch\s*$|Expand message/mu);
       component.invalidate(); assert.deepEqual(component.render(width).map(stripTerminalSequences), lines);
     }
     for (const details of [{ pi_actors_presentation: { ...projected.presentation, content_sha256: "wrong" } }, {}]) {
@@ -1177,7 +2707,7 @@ test("Fresh completion renderer separates metadata, Markdown and cut markers wit
       assert.ok(fallback.includes("## Visible heading")); assert.ok(fallback.includes(batch.batch_id));
     }
     const expanded = renderer(message, { expanded: true, outputPad: 0 }, theme).render(140).map(stripTerminalSequences).join("\n");
-    assert.ok(expanded.includes("## Visible heading")); assert.ok(expanded.includes(batch.batch_id)); assert.ok(expanded.includes("primary-"));
+    assert.ok(expanded.includes("## Visible heading")); assert.ok(expanded.includes(batch.batch_id)); assert.ok(expanded.includes("stdout.txt"));
     assert.equal(message.content, projected.content); assert.equal(JSON.stringify(batch), original);
   } finally {
     for (const key of ["readFileSync", "readdirSync", "statSync", "lstatSync"]) Object.defineProperty(fs, key, descriptors[key]!);
@@ -1185,187 +2715,80 @@ test("Fresh completion renderer separates metadata, Markdown and cut markers wit
   }
 });
 
-test("Retained AX message renderer keeps two-column records and exact expansion/fallback without IO", async () => {
-  let renderer: any, registrations = 0;
-  registerRunCompletionRenderer({ registerMessageRenderer: (type: string, value: unknown) => { assert.equal(type, "pi-actors-run-batch"); registrations++; renderer = value; } } as never);
-  assert.equal(registrations, 1);
-  const ownerId = "renderer-v3", directory = join(extensionTempDir, "runs", "renderer");
-  const opaque = "## Literal\r\n\r\n#1:\n- run: authored\n- technical: authored\n- batch: authored\n  - tool: not a call\n界😀 ````` retained\nEND";
-  const batch = { batch_id: "saved-renderer", created_at: "2026-08-31T12:00:00.000Z", phase: "pending" as const,
-    presentation_format: "ax_records" as const, result_layout: "headings_shared_kinds" as const, text_budget: undefined,
-    members: [{ run: "renderer", run_instance_id: "generation-renderer", state_dir: directory,
-      status: "done" as const, summary: "Run completed.", output: opaque, terminal_at: "2026-08-31T12:00:00.000Z" }] };
-  const projected = projectRunCompletionBatchPresentation(batch), original = JSON.stringify(batch);
-  const message = { role: "custom", customType: "pi-actors-run-batch", content: projected.content, details: { pi_actors_presentation: projected.presentation } };
-  const theme = { fg: (_color: string, text: string) => text };
-  const descriptors = Object.getOwnPropertyDescriptors(fs), forbidden = () => assert.fail("Transcript rendering cannot read current Run sources");
-  try {
-    for (const key of ["readFileSync", "readdirSync", "statSync", "lstatSync"]) Object.defineProperty(fs, key, { ...descriptors[key]!, value: forbidden });
-    syncBuiltinESMExports();
-    for (const width of [24, 52, 90, 140]) {
-      const component = renderer(message, { expanded: false, outputPad: 0 }, theme);
-      const lines = component.render(width).map(stripTerminalSequences);
-      assert.ok(lines.every((line: string) => visibleWidth(line) <= width && !/[\r\n]/u.test(line)));
-      assert.ok(lines.some((line: string) => line.startsWith("- run: renderer")));
-      assert.match(lines.join("\n"), /^#0:\s*$/mu);
-      assert.doesNotMatch(lines.join("\n"), /Run Batch|^- members:|^\s*- #0:|^- completions:/mu);
-      const text = lines.join("\n"); assert.equal(text.includes(batch.batch_id), false);
-      assert.ok(text.includes("authored")); assert.ok(text.includes("`````")); assert.ok(text.includes("retained"));
-      component.invalidate(); assert.deepEqual(component.render(width).map(stripTerminalSequences), lines);
-      const expanded = renderer(message, { expanded: true, outputPad: 0 }, theme).render(140).map(stripTerminalSequences).join("\n");
-      assert.ok(expanded.includes(batch.batch_id)); assert.match(expanded, /^<!-- pi-actors:completion /mu);
-      assert.doesNotMatch(expanded, /^- (?:window_start|window_end|runtime_summaries|members|completions):/mu);
-    }
-    const fullText = "R".repeat(24 * 1024) + opaque, fullBytes = Buffer.byteLength(fullText), prefix = [...fullText].slice(0, 160).join("");
-    const hash = createHash("sha256").update(fullText).digest("hex");
-    const full = projectRunCompletionBatchPresentation({ ...batch, text_budget: undefined, members: [{ ...batch.members[0]!, output: undefined,
-      primary_text: { output: { text_basis: "actor_response", upstream_truncated: false, redacted: false,
-        preview: prefix, bytes_total: fullBytes, shown_bytes: { start: 0, end: Buffer.byteLength(prefix) },
-        chars_total: [...fullText].length, chars_shown: [...prefix].length, chars_omitted: [...fullText].length - [...prefix].length, truncated: true,
-        source: { path: join(directory, "evidence", "primary-" + hash + ".txt"), run_instance_id: "generation-renderer", sha256: hash } } },
-      completion_text: { text: fullText, shown_bytes: { start: 0, end: fullBytes } } }] });
-    assert.ok(Buffer.byteLength(full.content) > 16 * 1024);
-    for (const width of [24, 52, 90]) {
-      const lines = renderer({ ...message, content: full.content, details: { pi_actors_presentation: full.presentation } },
-        { expanded: false, outputPad: 0 }, theme).render(width).map(stripTerminalSequences);
-      assert.ok(lines.every((line: string) => visibleWidth(line) <= width && !/[\r\n]/u.test(line)));
-      assert.match(lines.join("\n"), /^- result:\s*$/mu); assert.equal(lines.join("\n").includes(batch.batch_id), false);
-    }
-    for (const hints of [undefined, {}, { ...projected.presentation, content_sha256: "wrong" }, { ...projected.presentation, compact_ranges: [[0, 2]] }]) {
-      const fallback = renderer({ ...message, details: { pi_actors_presentation: hints } }, { expanded: false, outputPad: 0 }, theme).render(140).map(stripTerminalSequences).join("\n");
-      assert.ok(fallback.includes(batch.batch_id)); assert.match(fallback, /^<!-- pi-actors:completion /mu);
-    }
-    const old = formatRunCompletionBatchMessage({ ...batch, text_budget: undefined, result_layout: undefined, single_result: undefined, presentation_format: "ax_records_v2" });
-    assert.equal(renderer({ ...message, content: old, details: {} }, { expanded: false, outputPad: 0 }, theme), undefined);
-    const retained = projectRunCompletionBatchPresentation({ ...batch, text_budget: undefined, result_layout: undefined, single_result: undefined, presentation_format: "ax_records_v3" });
-    const retainedMessage = { ...message, content: retained.content, details: { pi_actors_presentation: retained.presentation } };
-    assert.equal(retained.presentation!.format, "ax_records_v3");
-    const indexed = projectRunCompletionBatchPresentation({ ...batch, text_budget: undefined, result_layout: undefined, single_result: undefined });
-    assert.deepEqual(renderer(retainedMessage, { expanded: false, outputPad: 0 }, theme).render(90),
-      renderer({ ...message, content: indexed.content, details: { pi_actors_presentation: indexed.presentation } }, { expanded: false, outputPad: 0 }, theme).render(90),
-      "Both older indexed spellings keep their original compact view without rewriting content");
-    const mismatch = { ...retainedMessage, details: { pi_actors_presentation: { ...retained.presentation, format: "ax_records" } } };
-    assert.ok(renderer(mismatch, { expanded: false, outputPad: 0 }, theme).render(140).join("\n").includes(batch.batch_id));
-    const multiple = projectRunCompletionBatchPresentation({ ...batch, text_budget: undefined, single_result: undefined, members: [batch.members[0]!,
-      { ...batch.members[0]!, run: "peer", run_instance_id: "generation-peer", state_dir: join(directory, "peer") }] });
-    for (const width of [24, 52, 90, 140]) {
-      const text = renderer({ ...message, content: multiple.content, details: { pi_actors_presentation: multiple.presentation } },
-        { expanded: false, outputPad: 0 }, theme).render(width).map(stripTerminalSequences).join("\n");
-      assert.doesNotMatch(text, /^Run Batch\s*$|^- (?:completions|members|window_start|window_end):/mu);
-      assert.match(text, /^#0:\s*$/mu); assert.match(text, /^#1:\s*$/mu);
-      assert.match(text, /^- run: peer\s*$/mu);
-    }
-    for (const members of [batch.members, [...batch.members, { ...batch.members[0]!, run: "peer", run_instance_id: "generation-peer", state_dir: join(directory, "peer") }]]) {
-      const prior = projectRunCompletionBatchPresentation({ ...batch, text_budget: undefined, result_layout: "records", members });
-      const priorText = renderer({ ...message, content: prior.content, details: { pi_actors_presentation: prior.presentation } },
-        { expanded: false, outputPad: 0 }, theme).render(140).map(stripTerminalSequences).join("\n");
-      if (members.length === 1) assert.match(priorText, /^Run result\s*$/mu);
-      else { assert.match(priorText, /^- #0:\s*$/mu); assert.match(priorText, /^  - run: peer\s*$/mu); }
-    }
-    const common = { session_id: ownerId, stream_id: "01234567-89ab-4cde-8fab-0123456789ab", member_order: [0] };
-    for (const numbering of [{ ...common, kind: "stream" as const, first_index: 0 }, { ...common, kind: "stream" as const, first_index: 41 },
-      { ...common, kind: "stream" as const, first_index: Number.MAX_SAFE_INTEGER - 1 }, { ...common, kind: "unavailable" as const, reason: "counter_unavailable" as const }]) {
-      const numbered = projectRunCompletionBatchPresentation({ ...batch, text_budget: undefined, numbering });
-      const numberedMessage = { ...message, content: numbered.content, details: { pi_actors_presentation: numbered.presentation } };
-      for (const width of [24, 52, 90, 140]) {
-        const component = renderer(numberedMessage, { expanded: false, outputPad: 0 }, theme);
-        const lines = component.render(width).map(stripTerminalSequences);
-        assert.ok(lines.every((line: string) => visibleWidth(line) <= width && !/[\r\n]/u.test(line)));
-        const text = lines.join("\n");
-        assert.doesNotMatch(text, /Run Batch|Run result|completion_numbering/u);
-        if (numbering.kind === "stream") assert.match(text, new RegExp("^#" + numbering.first_index + ":\\s*$", "mu"));
-        else assert.match(text, /^#\?:\s*$/mu);
-        assert.ok(renderer(numberedMessage, { expanded: true, outputPad: 0 }, theme).render(140).join("\n").includes("completion_numbering"));
+test("Saved completion batches recover in every phase without resend before the next admission", async () => {
+  for (const phase of ["pending", "queued", "presented"] as const) {
+    const ownerId = `saved-recovery-${phase}`, run = `saved-${phase}`, generation = `generation-saved-${phase}`;
+    const flat = await flatSession(ownerId), stateDir = await flat.terminal(run, generation);
+    const timestamp = "2026-09-01T12:02:00.000Z";
+    const saved = { batch_id: `batch-${phase}`, created_at: "2026-09-01T12:01:00.000Z", text_budget: 4000,
+      members: [{ run, run_instance_id: generation, state_dir: stateDir, status: "done" as const, summary: "Saved value `exact`", terminal_at: "2026-09-01T12:01:00.000Z" }],
+      phase, ...(phase !== "pending" ? { queued_at: timestamp } : {}), ...(phase === "presented" ? { presented_at: timestamp } : {}) };
+    const content = formatRunCompletionBatchMessage(saved);
+    await writeFile(flat.paths.deliveryPath, JSON.stringify({ schema: "run-delivery-v1", owner_id: ownerId, receipts: [], steers: [], completion_batch: saved }));
+    const active = staleContext(ownerId); active.context.isIdle = () => false;
+    const harness = runtimeHarness();
+    try {
+      flat.start(harness, active.context);
+      if (phase === "pending") {
+        const first = harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any;
+        assert.equal(first.content, content);
+        assert.equal((harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any).content, content);
+        harness.runtime.projectContext([first], active.context);
+      } else {
+        assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
       }
-    }
-    assert.equal(message.content, projected.content); assert.equal(JSON.stringify(batch), original);
-  } finally {
-    for (const key of ["readFileSync", "readdirSync", "statSync", "lstatSync"]) Object.defineProperty(fs, key, descriptors[key]!);
-    syncBuiltinESMExports();
-  }
-});
-
-test("Fresh UI completion admissions select AX while all historical formats recover without retrofit or resend", async () => {
-  for (const format of ["absent", "bracketed_omissions_v1", "ax_records_v1", "ax_records_v2", "ax_records_v3", "ax_records", "flat_single"] as const) {
-    const excerpt_format = format === "bracketed_omissions_v1" ? format : undefined;
-    const presentation_format = format === "flat_single" ? "ax_records" : format === "ax_records_v1" || format === "ax_records_v2" || format === "ax_records_v3" || format === "ax_records" ? format : undefined;
-    for (const navigation_handoff of [undefined, "current_session_request", "captured_file_locations"] as const) {
-      for (const phase of ["pending", "queued", "presented"] as const) {
-        const suffix = `${format}-${navigation_handoff ?? "absent"}-${phase}`;
-        const ownerId = `ax-compat-${suffix}`, run = `old-${suffix}`, generation = `generation-${suffix}`;
-        const stateDir = await writeTerminalRun(ownerId, run, generation);
-        const members = [{ run, run_instance_id: generation, state_dir: stateDir, status: "done" as const,
-          summary: "Saved legacy value `exact`", terminal_at: "2026-09-01T12:01:00.000Z" }];
-        const legacyFacts = { batch_id: `saved-${suffix}`, created_at: "2026-09-01T12:01:00.000Z", members };
-        // Initialize only the journal shell; historical packet facts never inherit fresh core capture fields.
-        admitRunCompletionBatch({ members, ownerId, tempDir: extensionTempDir });
-        const timestamp = "2026-09-01T12:02:00.000Z";
-        const legacy = { ...legacyFacts, text_budget: undefined, result_layout: undefined, single_result: format === "flat_single" ? true as const : undefined, excerpt_format, presentation_format, navigation_handoff, file_navigation: navigation_handoff === "captured_file_locations" ? [] : undefined,
-          phase, ...(phase !== "pending" ? { queued_at: timestamp } : {}), ...(phase === "presented" ? { presented_at: timestamp } : {}) };
-        const prior = readRunDeliveryJournal(extensionTempDir, ownerId), content = formatRunCompletionBatchMessage(legacy);
-        assert.match(content, format === "flat_single" ? /^- completion:/ : presentation_format ? /^- completions:/ : /^Actor completions:/);
-        await writeFile(getRunDeliveryJournalPath(extensionTempDir, ownerId), JSON.stringify({ ...prior, completion_batch: legacy }));
-        const active = staleContext(ownerId); active.context.isIdle = () => false;
-        const harness = runtimeHarness(); harness.setActiveContext(active.context);
-        try {
-          harness.runtime.start(active.context, ownerId);
-          if (phase === "pending") {
-            const first = harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any;
-            assert.equal(first.content, content); assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!.presentation_format, presentation_format);
-            assert.equal((harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any).content, content);
-            harness.runtime.projectContext([first], active.context);
-          } else {
-            assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
-          }
-          assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-          assert.equal(JSON.parse(await readFile(join(stateDir, "terminal-handled.json"), "utf8")).run_instance_id, generation);
-          assert.equal(harness.sendAttempts(), 0, "Accepted historical packets finalize without resend; pending drafts use the unchanged boundary");
-          const freshRun = `fresh-${suffix}`, freshGeneration = `fresh-generation-${suffix}`;
-          await writeTerminalRun(ownerId, freshRun, freshGeneration);
-          const fresh = harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any;
-          const admitted = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!;
-          assert.equal(admitted.presentation_format, "ax_records"); assert.equal(admitted.excerpt_format, undefined);
-          assert.equal(admitted.members.length, 1); assert.equal(admitted.members[0].run, freshRun); assert.equal(admitted.members[0].run_instance_id, freshGeneration);
-          assert.equal(admitted.result_layout, "completion_yaml_files_v4"); assert.equal(admitted.single_result, undefined);
-          const header = freshCoreHeaders(fresh.content)[0];
-          assert.deepEqual([header.index, header.run, header.state], [undefined, freshRun, "done"]);
-          assert.equal(header._completion.codec, "completion_yaml_core_v1"); assert.equal(header._completion.batch_id, admitted.batch_id);
-          assert.doesNotMatch(fresh.content, /^- completions:|^- members:|^\s*- #0:/mu);
-          assert.equal((harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any).content, fresh.content);
-          assert.equal(harness.sendAttempts(), 0);
-          const { details: _details, ...stripped } = fresh;
-          harness.runtime.projectContext([stripped], active.context);
-          assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).receipts.length, 2);
-        } finally { harness.runtime.close(); }
-      }
-    }
+      assert.equal(flat.journal().completion_batch, undefined);
+      assert.equal(handledGeneration(stateDir), generation);
+      assert.equal(harness.sendAttempts(), 0, "Accepted saved packets finalize without resend; pending drafts use the unchanged boundary");
+      const freshRun = `fresh-${phase}`, freshGeneration = `fresh-generation-${phase}`;
+      await flat.terminal(freshRun, freshGeneration);
+      const fresh = harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any;
+      const admitted = flat.journal().completion_batch!;
+      assert.equal(admitted.members.length, 1); assert.equal(admitted.members[0].run, freshRun); assert.equal(admitted.members[0].run_instance_id, freshGeneration);
+      const header = freshCoreHeaders(fresh.content)[0];
+      assert.deepEqual([header.index, header.run, header.state], [undefined, freshRun, "done"]);
+      assert.equal(header._completion.codec, "completion_yaml_core_v1"); assert.equal(header._completion.batch_id, admitted.batch_id);
+      assert.equal((harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any).content, fresh.content);
+      assert.equal(harness.sendAttempts(), 0);
+      const { details: _details, ...stripped } = fresh;
+      harness.runtime.projectContext([stripped], active.context);
+      assert.equal(flat.journal().receipts.length, 2);
+    } finally { harness.runtime.close(); }
   }
 });
 
 test("New terminal admissions capture current-session file locations once and preserve them after source loss", async () => {
-  const ownerId = "session-terminal-locations", active = staleContext(ownerId);
+  const ownerId = "session-terminal-locations", flat = await flatSession(ownerId), active = staleContext(ownerId);
   active.context.isIdle = () => false;
-  const harness = runtimeHarness(); harness.setActiveContext(active.context); harness.runtime.start(active.context, ownerId);
+  const harness = runtimeHarness();
   try {
+    flat.start(harness, active.context);
     const run = "terminal-locations", generation = "generation-terminal-locations";
-    claimRunStateDirectory(join(extensionTempDir, "runs", run), run);
-    const directory = await writeTerminalRun(ownerId, run, generation);
+    const directory = await flat.terminal(run, generation);
+    await writeFile(join(directory, "context-index.json"), "retired location");
+    // A lineage-bound row in the same session is not an admitted flat completion source.
+    const lineage = flat.directory("terminal-lineage");
+    claimRunStateDirectory(lineage, "terminal-lineage");
+    await writeTerminalRun(ownerId, "terminal-lineage", "generation-terminal-lineage", { deliveryOwnerId: ownerId,
+      parent: { run, runInstanceId: generation, stateDir: directory } }, lineage, true);
     const entry = harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0] as any;
-    const pending = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!;
-    assert.equal(pending.navigation_handoff, "captured_file_locations");
+    const pending = flat.journal().completion_batch!;
+    assert.deepEqual(pending.members.map(member => member.run), [run]);
     assert.equal(pending.file_navigation!.length, 1); const locations = pending.file_navigation![0].locations;
     assert.equal(locations.state, "available");
     if (locations.state !== "available") return;
     assert.equal(locations.directory, directory); assert.equal(locations.run_instance_id, generation);
     assert.equal(locations.files.find(file => file.role === "result")!.path, join(directory, "result.json"));
+    assert.ok(locations.files.every(file => file.role !== "context_index"));
+    assert.doesNotMatch(entry.content, /context-index\.json|context_index/);
     const files = freshCoreHeaders(entry.content)[0].files;
     assert.equal(files.observation, undefined);
     assert.ok(Array.isArray(files));
     const group = files.find((group: any) => group.root === directory); assert.ok(group);
-    const paths = new Map([["context-index.json", "context_index"], ["result.json", "result"], ["execution.json", "execution"]]);
+    const paths = new Map([["result.json", "result"], ["steps.json", "execution"]]);
     const decodedFiles = group.entries.filter((item: any) => paths.has(item.path))
       .map(({ path }: any) => ({ role: paths.get(path), path: join(directory, path) }));
-    const selected = locations.files.filter(file => file.state === "present" && ["context_index", "result", "execution"].includes(file.role));
+    const selected = locations.files.filter(file => file.state === "present" && ["result", "execution"].includes(file.role));
     assert.deepEqual(decodedFiles, selected.map(({ role, path }) => ({ role, path })));
     assert.doesNotMatch(entry.content, /format_hint:|purpose:|run_instance_id:|mutable:|bytes_total:/);
     await rm(join(directory, "result.json"));
@@ -1373,65 +2796,19 @@ test("New terminal admissions capture current-session file locations once and pr
     assert.equal(retry.content, entry.content, "An admitted/proposed packet is never refreshed from current sources");
     const foreign = staleContext("foreign-terminal-locations");
     assert.equal(harness.runtime.onTurnEnd(completedBoundary(), foreign.context), undefined);
-    assert.deepEqual(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!.file_navigation, pending.file_navigation);
+    assert.deepEqual(flat.journal().completion_batch!.file_navigation, pending.file_navigation);
   } finally { harness.runtime.close(); }
 });
 
-test("Root completion delivery never promotes a foreign-session child into file navigation or probes its slots", async () => {
-  const ownerId = "session-terminal-root", active = staleContext(ownerId);
-  active.context.isIdle = () => false;
-  const harness = runtimeHarness(); harness.setActiveContext(active.context); harness.runtime.start(active.context, ownerId);
-  const parent = "terminal-own-parent", child = "terminal-foreign-child";
-  claimRunStateDirectory(join(extensionTempDir, "runs", parent), parent);
-  claimRunStateDirectory(join(extensionTempDir, "runs", child), child);
-  const parentDir = await writeTerminalRun(ownerId, parent, "generation-own-parent");
-  const childDir = await writeTerminalRun("child-session-not-root", child, "generation-foreign-child", {
-    deliveryOwnerId: ownerId, parent: { run: parent, runInstanceId: "generation-own-parent", stateDir: parentDir } });
-  const lstat = fs.lstatSync; let childIdentityProbes = 0;
-  fs.lstatSync = ((path, ...args) => {
-    if (String(path) === childDir && (args[0] as { bigint?: boolean } | undefined)?.bigint === true) childIdentityProbes++;
-    return Reflect.apply(lstat, fs, [path, ...args]);
-  }) as typeof fs.lstatSync; syncBuiltinESMExports();
-  let entry: any, batch: ReturnType<typeof readRunDeliveryJournal>["completion_batch"];
-  try {
-    entry = harness.runtime.onTurnEnd(completedBoundary(), active.context)!.entries![0];
-    batch = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch;
-  } finally { fs.lstatSync = lstat; syncBuiltinESMExports(); harness.runtime.close(); }
-  assert.ok(batch); assert.equal(batch.members.length, 2); assert.ok(entry.content.includes(child));
-  const index = batch.members.findIndex(member => member.run === child);
-  assert.deepEqual(batch.file_navigation!.find(row => row.member_index === index)!.locations, { state: "unavailable", reason: "session_mismatch" });
-  assert.equal(childIdentityProbes, 0, "Known foreign observations must be filtered before navigation identity filesystem probes");
-  assert.ok(!entry.content.includes(childDir));
-});
-
-test("Recipient replacement during terminal location observation cannot admit or expose a new packet", async () => {
-  const ownerId = "session-terminal-replaced", active = staleContext(ownerId);
-  let current = ownerId; active.context.sessionManager.getSessionId = () => current; active.context.isIdle = () => false;
-  const harness = runtimeHarness(); harness.setActiveContext(active.context); harness.runtime.start(active.context, ownerId);
-  const run = "terminal-replaced"; claimRunStateDirectory(join(extensionTempDir, "runs", run), run);
-  const directory = await writeTerminalRun(ownerId, run, "generation-terminal-replaced");
-  const lstat = fs.lstatSync; let replaced = false;
-  fs.lstatSync = ((path, ...args) => {
-    if (String(path) === join(directory, "stdout.log")) { replaced = true; current = "foreign-terminal-replaced"; }
-    return Reflect.apply(lstat, fs, [path, ...args]);
-  }) as typeof fs.lstatSync; syncBuiltinESMExports();
-  try { assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined); }
-  finally { fs.lstatSync = lstat; syncBuiltinESMExports(); harness.runtime.close(); }
-  assert.equal(replaced, true); assert.equal(harness.sentMessages().length, 0);
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-  assert.equal(readRunDeliveryJournal(extensionTempDir, "foreign-terminal-replaced").completion_batch, undefined);
-});
-
 test("active boundaries batch fresh completions without native steering or early acknowledgment", async () => {
-  const ownerId = "session-active-boundary";
+  const ownerId = "session-active-boundary", flat = await flatSession(ownerId);
   const active = staleContext(ownerId);
   let idle = false;
   active.context.isIdle = () => idle;
   const harness = runtimeHarness();
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
-  const firstDir = await writeTerminalRun(ownerId, "boundary-first", "boundary-generation-first");
-  const secondDir = await writeTerminalRun(ownerId, "boundary-second", "boundary-generation-second");
+  flat.start(harness, active.context);
+  const firstDir = await flat.terminal("boundary-first", "boundary-generation-first");
+  const secondDir = await flat.terminal("boundary-second", "boundary-generation-second");
   const priorEntry = { type: "custom", customType: "another-extension", data: { keep: true } };
   // No watcher event: the boundary itself must discover the latest durable results.
   const freshContext = { ...active.context };
@@ -1445,24 +2822,20 @@ test("active boundaries batch fresh completions without native steering or early
   assert.equal(entry.display, true);
   assert.equal(freshCoreHeaders(entry.content).filter(row => Number.isSafeInteger(row.index)).length, 2);
   assert.equal(harness.sendAttempts(), 0);
-  const pending = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!;
-  assert.equal(pending.phase, "pending");
-  await assert.rejects(readFile(join(firstDir, "terminal-handled.json")), /ENOENT/);
-  await assert.rejects(readFile(join(secondDir, "terminal-handled.json")), /ENOENT/);
+  assert.equal(flat.journal().completion_batch!.phase, "pending");
+  unhandled(firstDir); unhandled(secondDir);
 
-  const thirdDir = await writeTerminalRun(ownerId, "boundary-third", "boundary-generation-third");
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!.members.length, 2);
+  const thirdDir = await flat.terminal("boundary-third", "boundary-generation-third");
+  assert.equal(flat.journal().completion_batch!.members.length, 2);
   const { details: _details, ...modelEntry } = entry;
   harness.runtime.projectContext([modelEntry], freshContext);
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-  assert.equal(JSON.parse(await readFile(join(firstDir, "terminal-handled.json"), "utf8")).run_instance_id,
-    "boundary-generation-first");
+  assert.equal(flat.journal().completion_batch, undefined);
+  assert.equal(handledGeneration(firstDir), "boundary-generation-first");
   const next = harness.runtime.onTurnEnd(completedBoundary(), freshContext)!;
   assert.equal(freshCoreHeaders((next.entries![0] as any).content)[0].run, "boundary-third");
   assert.match((next.entries![0] as any).content, /boundary-third/);
   harness.runtime.projectContext(next.entries!, freshContext);
-  assert.equal(JSON.parse(await readFile(join(thirdDir, "terminal-handled.json"), "utf8")).run_instance_id,
-    "boundary-generation-third");
+  assert.equal(handledGeneration(thirdDir), "boundary-generation-third");
   idle = true;
   assert.equal(harness.runtime.flushCompletionBatch(freshContext), false);
   assert.equal(harness.sendAttempts(), 0);
@@ -1470,13 +2843,12 @@ test("active boundaries batch fresh completions without native steering or early
 });
 
 test("active completion boundaries refuse unsafe outcomes, native pending input and foreign owners", async () => {
-  const ownerId = "session-boundary-guards";
+  const ownerId = "session-boundary-guards", flat = await flatSession(ownerId);
   const active = staleContext(ownerId);
   active.context.isIdle = () => false;
   const harness = runtimeHarness();
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
-  await writeTerminalRun(ownerId, "boundary-guarded", "boundary-generation-guarded");
+  flat.start(harness, active.context);
+  await flat.terminal("boundary-guarded", "boundary-generation-guarded");
   const event = completedBoundary();
   for (const outcome of ["aborted", "error"]) {
     assert.equal(harness.runtime.onTurnEnd({ ...event, outcome }, active.context), undefined);
@@ -1494,7 +2866,7 @@ test("active completion boundaries refuse unsafe outcomes, native pending input 
   assert.equal(harness.runtime.onTurnEnd({
     ...event, context: { pendingMessages: [{ role: "user", content: "native input" }] },
   }, active.context), undefined);
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
+  assert.equal(flat.journal().completion_batch, undefined);
   assert.equal(harness.sendAttempts(), 0);
   assert.ok(harness.runtime.onTurnEnd(event, active.context));
   harness.runtime.close();
@@ -1502,18 +2874,17 @@ test("active completion boundaries refuse unsafe outcomes, native pending input 
 });
 
 test("a dropped boundary proposal retries the same immutable batch without acknowledging it", async () => {
-  const ownerId = "session-boundary-dropped";
+  const ownerId = "session-boundary-dropped", flat = await flatSession(ownerId);
   const active = staleContext(ownerId);
   active.context.isIdle = () => false;
   const harness = runtimeHarness();
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
-  const stateDir = await writeTerminalRun(ownerId, "boundary-dropped", "boundary-generation-dropped");
+  flat.start(harness, active.context);
+  const stateDir = await flat.terminal("boundary-dropped", "boundary-generation-dropped");
   const first = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
   // A later extension can replace the draft chain before Pi commits it.
   const retry = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
   assert.deepEqual(retry, first);
-  await assert.rejects(readFile(join(stateDir, "terminal-handled.json")), /ENOENT/);
+  unhandled(stateDir);
   harness.runtime.projectContext(retry.entries!, active.context);
   assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
   assert.equal(harness.sendAttempts(), 0);
@@ -1524,31 +2895,33 @@ test("restart acknowledges a committed boundary entry even when its context call
   for (const strip of [false, true]) {
     const suffix = strip ? "stripped" : "detailed", ownerId = "session-boundary-restart-" + suffix;
     const run = "boundary-restart-" + suffix, generation = "boundary-generation-restart-" + suffix;
-    const active = staleContext(ownerId); active.context.isIdle = () => false;
-    const first = runtimeHarness(); first.setActiveContext(active.context); first.runtime.start(active.context, ownerId);
-    const stateDir = await writeTerminalRun(ownerId, run, generation);
-    const proposed = first.runtime.onTurnEnd(completedBoundary(), active.context)!, entry = proposed.entries![0] as any;
+    const flat = await flatSession(ownerId);
+    const before = staleContext(ownerId); before.context.isIdle = () => false;
+    const first = runtimeHarness(); flat.start(first, before.context);
+    const stateDir = await flat.terminal(run, generation);
+    const proposed = first.runtime.onTurnEnd(completedBoundary(), before.context)!, entry = proposed.entries![0] as any;
     const { details: _details, ...stripped } = entry;
-    active.setSessionBranch([{ ...(strip ? stripped : entry), id: "committed-boundary", parentId: null }]);
     first.runtime.close();
-    await assert.rejects(readFile(join(stateDir, "terminal-handled.json")), /ENOENT/);
-    const recovered = runtimeHarness(); recovered.setActiveContext(active.context); recovered.runtime.start(active.context, ownerId);
-    assert.equal(recovered.runtime.onTurnEnd(completedBoundary(), active.context), undefined); assert.equal(recovered.sendAttempts(), 0);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-    assert.equal(JSON.parse(await readFile(join(stateDir, "terminal-handled.json"), "utf8")).run_instance_id, generation);
-    active.context.isIdle = () => true; assert.equal(recovered.runtime.flushCompletionBatch(active.context), false);
+    unhandled(stateDir);
+    // A restarted host supplies a new manager over the same saved branch.
+    const after = staleContext(ownerId); after.context.isIdle = () => false;
+    after.setSessionBranch([{ ...(strip ? stripped : entry), id: "committed-boundary", parentId: null }]);
+    const recovered = runtimeHarness(); flat.start(recovered, after.context);
+    assert.equal(recovered.runtime.onTurnEnd(completedBoundary(), after.context), undefined); assert.equal(recovered.sendAttempts(), 0);
+    assert.equal(flat.journal().completion_batch, undefined);
+    assert.equal(handledGeneration(stateDir), generation);
+    after.context.isIdle = () => true; assert.equal(recovered.runtime.flushCompletionBatch(after.context), false);
     recovered.runtime.close();
   }
 });
 
 test("uncertain boundary acceptance fails closed instead of resending or marking terminals handled", async () => {
-  const ownerId = "session-boundary-uncertain";
+  const ownerId = "session-boundary-uncertain", flat = await flatSession(ownerId);
   const active = staleContext(ownerId);
   active.context.isIdle = () => false;
   const harness = runtimeHarness();
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
-  const stateDir = await writeTerminalRun(ownerId, "boundary-uncertain", "boundary-generation-uncertain");
+  flat.start(harness, active.context);
+  const stateDir = await flat.terminal("boundary-uncertain", "boundary-generation-uncertain");
   const result = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
   const entry = result.entries![0] as any;
   for (const sessionEntry of [
@@ -1561,7 +2934,7 @@ test("uncertain boundary acceptance fails closed instead of resending or marking
     active.setSessionBranch([sessionEntry]);
     assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
     assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch!.phase, "pending");
+    assert.equal(flat.journal().completion_batch!.phase, "pending");
   }
   const notices = active.notifications().filter(item => item.message.startsWith("\n" + 'batch: '));
   assert.equal(notices.length, 3);
@@ -1578,33 +2951,28 @@ test("uncertain boundary acceptance fails closed instead of resending or marking
       assert.ok(lines.every(line => visibleWidth(line) <= width));
     }
   }
-  await assert.rejects(readFile(join(stateDir, "terminal-handled.json")), /ENOENT/);
+  unhandled(stateDir);
   assert.equal(harness.sendAttempts(), 0);
   harness.runtime.close();
 });
 
 test("completion batches wait for idle and acknowledge exact accepted generations", async () => {
-  const ownerId = "session-batch";
-  const firstDir = await writeTerminalRun(ownerId, "batch-first", "generation-first");
-  const secondDir = await writeTerminalRun(ownerId, "batch-second", "generation-second");
-  await writeFile(
-    join(firstDir, "terminal-delivery-failure.json"),
-    JSON.stringify({ attempts: 1, error: "legacy transport failure" }),
-  );
+  const ownerId = "session-batch", flat = await flatSession(ownerId);
+  const firstDir = await flat.terminal("batch-first", "generation-first");
+  const secondDir = await flat.terminal("batch-second", "generation-second");
+  const legacyFailurePath = join(firstDir, "terminal-delivery-failure.json");
+  const legacyFailure = Buffer.from('{"attempts":1,"error":"legacy transport failure"}\r\n');
+  await writeFile(legacyFailurePath, legacyFailure);
   const active = staleContext(ownerId);
   let idle = false;
   (active.context as any).isIdle = () => idle;
   const harness = runtimeHarness({ deliveryDebounceMs: 5 });
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
+  flat.start(harness, active.context);
   harness.watcherOnChange()!();
   await delay(20);
 
   assert.equal(harness.sentMessages().length, 0);
-  assert.equal(
-    readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch,
-    undefined,
-  );
+  assert.equal(flat.journal().completion_batch, undefined);
 
   idle = true;
   assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
@@ -1616,23 +2984,18 @@ test("completion batches wait for idle and acknowledge exact accepted generation
     deliverAs: "followUp",
     triggerTurn: true,
   });
-  const firstHandled = JSON.parse(
-    await readFile(join(firstDir, "terminal-handled.json"), "utf8"),
-  );
-  assert.equal(firstHandled.run_instance_id, "generation-first");
-  await assert.rejects(
-    readFile(join(firstDir, "terminal-delivery-failure.json")),
-    /ENOENT/,
-  );
+  assert.equal(handledGeneration(firstDir), "generation-first");
+  assert.deepEqual(await readFile(legacyFailurePath), legacyFailure, "Accepting the batch leaves retired sidecar bytes alone");
+  assert.doesNotMatch(firstMessage.content, /legacy transport failure/);
 
-  await writeTerminalRun(ownerId, "batch-second", "generation-second-replacement");
+  await flat.terminal("batch-second", "generation-second-replacement");
   const modelMessage = { ...firstMessage };
   delete modelMessage.details;
   assert.equal(
     harness.runtime.projectContext([modelMessage, modelMessage], active.context).length,
     1,
   );
-  await assert.rejects(readFile(join(secondDir, "terminal-handled.json")), /ENOENT/);
+  unhandled(secondDir);
 
   assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
   assert.equal(harness.sentMessages().length, 2);
@@ -1640,101 +3003,43 @@ test("completion batches wait for idle and acknowledge exact accepted generation
   assert.equal(freshCoreHeaders(replacementMessage.content)[0].run, "batch-second");
   assert.match(replacementMessage.content, /batch-second/);
   harness.runtime.projectContext([replacementMessage], active.context);
-  const replacementHandled = JSON.parse(
-    await readFile(join(secondDir, "terminal-handled.json"), "utf8"),
-  );
-  assert.equal(
-    replacementHandled.run_instance_id,
-    "generation-second-replacement",
-  );
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).receipts.length, 2);
+  assert.equal(handledGeneration(secondDir), "generation-second-replacement");
+  assert.equal(flat.journal().receipts.length, 2);
   harness.runtime.close();
 });
 
 test("hot completion acceptance finalizes without context replay", async () => {
-  const ownerId = "session-hot-settle";
-  const stateDir = await writeTerminalRun(
-    ownerId,
-    "hot-settle",
-    "generation-hot-settle",
-  );
+  const ownerId = "session-hot-settle", flat = await flatSession(ownerId);
+  const stateDir = await flat.terminal("hot-settle", "generation-hot-settle");
   const active = staleContext(ownerId);
   (active.context as any).isIdle = () => true;
   const harness = runtimeHarness({ deliveryDebounceMs: 5 });
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
+  flat.start(harness, active.context);
   await delay(20);
   assert.equal(harness.sentMessages().length, 1);
 
-  assert.equal(
-    JSON.parse(await readFile(join(stateDir, "terminal-handled.json"), "utf8"))
-      .run_instance_id,
-    "generation-hot-settle",
-  );
-  assert.equal(
-    readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch,
-    undefined,
-  );
+  assert.equal(handledGeneration(stateDir), "generation-hot-settle");
+  assert.equal(flat.journal().completion_batch, undefined);
   assert.deepEqual(active.notifications(), [], "Successful delivery adds no separate acceptance toast");
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).receipts.length, 1);
+  assert.equal(flat.journal().receipts.length, 1);
   assert.equal(harness.runtime.flushCompletionBatch(active.context), false);
   assert.equal(harness.sentMessages().length, 1, "Quiet success still durably accepts without resend");
   harness.runtime.close();
 });
 
-test("root completion batches compress foreign-owner descendants into one tree", async () => {
-  const ownerId = "session-tree-root";
-  const rootDir = await writeTerminalRun(
-    ownerId,
-    "tree-root",
-    "generation-tree-root",
-    { deliveryOwnerId: ownerId },
-  );
-  await writeTerminalRun(
-    "session-tree-child",
-    "tree-child",
-    "generation-tree-child",
-    {
-      deliveryOwnerId: ownerId,
-      parent: {
-        run: "tree-root",
-        runInstanceId: "generation-tree-root",
-        stateDir: rootDir,
-      },
-    },
-  );
-  const active = staleContext(ownerId);
-  (active.context as any).isIdle = () => true;
-  const harness = runtimeHarness({ deliveryDebounceMs: 5 });
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
-  await delay(20);
-
-  assert.equal(harness.sentMessages().length, 1);
-  const message = harness.sentMessages()[0]!.message;
-  assert.equal(freshCoreHeaders(message.content).filter(row => Number.isSafeInteger(row.index)).length, 2);
-  const headers = freshCoreHeaders(message.content);
-  assert.deepEqual(headers.map(row => row.run), ["tree-root", "tree-child"]);
-  assert.equal(headers[1].parent_run, "tree-root");
-  assert.deepEqual(active.notifications(), [], "A multi-result tree has no outer count or delivery toast");
-  harness.runtime.projectContext([message], active.context);
-  harness.runtime.close();
-});
-
 test("idle completion debounce snapshots one immutable completion epoch", async (t) => {
-  const ownerId = "session-idle-epoch";
+  const ownerId = "session-idle-epoch", flat = await flatSession(ownerId);
   const active = staleContext(ownerId);
   (active.context as any).isIdle = () => true;
   const harness = runtimeHarness({ deliveryDebounceMs: 500, notificationDelayMs: 1 });
-  harness.setActiveContext(active.context);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
-    harness.runtime.start(active.context, ownerId);
-    await writeTerminalRun(ownerId, "idle-first", "generation-idle-first");
+    flat.start(harness, active.context);
+    await flat.terminal("idle-first", "generation-idle-first");
     harness.watcherOnChange()!(); t.mock.timers.tick(1);
     assert.equal(harness.sentMessages().length, 0);
     t.mock.timers.tick(100);
-    await writeTerminalRun(ownerId, "idle-second", "generation-idle-second");
+    await flat.terminal("idle-second", "generation-idle-second");
     harness.watcherOnChange()!(); t.mock.timers.tick(1);
     t.mock.timers.tick(499); assert.equal(harness.sentMessages().length, 0);
     t.mock.timers.tick(1); assert.equal(harness.sentMessages().length, 1);
@@ -1744,142 +3049,55 @@ test("idle completion debounce snapshots one immutable completion epoch", async 
 });
 
 test("restart finalizes an accepted queued batch without reformatting or resend", async () => {
-  const ownerId = "session-accepted-recovery";
-  const stateDir = await writeTerminalRun(
-    ownerId,
-    "accepted-recovery",
-    "generation-accepted-recovery",
-  );
-  admitRunCompletionBatch({
-    batchId: "accepted-before-restart",
-    members: [{
-      run: "accepted-recovery",
-      run_instance_id: "generation-accepted-recovery",
-      state_dir: stateDir,
-      status: "done",
-      summary: "Old formatter content is irrelevant after acceptance.",
-      terminal_at: "2026-09-01T12:01:00.000Z",
-    }],
-    ownerId,
-    tempDir: extensionTempDir,
-  });
-  markRunCompletionBatchQueued({
-    batchId: "accepted-before-restart",
-    ownerId,
-    tempDir: extensionTempDir,
-  });
-  const active = staleContext(ownerId);
-  (active.context as any).isIdle = () => true;
+  const ownerId = "session-accepted-recovery", flat = await flatSession(ownerId);
+  const stateDir = await flat.terminal("accepted-recovery", "generation-accepted-recovery");
+  const before = staleContext(ownerId); before.context.isIdle = () => false;
+  const first = runtimeHarness(); flat.start(first, before.context);
+  assert.ok(first.runtime.onTurnEnd(completedBoundary(), before.context));
+  assert.ok(advanceDirectRunCompletionBatch({ batchId: flat.journal().completion_batch!.batch_id, ownerId, tempDir: flat.root }, { kind: "queued" }));
+  first.runtime.close();
+  const after = staleContext(ownerId);
+  (after.context as any).isIdle = () => true;
   const harness = runtimeHarness({ deliveryDebounceMs: 5 });
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
+  flat.start(harness, after.context);
   await delay(20);
 
   assert.equal(harness.sentMessages().length, 0);
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch, undefined);
-  assert.equal(
-    JSON.parse(await readFile(join(stateDir, "terminal-handled.json"), "utf8"))
-      .run_instance_id,
-    "generation-accepted-recovery",
-  );
+  assert.equal(flat.journal().completion_batch, undefined);
+  assert.equal(handledGeneration(stateDir), "generation-accepted-recovery");
   harness.runtime.close();
 });
 
 test("pending completion send failures remain durable and retryable", async () => {
-  const ownerId = "session-send-failure";
-  const stateDir = await writeTerminalRun(
-    ownerId,
-    "batch-send-failure",
-    "generation-send-failure",
-  );
-  const active = staleContext(ownerId);
-  (active.context as any).isIdle = () => true;
+  const ownerId = "session-send-failure", flat = await flatSession(ownerId);
+  const stateDir = await flat.terminal("batch-send-failure", "generation-send-failure");
+  const before = staleContext(ownerId);
+  (before.context as any).isIdle = () => true;
   const failing = runtimeHarness({ deliveryDebounceMs: 5, sendFailures: 1 });
-  failing.setActiveContext(active.context);
-  failing.runtime.start(active.context, ownerId);
+  flat.start(failing, before.context);
   await delay(20);
   assert.equal(failing.sendAttempts(), 1);
   assert.equal(failing.callbackErrors(), 1);
-  const pending = readRunDeliveryJournal(extensionTempDir, ownerId).completion_batch;
+  const pending = flat.journal().completion_batch;
   assert.equal(pending?.phase, "pending");
   assert.equal(pending?.attempts, 1);
   assert.match(pending?.last_error ?? "", /simulated completion send failure/);
-  await assert.rejects(readFile(join(stateDir, "terminal-handled.json")), /ENOENT/);
+  unhandled(stateDir);
 
+  const after = staleContext(ownerId);
+  (after.context as any).isIdle = () => true;
   const retry = runtimeHarness({ deliveryDebounceMs: 5 });
-  retry.setActiveContext(active.context);
-  retry.runtime.start(active.context, ownerId);
+  flat.start(retry, after.context);
   await delay(20);
   assert.equal(retry.sentMessages().length, 1);
-  retry.runtime.projectContext([retry.sentMessages()[0]!.message], active.context);
-  assert.equal(
-    JSON.parse(await readFile(join(stateDir, "terminal-handled.json"), "utf8"))
-      .run_instance_id,
-    "generation-send-failure",
-  );
+  retry.runtime.projectContext([retry.sentMessages()[0]!.message], after.context);
+  assert.equal(handledGeneration(stateDir), "generation-send-failure");
   retry.runtime.close();
 });
 
-test("explicit urgent steer reaches Pi before the eventual terminal batch", async () => {
-  const ownerId = "session-urgent-steer";
-  const stateDir = await writeTerminalRun(
-    ownerId,
-    "urgent-steer",
-    "generation-urgent-steer",
-  );
-  const event = appendRunTraceEvent(stateDir, {
-    attention: "steer",
-    kind: "checkpoint.blocked",
-    level: "warning",
-    summary: "Approval required before migration",
-  });
-  const active = staleContext(ownerId);
-  (active.context as any).isIdle = () => true;
-  const harness = runtimeHarness({ deliveryDebounceMs: 5 });
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
-
-  assert.equal(harness.sentMessages().length, 1);
-  const steerMessage = harness.sentMessages()[0]!.message;
-  assert.equal(steerMessage.customType, "pi-actors-run-steer");
-  assert.equal(steerMessage.details.pi_actors_delivery.event_id, event.id);
-  assert.deepEqual(harness.sentMessages()[0]!.options, {
-    deliverAs: "steer",
-    triggerTurn: true,
-  });
-  assert.equal(
-    readRunDeliveryJournal(extensionTempDir, ownerId).steers[0]?.phase,
-    "queued",
-  );
-  harness.runtime.projectContext([steerMessage, steerMessage], active.context);
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).steers.length, 0);
-  assert.equal(
-    readRunTraceEvents(stateDir).some((item: any) =>
-      item.kind === "delivery.steer_presented" && item.data?.event_id === event.id),
-    true,
-  );
-  await assert.rejects(readFile(join(stateDir, "terminal-handled.json")), /ENOENT/);
-
-  harness.runtime.flushCompletionBatch(active.context);
-  assert.equal(harness.sentMessages().length, 2);
-  const completionMessage = harness.sentMessages()[1]!.message;
-  assert.equal(completionMessage.customType, "pi-actors-run-batch");
-  assert.equal(
-    JSON.parse(await readFile(join(stateDir, "terminal-handled.json"), "utf8"))
-      .run_instance_id,
-    "generation-urgent-steer",
-  );
-  assert.deepEqual(
-    readRunDeliveryJournal(extensionTempDir, ownerId).receipts.map((item: any) =>
-      item.kind),
-    ["urgent_steer", "completion_batch"],
-  );
-  harness.runtime.close();
-});
-
 test("canonical urgent steer preserves checkpoint and whole references inside its byte cap", async () => {
-  const ownerId = "session-steer-whole-references";
-  const stateDir = await writeTerminalRun(ownerId, "steer-whole-references", "generation-whole-references");
+  const ownerId = "session-steer-whole-references", flat = await flatSession(ownerId);
+  const stateDir = await flat.terminal("steer-whole-references", "generation-whole-references");
   const paths = (prefix: string) => Array.from({ length: 8 }, (_, index) =>
     "/tmp/steer-refs/" + prefix + index + "/" + Array(35).fill("β".repeat(30)).join("/") + "/result-" + index + ".log");
   const artifacts = paths("artifact-"); const files = paths("file-");
@@ -1887,10 +3105,11 @@ test("canonical urgent steer preserves checkpoint and whole references inside it
     summary: "Approval required before migration", data: {
       artifacts: Object.fromEntries(artifacts.map((path, index) => [String(index), path])), run_files: files,
     } });
-  const active = staleContext(ownerId); active.context.isIdle = () => true;
-  const harness = runtimeHarness(); harness.setActiveContext(active.context);
+  const active = staleContext(ownerId); active.context.isIdle = () => false;
+  const harness = runtimeHarness();
   try {
-    harness.runtime.start(active.context, ownerId);
+    flat.start(harness, active.context);
+    harness.reconciliationInput().reconcile();
     assert.equal(harness.sentMessages().length, 1);
     const message = harness.sentMessages()[0]!.message;
     const text = message.content as string;
@@ -1912,64 +3131,59 @@ test("canonical urgent steer preserves checkpoint and whole references inside it
     }
     assert.ok(totalShown > 0 && totalOmitted > 0);
     assert.equal(totalShown + totalOmitted, 16);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).steers[0]?.content, text);
+    assert.equal(flat.journal().steers[0]?.content, text);
     harness.runtime.projectContext([message], active.context);
-    assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).steers.length, 0);
+    assert.equal(flat.journal().steers.length, 0);
   } finally { harness.runtime.close(); }
 });
 
 test("urgent steer send failure remains durable without stopping observation", async () => {
-  const ownerId = "session-steer-failure";
-  const stateDir = await writeTerminalRun(
-    ownerId,
-    "steer-failure",
-    "generation-steer-failure",
-  );
-  appendRunTraceEvent(stateDir, {
-    attention: "steer",
-    kind: "checkpoint.blocked",
-    summary: "Retry this steer",
-  });
+  const ownerId = "session-steer-failure", flat = await flatSession(ownerId);
+  const stateDir = await flat.terminal("steer-failure", "generation-steer-failure");
+  appendRunTraceEvent(stateDir, { attention: "steer", kind: "checkpoint.blocked", summary: "Retry this steer" });
   const active = staleContext(ownerId);
-  (active.context as any).isIdle = () => true;
-  const harness = runtimeHarness({ deliveryDebounceMs: 5, sendFailures: 1 });
-  harness.setActiveContext(active.context);
-  harness.runtime.start(active.context, ownerId);
-  await delay(20);
+  active.context.isIdle = () => false;
+  active.context.hasPendingMessages = () => false;
+  const harness = runtimeHarness({ sendFailures: 1 });
+  flat.start(harness, active.context);
+  harness.reconciliationInput().reconcile();
+  assert.equal(flat.journal().steers[0]?.phase, "pending");
+  harness.reconciliationInput().reconcile();
 
   assert.equal(harness.callbackErrors(), 0);
   assert.equal(harness.sendAttempts(), 2);
   assert.equal(harness.sentMessages().length, 1);
-  const steer = readRunDeliveryJournal(extensionTempDir, ownerId).steers[0];
+  const steer = flat.journal().steers[0];
   assert.equal(steer?.phase, "queued");
   assert.equal(steer?.attempts, 1);
   assert.match(steer?.last_error ?? "", /simulated completion send failure/);
   harness.runtime.projectContext([harness.sentMessages()[0]!.message], active.context);
+  assert.equal(flat.journal().steers.length, 0);
   harness.runtime.close();
 });
 
 test("Steer diagnostic clipping hides raw tail counts and preserves existing failure evidence", async () => {
   const diagnostics: string[] = [];
   for (const length of [4, 4000, -1, 0, 240, 241]) {
-    const ownerId = "session-steer-diagnostic-" + length;
-    const stateDir = await writeTerminalRun(ownerId, "steer-diagnostic-" + length, "generation-diagnostic-" + length);
+    const ownerId = "session-steer-diagnostic-" + length, flat = await flatSession(ownerId);
+    const stateDir = await flat.terminal("steer-diagnostic", "generation-diagnostic-" + length);
     appendRunTraceEvent(stateDir, { attention: "steer", kind: "checkpoint.blocked", summary: "Checkpoint" });
     const cause = new Error("Original transport cause");
     const message = length < 0 ? "d".repeat(239) + "\ud800tail" : length === 0 ? "## Failure\r\n\r\n- next: authored · keep"
       : length === 240 || length === 241 ? "d".repeat(length) : "d".repeat(239) + "🌍" + "H".repeat(length);
     const error = new Error(message, { cause });
-    const active = staleContext(ownerId); active.context.isIdle = () => true;
+    const active = staleContext(ownerId); active.context.isIdle = () => false;
     const harness = runtimeHarness({ sendFailures: 1, sendError: error });
-    harness.setActiveContext(active.context);
     try {
-      harness.runtime.start(active.context, ownerId);
+      flat.start(harness, active.context);
+      harness.reconciliationInput().reconcile();
       const notice = active.notifications().find(item => item.message.includes('stage: "delivery"'));
       assert.ok(notice);
       assert.equal(notice.level, "error");
       assert.match(notice.message, /\nattention: "steer"\nstage: "delivery"\nresult: "request failed"\ndelivery: "unconfirmed"\npresentation: "unconfirmed"/u);
       if (length < 0) {
         assert.ok(notice.message.endsWith('diagnostic: "unavailable"\ndiagnostic_reason: "malformed legacy preview"\ndiagnostic_omission: "[omitted: unknown]"'));
-        assert.doesNotMatch(notice.message, /\ud800|\ufffd|…/u);
+        assert.doesNotMatch(notice.message, /\ud800|�|…/u);
       } else if (length === 0) {
         assert.ok(notice.message.endsWith("diagnostic: " + JSON.stringify(message)));
         assert.doesNotMatch(notice.message, /diagnostic_omission|^next:/mu);
@@ -1981,7 +3195,7 @@ test("Steer diagnostic clipping hides raw tail counts and preserves existing fai
         assert.doesNotMatch(notice.message, /\[omitted: \d+ chars\]/u);
       }
       assert.equal(Buffer.from(notice.message).toString("utf8"), notice.message);
-      const retained = readRunDeliveryJournal(extensionTempDir, ownerId).steers[0];
+      const retained = flat.journal().steers[0];
       assert.equal(retained?.phase, "pending");
       assert.equal(retained?.attempts, 1);
       assert.equal(retained?.last_error, error.message.replaceAll(/\s+/gu, " ").trim().slice(0, 4096));
@@ -1994,46 +3208,45 @@ test("Steer diagnostic clipping hides raw tail counts and preserves existing fai
 });
 
 test("AX steer diagnostics retain retryable admission and queued recovery without inventing effects or rewriting content", async () => {
-  for (const mode of ["missing_generation", "malformed_checkpoint"] as const) {
-    const ownerId = "ax-diagnostic-" + mode, run = "diagnostic-" + mode;
-    const stateDir = await writeTerminalRun(ownerId, run, "generation-" + mode);
-    if (mode === "missing_generation") {
-      const path = join(stateDir, "run.json"), metadata = JSON.parse(await readFile(path, "utf8")); delete metadata.run_instance_id;
-      await writeFile(path, JSON.stringify(metadata));
-    }
-    const event = appendRunTraceEvent(stateDir, { attention: "steer", kind: "checkpoint.blocked", summary: mode === "malformed_checkpoint" ? "invalid\ud800checkpoint" : "Checkpoint" });
-    const active = staleContext(ownerId); active.context.isIdle = () => true;
-    const harness = runtimeHarness(); harness.setActiveContext(active.context);
+  {
+    const ownerId = "ax-diagnostic-admission", flat = await flatSession(ownerId);
+    const stateDir = await flat.terminal("diagnostic-admission", "generation-admission");
+    const event = appendRunTraceEvent(stateDir, { attention: "steer", kind: "checkpoint.blocked", summary: "invalid\ud800checkpoint" });
+    const active = staleContext(ownerId); active.context.isIdle = () => false;
+    const harness = runtimeHarness();
     try {
-      harness.runtime.start(active.context, ownerId);
+      flat.start(harness, active.context);
+      harness.reconciliationInput().reconcile(); harness.reconciliationInput().reconcile();
       const notices = active.notifications().filter(item => item.message.includes('stage: "admission"'));
       assert.equal(notices.length, 1); assert.equal(notices[0].level, "warning");
       assert.ok(notices[0].message.startsWith('event: ' + JSON.stringify(event.id) + '\nattention: "steer"\nstage: "admission"\nresult: "remains retryable"\ndiagnostic: "'));
-      assert.ok(notices[0].message.includes(mode === "missing_generation" ? "Run generation unavailable." : "Unicode/byte delivery limits"));
+      assert.ok(notices[0].message.includes("Unicode/byte delivery limits"));
       assert.doesNotMatch(notices[0].message, /admission: (?:not applied|refused)|delivery: (?:confirmed|not sent)|handling: confirmed/);
-      assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).steers.length, 0); assert.equal(harness.callbackErrors(), 0);
+      assert.equal(flat.journal().steers.length, 0); assert.equal(harness.callbackErrors(), 0);
     } finally { harness.runtime.close(); }
   }
   for (const evidence of ["unknown", "conflict"] as const) {
-    const ownerId = "ax-diagnostic-recovery-" + evidence, run = "diagnostic-recovery-" + evidence;
-    const stateDir = await writeTerminalRun(ownerId, run, "generation-" + evidence);
+    const ownerId = "ax-diagnostic-recovery-" + evidence, flat = await flatSession(ownerId);
+    const stateDir = await flat.terminal("diagnostic-recovery", "generation-" + evidence);
     const event = appendRunTraceEvent(stateDir, { attention: "steer", kind: "checkpoint.blocked", summary: "Checkpoint" });
-    const active = staleContext(ownerId); active.context.isIdle = () => true;
-    const first = runtimeHarness(); first.setActiveContext(active.context);
+    const before = staleContext(ownerId); before.context.isIdle = () => false;
+    const first = runtimeHarness();
     let exact: any;
-    try { first.runtime.start(active.context, ownerId); exact = first.sentMessages()[0]!.message; } finally { first.runtime.close(); }
-    const before = readRunDeliveryJournal(extensionTempDir, ownerId).steers[0]; assert.ok(before);
+    try { flat.start(first, before.context); first.reconciliationInput().reconcile(); exact = first.sentMessages()[0]!.message; }
+    finally { first.runtime.close(); }
+    const saved = flat.journal().steers[0]; assert.ok(saved);
+    const active = staleContext(ownerId); active.context.isIdle = () => false;
     active.setSessionBranch(evidence === "unknown" ? [{ id: "gap", parentId: "missing", type: "message" }]
       : [{ ...exact, content: exact.content + " conflict", id: "conflict", parentId: null, type: "custom_message" }]);
-    const recovered = runtimeHarness(); recovered.setActiveContext(active.context);
+    const recovered = runtimeHarness();
     try {
-      recovered.runtime.start(active.context, ownerId);
+      flat.start(recovered, active.context);
       const notice = active.notifications().find(item => item.message.includes('stage: "recovery"')); assert.ok(notice);
       assert.equal(notice.level, "warning"); assert.ok(notice.message.startsWith('event: ' + JSON.stringify(event.id) + '\nattention: "steer"\nstage: "recovery"\nevidence: "' + evidence + '"'));
       assert.ok(notice.message.includes('\nphase: "queued"\nreason: '));
       assert.equal(recovered.sendAttempts(), 0); assert.equal(recovered.callbackErrors(), 0);
-      assert.deepEqual(readRunDeliveryJournal(extensionTempDir, ownerId).steers[0], before);
-      assert.equal(exact.content, before.content);
+      assert.deepEqual(flat.journal().steers[0], saved);
+      assert.equal(exact.content, saved.content);
     } finally { recovered.runtime.close(); }
   }
 });
@@ -2041,99 +3254,48 @@ test("AX steer diagnostics retain retryable admission and queued recovery withou
 test("AX steer rollout reuses saved text before new formatting across pending queued and presented recovery", async () => {
   for (const phase of ["pending", "queued", "presented"] as const) {
     const ownerId = "ax-steer-replay-" + phase, run = "ax-steer-" + phase, generation = "generation-ax-steer-" + phase;
-    const stateDir = await writeTerminalRun(ownerId, run, generation);
+    const flat = await flatSession(ownerId), stateDir = await flat.terminal(run, generation);
     const event = appendRunTraceEvent(stateDir, { attention: "steer", kind: "checkpoint.blocked", summary: "invalid\ud800checkpoint" });
     const content = "Run " + run + ": retained older checkpoint\nRun files:\n- Files: `old-partial…";
-    const saved = admitRunSteerEnvelope({ content, eventId: event.id, kind: event.kind, level: "warning", occurredAt: event.ts,
-      ownerId, run, runInstanceId: generation, stateDir, tempDir: extensionTempDir });
+    const saved = admitDirectRunSteerEnvelope({ content, eventId: event.id, kind: event.kind, level: "warning", occurredAt: event.ts,
+      ownerId, run, runInstanceId: generation, stateDir, tempDir: flat.root }, () => true);
     assert.ok(saved);
-    const input = { ownerId, steerId: saved.steer_id, tempDir: extensionTempDir };
-    if (phase !== "pending") markRunSteerQueued(input);
-    if (phase === "presented") markRunSteerPresented(input);
+    const input = { ownerId, steerId: saved.steer_id, tempDir: flat.root };
+    if (phase !== "pending") advanceDirectRunSteer(input, { kind: "queued" }, () => true);
+    if (phase === "presented") advanceDirectRunSteer(input, { kind: "presented" }, () => true);
     const exact = { type: "custom_message", customType: "pi-actors-run-steer", content, display: false,
       details: { pi_actors_delivery: { kind: "urgent_steer", event_id: event.id, steer_id: saved.steer_id } } };
     const active = staleContext(ownerId); active.context.isIdle = () => false;
     if (phase === "queued") active.setSessionBranch([{ ...exact, id: "saved-" + phase, parentId: null }]);
-    const harness = runtimeHarness(); harness.setActiveContext(active.context);
+    const harness = runtimeHarness();
     try {
-      harness.runtime.start(active.context, ownerId);
+      flat.start(harness, active.context);
       assert.equal(harness.callbackErrors(), 0); assert.equal(active.notifications().some(item => /remains retryable|conflicts with a different envelope/.test(item.message)), false);
       if (phase === "pending") {
         assert.equal(harness.sentMessages().length, 1); assert.equal(harness.sentMessages()[0].message.content, content);
-        assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).steers[0].content, content);
+        assert.equal(flat.journal().steers[0].content, content);
         harness.runtime.projectContext([harness.sentMessages()[0].message], active.context);
       } else if (phase === "queued") {
-        assert.equal(harness.sentMessages().length, 0); assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).steers[0].content, content);
+        assert.equal(harness.sentMessages().length, 0); assert.equal(flat.journal().steers[0].content, content);
+        assert.equal(flat.journal().steers[0].phase, "queued", "Session evidence alone waits for exact model context");
         harness.runtime.projectContext([exact], active.context);
       } else assert.equal(harness.sentMessages().length, 0);
-      assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).steers.length, 0);
-      assert.ok(readRunTraceEvents(stateDir).some(item => item.kind === "delivery.steer_presented" && item.data &&
+      assert.equal(flat.journal().steers.length, 0);
+      assert.ok(readTraceTail(stateDir).some(item => item.kind === "delivery.steer_presented" && item.data &&
         typeof item.data === "object" && "event_id" in item.data && item.data.event_id === event.id));
     } finally { harness.runtime.close(); }
   }
 });
 
-test("queued urgent steer waits on exact owned session evidence", async () => {
-  const ownerId = "session-steer-recovery";
-  const stateDir = await writeTerminalRun(
-    ownerId,
-    "steer-recovery",
-    "generation-steer-recovery",
-  );
-  const event = appendRunTraceEvent(stateDir, {
-    attention: "steer",
-    kind: "checkpoint.blocked",
-    summary: "Recover this steer",
-  });
-  const legacyContent = "Run steer-recovery: retained legacy text\nRun files:\n- Files: `old-partial…";
-  admitRunSteerEnvelope({ content: legacyContent, eventId: event.id, kind: event.kind, level: "info",
-    occurredAt: event.ts, ownerId, run: "steer-recovery", runInstanceId: "generation-steer-recovery",
-    stateDir, tempDir: extensionTempDir });
-  const active = staleContext(ownerId);
-  (active.context as any).isIdle = () => true;
-  const first = runtimeHarness({ deliveryDebounceMs: 5 });
-  first.setActiveContext(active.context);
-  first.runtime.start(active.context, ownerId);
-  const exact = first.sentMessages()[0]!.message;
-  assert.equal(exact.content, legacyContent);
-  assert.equal(active.notifications().some(item => /conflicts with a different envelope/.test(item.message)), false);
-  first.runtime.close();
-
-  active.setSessionBranch([{
-    ...exact,
-    id: "session-steer-entry",
-    parentId: null,
-    type: "custom_message",
-  }]);
-  const recovered = runtimeHarness({ deliveryDebounceMs: 5 });
-  recovered.setActiveContext(active.context);
-  recovered.runtime.start(active.context, ownerId);
-  await delay(20);
-  assert.equal(recovered.sentMessages().length, 0);
-  assert.equal(
-    readRunDeliveryJournal(extensionTempDir, ownerId).steers[0]?.phase,
-    "queued",
-  );
-  recovered.runtime.projectContext([exact], active.context);
-  assert.equal(readRunDeliveryJournal(extensionTempDir, ownerId).steers.length, 0);
-  recovered.runtime.close();
-});
-
-test("settled delivery accepts a fresh context wrapper for the same session owner", async () => {
-  const ownerId = "session-context-wrapper";
-  await writeTerminalRun(
-    ownerId,
-    "context-wrapper",
-    "generation-context-wrapper",
-  );
+test("settled delivery accepts a fresh context wrapper of the same manager", async () => {
+  const ownerId = "session-context-wrapper", flat = await flatSession(ownerId);
+  await flat.terminal("context-wrapper", "generation-context-wrapper");
   const started = staleContext(ownerId);
-  const settled = staleContext(ownerId);
-  (settled.context as any).isIdle = () => true;
+  started.context.isIdle = () => false;
   const harness = runtimeHarness({ deliveryDebounceMs: 5 });
-  harness.setActiveContext(started.context);
-  harness.runtime.start(started.context, ownerId);
+  flat.start(harness, started.context);
 
-  assert.equal(harness.runtime.flushCompletionBatch(settled.context), true);
+  assert.equal(harness.runtime.flushCompletionBatch({ ...started.context, isIdle: () => true }), true);
   assert.equal(harness.sentMessages().length, 1);
   assert.match(harness.sentMessages()[0]!.message.content, /context-wrapper/);
   harness.runtime.close();
@@ -2144,147 +3306,134 @@ test("agent settled flush closes a missed-watcher completion race", {
     ? "Node's Windows fs watcher asserts when its watched directory is removed"
     : false,
 }, async () => {
-  const ownerId = "session-settled-race";
-  const definitions = new Map<string, any>();
+  const ownerId = "session-settled-race", root = await mkdtemp(join(agentDir, "flat-settled-"));
   const sent: any[] = [];
-  const extension = createActorExtensionRuntime({
-    getActiveTools: () => [...definitions.keys()],
-    getAllTools: () => [...definitions.values()],
-    getThinkingLevel: () => "off",
-    registerTool: (definition: any) => definitions.set(definition.name, definition),
-    sendMessage: (message: any, options: any) => sent.push({ message, options }),
-    registerMessageRenderer: () => undefined,
-    setActiveTools: () => undefined,
-  } as never);
+  const extension = extensionHarness(root, (message, options) => sent.push({ message, options }));
   const active = staleContext(ownerId);
   (active.context as any).isIdle = () => true;
-  await extension.onSessionStart(active.context);
-  const stateDir = await writeTerminalRun(
-    ownerId,
-    "settled-race",
-    "generation-settled-race",
-  );
+  await extension.onSessionStart(active.context, newSession);
+  const stateDir = join(directRunSessionPaths(root, ownerId)!.directory, "settled-race");
+  claimRunStateDirectory(stateDir, "settled-race");
+  await writeFlatTerminalRun(ownerId, "settled-race", "generation-settled-race", stateDir);
 
   extension.onAgentSettled(active.context);
   assert.equal(sent.length, 1);
   assert.match(sent[0].message.content, /settled-race/);
   extension.onContext([sent[0].message], active.context);
-  assert.equal(
-    JSON.parse(await readFile(join(stateDir, "terminal-handled.json"), "utf8"))
-      .run_instance_id,
-    "generation-settled-race",
-  );
+  assert.equal(handledGeneration(stateDir), "generation-settled-race");
   extension.onAgentSettled(active.context);
   assert.equal(sent.length, 1);
   extension.onSessionShutdown("quit", active.context);
 });
 
-function teardownReports() {
-  const path = join(extensionTempDir, "runs", "teardown");
-  return fs.existsSync(path) ? fs.readdirSync(path).map(name => ({ file: name, ...JSON.parse(fs.readFileSync(join(path, name), "utf8")) })) : [];
-}
-
 test("Parent shutdown binds fresh wrappers once and refuses retired same-owner lifetimes without native actuation", {
   skip: process.platform === "win32" ? "Node's Windows fs watcher asserts when its watched directory is removed" : false,
-}, async () => {
-  for (const stream of [false, true]) {
-    const ownerId = "shutdown-binding-" + stream;
-    const extension = createActorExtensionRuntime({
-      getActiveTools: () => [], getAllTools: () => [], getThinkingLevel: () => "off",
-      registerTool: () => undefined, sendMessage: () => undefined,
-      registerMessageRenderer: () => undefined, setActiveTools: () => undefined,
-    } as never, undefined, stream ? () => true : undefined);
-    const start = (ctx: any) => extension.onSessionStart(ctx, { type: "session_start", reason: "new" });
-    try {
-      const alpha = staleContext(ownerId);
-      await start(alpha.context);
-      const beforeReports = teardownReports(), before = beforeReports.length;
-      const foreign = staleContext(ownerId);
-      extension.onSessionShutdown("quit", foreign.context);
-      extension.onSessionShutdown("quit", { get sessionManager() { throw new Error("Unknown stale wrapper"); } } as never);
-      assert.equal(teardownReports().length, before, "Equal logical ids and unknown invalidated wrappers cannot identify the current lifetime");
-      const fresh = { ...alpha.context };
-      extension.onSessionShutdown("quit", fresh);
-      const report = teardownReports().find(item => !beforeReports.some(old => old.file === item.file));
-      assert.equal(teardownReports().length, before + 1);
-      assert.equal(report.ownerId, ownerId);
-      assert.equal(report.trigger, "session_shutdown:quit");
-      assert.equal(report.attempted, 0, "Controlled sessions have no live workload or native actuation");
-      alpha.makeStale();
-      assert.doesNotThrow(() => extension.onSessionShutdown("quit", alpha.context));
-      extension.onSessionShutdown("quit", fresh);
-      assert.equal(teardownReports().length, before + 1, "The lifetime is consumed once");
+}, async (t) => {
+  const ownerId = "shutdown-binding", root = await mkdtemp(join(agentDir, "flat-shutdown-"));
+  const fault = new Error("Controlled completion callback failure");
+  let failSend = false;
+  const extension = extensionHarness(root, () => { if (failSend) throw fault; });
+  const start = (ctx: any) => extension.onSessionStart(ctx, newSession);
+  // Count attempts across every logical session this journey admits.
+  const owners = [ownerId, `${ownerId}-b`, `${ownerId}-reentrant`, `${ownerId}-replacement`, `${ownerId}-failure`];
+  const directories: string[] = [];
+  const seed = (owner: string) => directories.push(seedUnprovenRun(root, owner));
+  const attempts = () => directories.flatMap(directory => teardownAttempts(directory));
+  refuseSignals(t);
+  try {
+    const alpha = staleContext(ownerId);
+    await start(alpha.context);
+    seed(ownerId);
+    const foreign = staleContext(ownerId);
+    extension.onSessionShutdown("quit", foreign.context);
+    extension.onSessionShutdown("quit", { get sessionManager() { throw new Error("Unknown stale wrapper"); } } as never);
+    assert.equal(attempts().length, 0, "Equal logical ids and unknown invalidated wrappers cannot identify the current lifetime");
+    const fresh = { ...alpha.context };
+    extension.onSessionShutdown("quit", fresh);
+    assert.deepEqual(attempts().map(row => [row.owner_id, row.trigger, row.outcome]), [[ownerId, "session_shutdown:quit", "failed"]]);
+    alpha.makeStale();
+    assert.doesNotThrow(() => extension.onSessionShutdown("quit", alpha.context));
+    extension.onSessionShutdown("quit", fresh);
+    assert.equal(attempts().length, 1, "The lifetime is consumed once");
 
-      const old = staleContext(ownerId), returned = staleContext(ownerId);
-      await start(old.context);
-      const oldWrapper = { ...old.context };
-      await start(staleContext(ownerId + "-b").context);
-      await start(returned.context);
-      old.makeStale();
-      const retiredCount = teardownReports().length;
-      assert.doesNotThrow(() => extension.onSessionShutdown("quit", old.context));
-      extension.onSessionShutdown("quit", oldWrapper);
-      assert.equal(teardownReports().length, retiredCount, "A B A cannot revive an old original context or manager");
-      returned.makeStale();
-      assert.doesNotThrow(() => extension.onSessionShutdown("quit", returned.context));
-      assert.equal(teardownReports().length, retiredCount + 1, "The current captured context needs no stale getter read");
+    const old = staleContext(ownerId), returned = staleContext(ownerId);
+    await start(old.context);
+    const oldWrapper = { ...old.context };
+    await start(staleContext(owners[1]!).context);
+    await start(returned.context);
+    old.makeStale();
+    const retiredCount = attempts().length;
+    assert.doesNotThrow(() => extension.onSessionShutdown("quit", old.context));
+    extension.onSessionShutdown("quit", oldWrapper);
+    assert.equal(attempts().length, retiredCount, "A B A cannot revive an old original context or manager");
+    returned.makeStale();
+    assert.doesNotThrow(() => extension.onSessionShutdown("quit", returned.context));
+    assert.equal(attempts().length, retiredCount + 1, "The current captured context needs no stale getter read");
 
-      await start(oldWrapper);
-      extension.onSessionShutdown("quit", oldWrapper);
-      assert.equal(teardownReports().length, retiredCount + 1, "A reused retired manager cannot mint new shutdown authority");
+    await start(oldWrapper);
+    extension.onSessionShutdown("quit", oldWrapper);
+    assert.equal(attempts().length, retiredCount + 1, "A reused retired manager cannot mint new shutdown authority");
 
-      const reentrant = staleContext(ownerId + "-reentrant"), replacement = staleContext(ownerId + "-replacement");
-      await start(reentrant.context);
-      let nextStart: Promise<void> | undefined;
-      extension.onSessionShutdown("quit", { get sessionManager() {
-        nextStart = start(replacement.context);
-        return reentrant.context.sessionManager;
-      } } as never);
-      await nextStart;
-      assert.equal(teardownReports().length, retiredCount + 1, "A replacement during wrapper validation withholds the old teardown");
-      extension.onSessionShutdown("quit", { ...replacement.context });
-      assert.equal(teardownReports().length, retiredCount + 2);
+    const reentrant = staleContext(owners[2]!), replacement = staleContext(owners[3]!);
+    await start(reentrant.context);
+    seed(owners[2]!);
+    let nextStart: Promise<void> | undefined;
+    extension.onSessionShutdown("quit", { get sessionManager() {
+      nextStart = start(replacement.context);
+      return reentrant.context.sessionManager;
+    } } as never);
+    await nextStart;
+    seed(owners[3]!);
+    assert.equal(attempts().length, retiredCount + 1, "A replacement during wrapper validation withholds the old teardown");
+    extension.onSessionShutdown("quit", { ...replacement.context });
+    assert.equal(attempts().length, retiredCount + 2);
 
-      const failedUi = staleContext(ownerId + "-ui-failure");
-      failedUi.context.mode = "tui";
-      await start(failedUi.context);
-      failedUi.context.ui.setStatus = () => { throw new Error("Controlled shutdown UI failure"); };
-      await delay(1_050);
-      assert.ok(failedUi.notifications().some(item => item.message.includes("Controlled shutdown UI failure")));
-      const failedUiCount = teardownReports().length;
-      extension.onSessionShutdown("reload", { ...failedUi.context });
-      assert.equal(teardownReports().length, failedUiCount + 1, "UI callback failure does not erase the parent shutdown binding");
-    } finally {
-      const cleanup = staleContext(ownerId + "-cleanup");
-      await start(cleanup.context);
-      extension.onSessionShutdown("quit", cleanup.context);
-    }
+    const failing = staleContext(owners[4]!);
+    failing.context.isIdle = () => true;
+    await start(failing.context);
+    seed(owners[4]!);
+    const terminal = join(directRunSessionPaths(root, owners[4]!)!.directory, "failed-callback");
+    claimRunStateDirectory(terminal, "failed-callback");
+    await writeFlatTerminalRun(owners[4]!, "failed-callback", "generation-failed-callback", terminal);
+    failSend = true;
+    assert.throws(() => extension.onAgentSettled(failing.context), error => error === fault);
+    await delay(250);
+    assert.ok(failing.notifications().some(item => item.message.includes(fault.message)));
+    const failedCount = attempts().length;
+    extension.onSessionShutdown("reload", { ...failing.context });
+    assert.ok(attempts().length > failedCount, "A completion callback failure does not erase the parent shutdown binding");
+  } finally {
+    failSend = false;
+    const cleanup = staleContext(ownerId + "-cleanup");
+    await start(cleanup.context);
+    extension.onSessionShutdown("quit", cleanup.context);
   }
 });
 
-test("Actual default SDK shutdown routes each outgoing session through captured-owner teardown without model calls", async () => {
+test("Actual SDK shutdown routes each outgoing session through captured-owner teardown without model calls", async (t) => {
   const { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const root = await mkdtemp(join(agentDir, "flat-sdk-shutdown-"));
   const scopes: any[] = [], errors: unknown[] = [];
+  refuseSignals(t);
   const factory = async ({ cwd, sessionManager, sessionStartEvent }: any) => {
     const scope: any = {}; scopes.push(scope);
     const services = await createAgentSessionServices({ cwd, agentDir,
       settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
       resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
         extensionFactories: [pi => {
-          scope.kernel = createActorExtensionRuntime(pi);
-          pi.on("session_start", async (event, ctx) => { scope.ctx = ctx; scope.ownerId = ctx.sessionManager.getSessionId(); await scope.kernel.onSessionStart(ctx, event); });
+          scope.kernel = createActorExtensionRuntime(pi, root);
+          pi.on("session_start", async (event, ctx) => {
+            scope.ctx = ctx; scope.ownerId = ctx.sessionManager.getSessionId();
+            // A resumed logical session reuses its retained flat directory.
+            await scope.kernel.onSessionStart(ctx, event);
+          });
           pi.on("session_shutdown", (event, ctx) => {
             assert.notEqual(ctx, scope.ctx, "Actual SDK supplies a fresh shutdown context");
             assert.equal(ctx.sessionManager, scope.ctx.sessionManager);
-            const before = teardownReports();
+            const directory = seedUnprovenRun(root, scope.ownerId, `shutdown-${scopes.indexOf(scope)}`);
             scope.kernel.onSessionShutdown(event.reason, ctx);
-            const after = teardownReports();
-            assert.equal(after.length, before.length + 1);
-            const report = after.find(item => !before.some(old => old.file === item.file));
-            assert.equal(report?.ownerId, scope.ownerId);
-            assert.equal(report?.trigger, "session_shutdown:" + event.reason);
-            assert.ok(report);
-            assert.equal(report.attempted, 0, "This real lifecycle fixture starts no Actor or native workload");
+            assert.deepEqual(teardownAttempts(directory).map(row => [row.owner_id, row.trigger]),
+              [[scope.ownerId, "session_shutdown:" + event.reason]]);
             scope.shutdown = event.reason;
           });
         }] } });
@@ -2298,6 +3447,7 @@ test("Actual default SDK shutdown routes each outgoing session through captured-
   sdk.setRebindSession(bind);
   try {
     await bind(sdk.session);
+    assert.equal((await sdk.newSession()).cancelled, false);
     const first = scopes.at(-1), file = sdk.session.sessionManager.getSessionFile()!;
     sdk.session.sessionManager.appendMessage({ role: "user", content: "Controlled shutdown fork point", timestamp: Date.now() });
     const forkPoint = sdk.session.sessionManager.getLeafId()!;
@@ -2319,27 +3469,22 @@ test("a delayed old-session shutdown cannot close the replacement runtime", {
     ? "Node's Windows fs watcher asserts when its watched directory is removed"
     : false,
 }, async () => {
-  const definitions = new Map<string, any>();
-  const extension = createActorExtensionRuntime({
-    getActiveTools: () => [...definitions.keys()],
-    getAllTools: () => [...definitions.values()],
-    getThinkingLevel: () => "off",
-    registerTool: (definition: any) => definitions.set(definition.name, definition),
-    sendMessage: () => undefined,
-    registerMessageRenderer: () => undefined,
-    setActiveTools: () => undefined,
-  } as never);
+  const root = await mkdtemp(join(agentDir, "flat-delayed-shutdown-"));
+  const sent: unknown[] = [];
+  const extension = extensionHarness(root, message => sent.push(message));
   const alpha = staleContext("session-alpha");
   const beta = staleContext("session-beta");
-  beta.context.mode = "tui";
-  await extension.onSessionStart(alpha.context);
-  await extension.onSessionStart(beta.context);
-  const betaStatusCalls = beta.statusCalls();
+  beta.context.isIdle = () => true;
+  await extension.onSessionStart(alpha.context, newSession);
+  await extension.onSessionStart(beta.context, newSession);
   alpha.makeStale();
 
   assert.doesNotThrow(() => extension.onSessionShutdown("quit", alpha.context));
-  await delay(1_050);
-  assert.equal(beta.statusCalls() > betaStatusCalls, true);
+  const directory = join(directRunSessionPaths(root, "session-beta")!.directory, "beta-run");
+  claimRunStateDirectory(directory, "beta-run");
+  await writeFlatTerminalRun("session-beta", "beta-run", "generation-beta", directory);
+  extension.onAgentSettled(beta.context);
+  assert.equal(sent.length, 1);
   extension.onSessionShutdown("quit", beta.context);
 });
 
@@ -2348,18 +3493,9 @@ test("extension shutdown never re-reads an invalidated context", {
     ? "Node's Windows fs watcher asserts when its watched directory is removed"
     : false,
 }, async () => {
-  const definitions = new Map<string, any>();
-  const extension = createActorExtensionRuntime({
-    getActiveTools: () => [...definitions.keys()],
-    getAllTools: () => [...definitions.values()],
-    getThinkingLevel: () => "off",
-    registerTool: (definition: any) => definitions.set(definition.name, definition),
-    sendMessage: () => undefined,
-    registerMessageRenderer: () => undefined,
-    setActiveTools: () => undefined,
-  } as never);
+  const extension = extensionHarness(await mkdtemp(join(agentDir, "flat-invalidated-")));
   const stale = staleContext();
-  await extension.onSessionStart(stale.context);
+  await extension.onSessionStart(stale.context, newSession);
   stale.makeStale();
 
   assert.doesNotThrow(() => extension.onSessionShutdown("quit", stale.context));

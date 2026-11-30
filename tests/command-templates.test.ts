@@ -22,11 +22,7 @@ import {
   resolveInheritedDefaultReferences,
   splitCommandTemplate,
   type CommandTemplateExecResult,
-  type CommandTemplateAttemptReceipt,
 } from "../lib/command-templates.ts";
-import {
-  createHash,
-} from "node:crypto";
 import {
   type ChildProcess,
 } from "node:child_process";
@@ -332,6 +328,22 @@ test("Command templates resolve ternary placeholders", () => {
   );
   assert.deepEqual(enabled.args, ["recipes", "--all"]);
   assert.deepEqual(disabled.args, ["recipes"]);
+});
+
+test("Command templates omit empty words from native argv even when quoted", async () => {
+  const template = {
+    template: "{node} -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- first \"{maybe}\" {all?--all:} '' --value={maybe} last",
+    defaults: { maybe: "", all: false },
+  };
+  for (const [values, expected] of [
+    [{}, ["first", "--value=", "last"]],
+    [{ maybe: "two words", all: true }, ["first", "two words", "--all", "--value=two words", "last"]],
+  ] as const) {
+    const { command, args } = buildCommandTemplateInvocation(template, { node: process.execPath, ...values }, process.cwd());
+    const result = await execCommandTemplate(command, args, { timeout: 5000 });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), expected);
+  }
 });
 
 test("Command templates resolve nullish coalescing placeholders", () => {
@@ -643,29 +655,19 @@ async function fixture(t: TestContext) {
   return { root, retain };
 }
 
-test("A fresh managed handle is observed synchronously inside admission after stream/exit management", async (t) => {
+test("Admission sees a managed process with its stream and exit handlers attached", async (t) => {
   const { root, retain } = await fixture(t);
-  let inAdmission = false;
   let observed = false;
   const result = await execCommandTemplate(process.execPath, ["-e", "console.log('managed output')"], {
     captureDir: join(root, "captures"),
     admitSpawn: (start) => {
-      inAdmission = true;
-      try {
-        const child = retain(start());
-        assert.equal(observed, true);
-        return child;
-      } finally { inAdmission = false; }
-    },
-    onAttemptManaged: (context) => {
+      const child = retain(start());
       observed = true;
-      assert.equal(inAdmission, true);
-      assert.equal(Object.isFrozen(context), true);
-      assert.equal(context.attempt, 1);
-      assert.equal(context.process.stdout!.listenerCount("data") > 0, true);
-      assert.equal(context.process.stderr!.listenerCount("data") > 0, true);
-      assert.equal(context.process.listenerCount("error") > 0, true);
-      assert.equal(context.process.listenerCount("close") > 0, true);
+      assert.equal(child.stdout!.listenerCount("data") > 0, true);
+      assert.equal(child.stderr!.listenerCount("data") > 0, true);
+      assert.equal(child.listenerCount("error") > 0, true);
+      assert.equal(child.listenerCount("close") > 0, true);
+      return child;
     },
   });
   assert.equal(result.code, 0);
@@ -673,39 +675,21 @@ test("A fresh managed handle is observed synchronously inside admission after st
   assert.match(result.stdout, /managed output/);
 });
 
-test("Managed-observer failure retains complete streams and native exit before rejecting without retry", async (t) => {
-  const { root, retain } = await fixture(t);
-  const primary = Object.freeze(new Error("birth observer rejected"));
-  const secondary = Object.freeze(new Error("completion observer rejected"));
-  let closed: number | null | undefined;
-  let completed = 0;
-  let managed = 0;
-  await assert.rejects(() => execCommandTemplate(process.execPath, ["-e", "console.log('retained stdout');console.error('retained stderr');process.exit(7)"], {
-    retry: 3, captureDir: join(root, "captures"),
-    onAttemptManaged: ({ process }) => { managed++; retain(process); throw primary; },
-    onAttemptComplete: (receipt) => { completed++; closed = receipt.nativeExitCode; throw secondary; },
-  }), (error) => error === primary);
-  assert.equal(managed, 1);
-  assert.equal(completed, 1);
-  assert.equal(closed, 7);
-  assert.match(await readFile(join(root, "captures", "attempt-001", "stdout.log"), "utf8"), /retained stdout/);
-  assert.match(await readFile(join(root, "captures", "attempt-001", "stderr.log"), "utf8"), /retained stderr/);
-  assert.equal(existsSync(join(root, "captures", "attempt-002")), false);
-});
-
-test("Admission failure after managed spawn cannot orphan capture or replace the original failure", async (t) => {
+test("Admission failure after spawn keeps complete streams and native exit, rejects once and never retries", async (t) => {
   const { root, retain } = await fixture(t);
   const primary = Object.freeze(new Error("admission failed after native start"));
+  const secondary = Object.freeze(new Error("completion observer rejected"));
   let completions = 0;
   let exitCode: number | null | undefined;
-  await assert.rejects(() => execCommandTemplate(process.execPath, ["-e", "console.log('captured despite admission failure');process.exit(7)"], {
+  await assert.rejects(() => execCommandTemplate(process.execPath, ["-e", "console.log('retained stdout');console.error('retained stderr');process.exit(7)"], {
     retry: 3, captureDir: join(root, "captures"),
     admitSpawn: (start) => { retain(start()); throw primary; },
-    onAttemptComplete: (receipt) => { completions++; exitCode = receipt.nativeExitCode; },
+    onAttemptComplete: (receipt) => { completions++; exitCode = receipt.nativeExitCode; throw secondary; },
   }), (error) => error === primary);
   assert.equal(completions, 1);
   assert.equal(exitCode, 7);
-  assert.match(await readFile(join(root, "captures", "attempt-001", "stdout.log"), "utf8"), /captured despite admission failure/);
+  assert.match(await readFile(join(root, "captures", "attempt-001", "stdout.log"), "utf8"), /retained stdout/);
+  assert.match(await readFile(join(root, "captures", "attempt-001", "stderr.log"), "utf8"), /retained stderr/);
   assert.equal(existsSync(join(root, "captures", "attempt-002")), false);
 });
 
@@ -722,13 +706,12 @@ test("Capture preparation failure occurs before any native process is created", 
   assert.equal(await readFile(blocked, "utf8"), "preserved");
 });
 
-test("Denied admission never creates captures or invokes managed/settled observers", async (t) => {
+test("Denied admission never creates captures or invokes the settled observer", async (t) => {
   const { root } = await fixture(t);
   const primary = new Error("not admitted");
   await assert.rejects(() => execCommandTemplate(process.execPath, [], {
     captureDir: join(root, "captures"),
     admitSpawn: () => { throw primary; },
-    onAttemptManaged: () => assert.fail("Denied attempt became managed"),
     onAttemptComplete: () => assert.fail("Denied attempt became settled"),
   }), (error) => error === primary);
   assert.equal(existsSync(join(root, "captures")), false);
@@ -761,52 +744,45 @@ test("A retained factory expires when admission returns or throws without starti
     const { root, retain } = await fixture(t);
     const primary = new Error("admission closed");
     let saved: (() => ChildProcess) | undefined;
-    let managed = 0;
     let completed = 0;
     await assert.rejects(() => execCommandTemplate(process.execPath, ["-e", "console.log('late child must not run')"], {
       captureDir: join(root, "captures"),
       admitSpawn: (start) => { saved = start; if (throws) throw primary; return {} as ChildProcess; },
-      onAttemptManaged: () => { managed++; },
       onAttemptComplete: () => { completed++; },
     }), (error) => throws ? error === primary : /must invoke/.test(String(error)));
     assert.ok(saved);
     assert.throws(() => retain(saved!()), /admission window is closed/);
-    assert.equal(managed, 0);
     assert.equal(completed, 0);
     assert.equal(existsSync(join(root, "captures")), false);
   }
 });
 
-test("Completed capture receipts retain a kernel-only digest of observed raw stdout, never the clipped memory tail or a UTF-8 certificate", async t => {
+test("Complete captures keep the raw stdout bytes behind the clipped memory tail", async t => {
   for (const bytes of [Buffer.from("\uFEFFHEAD🌍" + "x".repeat(2048) + "TAIL\uFFFD"), Buffer.from([0xff, ...Buffer.from("prefix-tail")])]) {
-    const { root, retain } = await fixture(t); let receipt: CommandTemplateAttemptReceipt | undefined;
+    const { root, retain } = await fixture(t);
     const result = await execCommandTemplate(process.execPath, ["-e", `const bytes=Buffer.from(${JSON.stringify([...bytes])});process.stdout.write(bytes.subarray(0,2));setTimeout(()=>process.stdout.write(bytes.subarray(2)),10)`], {
-      captureDir: join(root, "captures"), captureLimitBytes: 8,
-      onAttemptManaged: ({ process }) => { retain(process); }, onAttemptComplete: value => { receipt = value; },
+      captureDir: join(root, "captures"), captureLimitBytes: 8, admitSpawn: (start) => retain(start()),
     });
-    assert.ok(receipt); assert.equal(Object.isFrozen(receipt), true);
-    assert.equal(receipt.stdoutSha256, createHash("sha256").update(bytes).digest("hex"));
-    assert.equal(result.stdoutTruncated, true); assert.notEqual(receipt.stdoutSha256, createHash("sha256").update(result.stdout).digest("hex"));
+    assert.equal(result.stdoutTruncated, true);
     assert.deepEqual(await readFile(result.stdoutFile!), bytes);
-    assert.equal(Object.hasOwn(result, "stdoutSha256"), false); assert.equal(Object.hasOwn(receipt.result, "stdoutSha256"), false);
   }
 });
 
 test("Capture-write failures drain both streams, retain bounded tails, and cannot replace an earlier error", async (t) => {
   const { root, retain } = await fixture(t);
-  const primary = new Error("earlier managed observer failure");
+  const primary = new Error("earlier admission failure");
   let receipt: Readonly<CommandTemplateExecResult> | undefined;
   await assert.rejects(() => execCommandTemplate(process.execPath, ["-e", "process.stdout.write('stdout-prefix→tail\\n');process.stderr.write('stderr-prefix→tail\\n');process.exit(7)"], {
     retry: 3, captureLimitBytes: 8, captureDir: join(root, "captures"),
-    onAttemptManaged: ({ process }) => {
-      retain(process);
+    admitSpawn: (start) => {
+      retain(start());
       for (const name of ["stdout", "stderr"]) {
         const file = join(root, "captures", "attempt-001", `${name}.log`);
         rmSync(file); mkdirSync(file);
       }
       throw primary;
     },
-    onAttemptComplete: ({ result, nativeExitCode, stdoutSha256 }) => { receipt = result; assert.equal(nativeExitCode, 7); assert.equal(stdoutSha256, undefined); },
+    onAttemptComplete: ({ result, nativeExitCode }) => { receipt = result; assert.equal(nativeExitCode, 7); },
   }), (error) => error === primary);
   assert.ok(receipt);
   assert.equal(receipt.stdoutCaptureIncomplete, true);
@@ -845,8 +821,8 @@ test("A capture-only failure preserves its error and separates observed from ret
       (async()=>{process.stdout.write('first\\n');await wait(${JSON.stringify(first)});process.stdout.write('second\\n');
       await wait(${JSON.stringify(second)});process.stdout.write('tail\\n');process.exitCode=7})()`], {
       retry: 3, captureLimitBytes: 8, captureDir: join(root, "captures"), timeout: 5000,
-      onAttemptManaged: ({ process }) => { retain(process); },
-      onAttemptComplete: ({ result, nativeExitCode, stdoutSha256 }) => { receipt = result; assert.equal(nativeExitCode, 7); assert.equal(stdoutSha256, undefined); },
+      admitSpawn: (start) => retain(start()),
+      onAttemptComplete: ({ result, nativeExitCode }) => { receipt = result; assert.equal(nativeExitCode, 7); },
     }), (error) => error === primary);
   } finally { fs.appendFileSync = original; syncBuiltinESMExports(); }
   assert.ok(receipt);
@@ -860,13 +836,13 @@ test("A capture-only failure preserves its error and separates observed from ret
   assert.equal(existsSync(join(root, "captures", "attempt-002")), false);
 });
 
-test("An error on an already-live managed handle is not accepted as native exit", async (t) => {
+test("An error on an already-live process handle is not accepted as native exit", async (t) => {
   const { root, retain } = await fixture(t);
   const primary = new Error("live process error, not exit");
   let completions = 0;
   await assert.rejects(() => execCommandTemplate(process.execPath, ["-e", "console.log('still managed');process.exit(7)"], {
     retry: 3, captureDir: join(root, "captures"),
-    onAttemptManaged: ({ process }) => { retain(process); process.emit("error", primary); },
+    admitSpawn: (start) => { const child = retain(start()); child.emit("error", primary); return child; },
     onAttemptComplete: ({ result, nativeExitCode }) => {
       completions++; assert.equal(nativeExitCode, 7); assert.match(result.stdout, /still managed/);
     },
@@ -874,21 +850,21 @@ test("An error on an already-live managed handle is not accepted as native exit"
   assert.equal(completions, 1);
 });
 
-test("Normal retries expose distinct managed attempts and spawn errors fabricate no native exit", async (t) => {
+test("Normal retries admit each attempt and spawn errors fabricate no native exit", async (t) => {
   const { root } = await fixture(t);
   const marker = join(root, "count");
   const attempts: number[] = [];
   const result = await execCommandTemplate(process.execPath, ["-e", `const fs=require('node:fs');const p=${JSON.stringify(marker)};
     const n=fs.existsSync(p)?Number(fs.readFileSync(p,'utf8'))+1:1;fs.writeFileSync(p,String(n));process.exit(n<3?7:0);`], {
     retry: 3,
-    onAttemptManaged: (context) => { attempts.push(context.attempt); },
+    admitSpawn: (start) => start(), onAttemptComplete: ({ attempt }) => { attempts.push(attempt); },
   });
   assert.equal(result.code, 0);
   assert.deepEqual(attempts, [1, 2, 3]);
   let unknownBirth = false;
   let unknownExit = false;
   const failed = await execCommandTemplate(join(root, "missing-executable"), [], {
-    onAttemptManaged: (context) => { unknownBirth = context.process.pid === undefined; },
+    admitSpawn: (start) => { const child = start(); unknownBirth = child.pid === undefined; return child; },
     onAttemptComplete: (receipt) => { unknownExit = !Object.hasOwn(receipt, "nativeExitCode"); },
   });
   assert.equal(failed.code, 1);

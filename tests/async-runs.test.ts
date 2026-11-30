@@ -3,11 +3,12 @@ import "./test-environment.mjs";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
+import { readRunCompletionOutput } from "../lib/runs-outcomes.ts";
 import { mutationLockPath, writeJsonAtomic, writeTextAtomic } from "../lib/file-state.ts";
-import { acquireStateStartLock } from "../lib/runs-start.ts";
+import { cleanupExpiredRuns, RUN_MAX_AGE_MS } from "../lib/runs-retention.ts";
+import { acquireStateStartLock, runLifecycleLockTarget } from "../lib/runs-start.ts";
 import { signalOwnedRunProcess } from "../lib/runs-control.ts";
 import assert from "node:assert/strict";
-import { parseDocument } from "yaml";
 import childProcess, {
   execFile,
 } from "node:child_process";
@@ -31,7 +32,10 @@ import {
 import {
   basename, join,
 } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { parseDocument } from "yaml";
+import { readObservedTrace, readTraceTail } from "./fixtures/trace-tail.ts";
+import { fixtureRunDir, startFixtureRun } from "./fixtures/flat-launch.ts";
 import {
   describe,
 } from "node:test";
@@ -43,59 +47,52 @@ import {
   pathToFileURL,
 } from "node:url";
 import {
-  archiveRun,
-  cancelRun,
-  getRunProcessSignalPlan,
+  admitDirectRunSession,
   getRunStatus,
+  getRunProcessSignalPlan,
+  killDirectRun,
   killRun,
-  listRuns,
-  pruneRun,
-  readRunStateIndex,
-  rebuildRunStateIndex,
-  startRun,
-  tailRun,
-  teardownRunsOwnedByParent,
+  observeRetainedDirectRunSession,
+  planDirectRunSessionSeed,
+  startDirectSessionRun,
+  teardownDirectSessionRuns,
   sendRunControl,
 } from "../lib/async-runs.ts";
-import { runContextExportPaths } from "../lib/runs-context-index.ts";
+import { observeDirectActorInspectorList } from "../lib/inspector.ts";
+import { bindFixtureBirth, captureFixtureBirths, joinFixtureRunners, requireFreshFixtureAbsence, throwFixtureErrors } from "./fixtures/runner-completion.ts";
+import { observeDirectRunDeliveryJournal } from "../lib/run-delivery.ts";
+import { observeNamedDirectRunSlot } from "../lib/runs-index.ts";
+import { reserveDirectRunName } from "../lib/runs-naming.ts";
+import { RUN_OUTCOME_PROTOCOL } from "../lib/runs-outcomes.ts";
 import {
+  createDirectRunAttentionState,
   createRunUiObservationState,
-  executeRunRetirements,
+  formatRunSteerMessage,
+  observeDirectRunAttention,
+  type RunAttentionEvent,
+  readDirectRunDeliverySnapshot,
   pruneRunUiObservationState,
-  readRunUiSnapshot,
-  summarizeRuns,
 } from "../lib/observability.ts";
 import * as Limits from "../lib/limits.ts";
 import { compactAsyncRunStatus } from "../lib/tools-response.ts";
-import {
-  readProcessLiveness,
-  readProcessIdentity,
-} from "../lib/runs-process.ts";
+import { readProcessLiveness, readProcessIdentity } from "../lib/runs-process.ts";
 import {
   appendRunControlInStateDir,
-  readRunControlsFromStateDir,
   updateRunControlStatusInStateDir,
 } from "../lib/runs-controls.ts";
+import { readControlRecords } from "./fixtures/control-records.ts";
 import {
   appendRunTraceEvent,
   summarizeRunTraceJournal,
-  readRunTraceJournal,
 } from "../lib/runs-trace.ts";
-import {
-  pruneTerminalRun,
-} from "../lib/runs-retention.ts";
 import {
   createActiveSkillRecipeContext,
 } from "../lib/recipes-references.ts";
+import { claimRunStateDirectory } from "./fixtures/run-directory.ts";
 import {
-  claimRunStateDirectory,
-} from "../lib/runs-ownership.ts";
-import {
+  directRunSessionPaths,
   getRunStateRoot,
 } from "../lib/paths.ts";
-import {
-  readRecipeUsage,
-} from "../lib/recipes-usage.ts";
 
 // Await each contract group so environment restoration and teardown finish before the next group builds.
 await describe("Run lifecycle", { concurrency: false }, async () => {
@@ -104,6 +101,273 @@ await describe("Run lifecycle", { concurrency: false }, async () => {
  * Covers detached state files, status/list/tail, and cancellation stale-state behavior
  */
 
+
+test("Flat session seed is inert and both exact-owner readers accept its records", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-session-seed-"));
+  const owner = "previously saved — Pi session";
+  try {
+    const old = join(root, "runs", "old-run");
+    await mkdir(old, { recursive: true });
+    await writeFile(join(old, "run.json"), "legacy sentinel");
+    const forbidden = () => assert.fail("Seed construction must not consult or alter any filesystem state");
+    const probes = (["lstatSync", "mkdirSync", "openSync", "writeFileSync"] as const).map(name => t.mock.method(fs, name, forbidden));
+    syncBuiltinESMExports();
+    let seed: ReturnType<typeof planDirectRunSessionSeed>;
+    try {
+      assert.equal(planDirectRunSessionSeed(root, "_unowned"), undefined);
+      assert.equal(planDirectRunSessionSeed("relative", owner), undefined);
+      seed = planDirectRunSessionSeed(root, owner);
+    } finally { for (const probe of probes) probe.mock.restore(); syncBuiltinESMExports(); }
+    assert.ok(seed && Object.isFrozen(seed) && Object.isFrozen(seed.files) && seed.files.every(Object.isFrozen));
+    const paths = directRunSessionPaths(root, owner)!;
+    assert.equal(seed.directory, paths.directory);
+    assert.deepEqual(seed.files.map(file => file.path), [paths.ledgerPath, paths.deliveryPath]);
+    assert.deepEqual(await readdir(root), ["runs"]);
+
+    // Deliberately prepared by the fixture: this is not a bootstrap or directory-claim witness.
+    await mkdir(seed.directory);
+    for (const { path, text } of seed.files) writeTextAtomic(path, text, { createParent: false, exclusive: true });
+    const retained = observeRetainedDirectRunSession(root, owner, () => true);
+    assert.ok(retained?.unchanged());
+    for (const { path, text } of seed.files) {
+      await rm(path);
+      assert.equal(observeRetainedDirectRunSession(root, owner, () => true), undefined);
+      await assert.rejects(readFile(path), { code: "ENOENT" }, "Admission does not reset a partial support set");
+      await writeFile(path, text.replace(owner, "foreign-owner"));
+      assert.equal(observeRetainedDirectRunSession(root, owner, () => true), undefined);
+      assert.equal(await readFile(path, "utf8"), text.replace(owner, "foreign-owner"));
+      await writeFile(path, text);
+    }
+    assert.equal(retained?.frame(), true);
+    assert.equal(retained?.unchanged(), false, "Equal replacement bytes may not renew the original support observations");
+    assert.ok(observeRetainedDirectRunSession(root, owner, () => true)?.unchanged());
+    const originalOpen = fs.openSync;
+    const duringLastSupport = t.mock.method(fs, "openSync", (file: fs.PathLike, ...args: unknown[]) => {
+      if (String(file) === paths.deliveryPath) {
+        fs.renameSync(paths.ledgerPath, paths.ledgerPath + ".held");
+        fs.writeFileSync(paths.ledgerPath, fs.readFileSync(paths.ledgerPath + ".held"));
+      }
+      return Reflect.apply(originalOpen, fs, [file, ...args]);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(observeRetainedDirectRunSession(root, owner, () => true), undefined);
+      assert.ok(fs.existsSync(paths.ledgerPath + ".held"));
+    } finally { duringLastSupport.mock.restore(); syncBuiltinESMExports(); }
+    const journal = observeDirectRunDeliveryJournal(root, owner).journal;
+    assert.deepEqual(journal, { owner_id: owner, schema: "run-delivery-v1", receipts: [], steers: [] });
+    const reservation = reserveDirectRunName(root, owner, "seed-proof", { kind: "auto" }, { now: () => new Date(0) });
+    assert.equal(reservation.state, "reserved");
+    if (reservation.state === "reserved") assert.equal(reservation.name, "seed-proof-0");
+    assert.equal(await readFile(join(old, "run.json"), "utf8"), "legacy sentinel");
+    assert.equal(fs.existsSync(join(root, "delivery")), false);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("Flat session bootstrap initializes once and preserves refused partial effects", async t => {
+  const base = await mkdtemp(join(tmpdir(), "pi-actors-direct-bootstrap-")), owner = "fixture-owner";
+  try {
+    assert.equal(admitDirectRunSession(join(base, "missing-root"), owner, () => true), undefined);
+    assert.deepEqual(await readdir(base), []);
+    for (const phase of ["complete", "revoked", "collision", "root-replaced"] as const) {
+      const root = join(base, phase), held = root + "-held";
+      await mkdir(root);
+      const seed = planDirectRunSessionSeed(root, owner)!;
+      const [names, delivery] = seed.files;
+      const lock = mutationLockPath(root), write = fs.writeFileSync, writes: string[] = [];
+      let current = true;
+      const spy = t.mock.method(fs, "writeFileSync", (...args: Parameters<typeof fs.writeFileSync>) => {
+        const path = args[0];
+        if (!seed.files.some(file => file.path === path)) return write(...args);
+        assert.ok(fs.existsSync(join(lock, "owner.json")), "Every support write belongs to the same physical-root lock interval");
+        writes.push(String(path));
+        const result = write(...args);
+        if (path === names!.path) {
+          if (phase === "revoked") current = false;
+          if (phase === "collision") write(delivery!.path, "foreign occupant", { flag: "wx" });
+          if (phase === "root-replaced") {
+            fs.renameSync(root, held);
+            fs.mkdirSync(root);
+            fs.mkdirSync(seed.directory);
+          }
+        }
+        return result;
+      });
+      syncBuiltinESMExports();
+      let admitted;
+      try {
+        admitted = admitDirectRunSession(root, owner, () => current);
+        assert.equal(fs.existsSync(lock), false);
+        if (phase === "complete") {
+          assert.ok(admitted?.frame() && admitted.unchanged());
+          assert.deepEqual(writes, seed.files.map(file => file.path));
+          assert.ok(admitDirectRunSession(root, owner, () => true)?.unchanged());
+          assert.deepEqual(writes, seed.files.map(file => file.path), "Healthy resume never writes initial bytes again");
+        } else {
+          assert.equal(admitted, undefined);
+          assert.deepEqual(writes, phase === "collision" ? [names!.path, delivery!.path] : [names!.path]);
+          const attempted = writes.length;
+          assert.equal(admitDirectRunSession(root, owner, () => true), undefined);
+          assert.equal(writes.length, attempted, "Refused existing slots never get repaired, even in a fresh lifetime");
+        }
+      } finally { spy.mock.restore(); syncBuiltinESMExports(); }
+      if (phase === "complete") {
+        for (const { path, text } of seed.files) assert.equal(await readFile(path, "utf8"), text);
+      } else {
+        if (phase === "collision") assert.equal(await readFile(delivery!.path, "utf8"), "foreign occupant");
+        else assert.equal(fs.existsSync(delivery!.path), false);
+        if (phase === "root-replaced") {
+          assert.deepEqual(await readdir(seed.directory), []);
+          assert.equal(await readFile(join(held, basename(seed.directory), basename(names!.path)), "utf8"), names!.text);
+        } else assert.equal(await readFile(names!.path, "utf8"), names!.text);
+      }
+    }
+  } finally { await rm(base, { recursive: true, force: true }); }
+});
+
+test("Flat session bootstrap serializes actual contenders through complete or partial support", { timeout: 50000 }, async t => {
+  const { href: asyncRuns } = new URL("../lib/async-runs.ts", import.meta.url);
+  const { href: fileState } = new URL("../lib/file-state.ts", import.meta.url);
+  const preload = new URL("./test-environment.mjs", import.meta.url).href;
+  const worker = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { join } from 'node:path';
+    const [root,owner,role,gate,ready,blocked,firstPid,refuse] = process.argv.slice(1);
+    const { admitDirectRunSession, planDirectRunSessionSeed } = await import(${JSON.stringify(asyncRuns)});
+    const { mutationLockPath } = await import(${JSON.stringify(fileState)});
+    const seed=planDirectRunSessionSeed(root,owner), lock=mutationLockPath(root);
+    const lockOwner=()=>JSON.parse(fs.readFileSync(join(lock,'owner.json'),'utf8')).pid;
+    const { writeFileSync:write, openSync:open, renameSync:rename } = fs;
+    // Existence of a receipt must imply the entire JSON is readable by the parent.
+    const publishReceipt=(path,value)=>{
+      const staged=path+'.pending';
+      write(staged,JSON.stringify(value),{flag:'wx'});
+      rename(staged,path);
+    };
+    let reported=false;
+    const reads=[], writes=[];
+    fs.renameSync=(from,to)=>{
+      try { return rename(from,to); }
+      catch(error) {
+        if(role==='reader'&&to===lock&&!reported&&fs.existsSync(lock)){
+          const holder=lockOwner(); assert.equal(holder,Number(firstPid));
+          reported=true; publishReceipt(blocked,{pid:process.pid,holder,code:error.code});
+        }
+        throw error;
+      }
+    };
+    fs.openSync=(path,...args)=>{
+      if(seed.files.some(file=>file.path===path)&&(args[0]==='r'||typeof args[0]==='number')){
+        assert.equal(lockOwner(),process.pid); reads.push(path);
+      }
+      return open(path,...args);
+    };
+    fs.writeFileSync=(path,...args)=>{
+      if(!seed.files.some(file=>file.path===path))return write(path,...args);
+      writes.push(path);
+      assert.equal(role,'initializer'); assert.equal(lockOwner(),process.pid); assert.equal(args[1]?.flag,'wx');
+      const result=write(path,...args);
+      if(path===seed.files[0].path){
+        publishReceipt(ready,{pid:process.pid,holder:lockOwner()});
+        const deadline=performance.now()+12000;
+        while(!fs.existsSync(gate)){
+          if(performance.now()>=deadline)throw Error('Fixture gate not received');
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+        }
+        if(refuse==='1')throw Error('Controlled refusal after first committed leaf');
+      }
+      return result;
+    };
+    syncBuiltinESMExports();
+    try {
+      const admitted=admitDirectRunSession(root,owner,()=>true);
+      process.stdout.write(JSON.stringify({pid:process.pid,admitted:admitted?.unchanged()===true,reads,writes,reported})+'\\n');
+    } finally { fs.writeFileSync=write; fs.openSync=open; fs.renameSync=rename; syncBuiltinESMExports(); }
+  `;
+  for (const refuse of [false, true]) {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-bootstrap-claimants-")));
+    const root = join(base, "run-root"), owner = "same-bootstrap-owner";
+    const gate = join(base, "release"), ready = join(base, "initialized-first-leaf"), blocked = join(base, "reader-contention");
+    await mkdir(root);
+    const seed = planDirectRunSessionSeed(root, owner)!;
+    const lock = mutationLockPath(root);
+    const hosts: { pid: number | undefined; closed: Promise<unknown>; ended(): boolean }[] = [];
+    const start = (role: "initializer" | "reader", firstPid?: number) => {
+      const argv = ["--import", preload, "--experimental-strip-types", "--input-type=module", "-e", worker,
+        root, owner, role, gate, ready, blocked, String(firstPid ?? 0), refuse ? "1" : "0"];
+      const child = childProcess.spawn(process.execPath, argv, { stdio: ["ignore", "pipe", "pipe"] });
+      const pid = child.pid, stdout: Buffer[] = [], stderr: Buffer[] = [];
+      let fault: unknown, ended = false;
+      child.stdout.on("data", chunk => stdout.push(Buffer.from(chunk)));
+      child.stderr.on("data", chunk => stderr.push(Buffer.from(chunk)));
+      child.once("error", error => { fault = error; });
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null; closedAt: number; out: string; err: string; fault: unknown }>(resolve => {
+        child.once("close", (code, signal) => {
+          ended = true;
+          resolve({ code, signal, closedAt: performance.now(), out: Buffer.concat(stdout).toString("utf8"), err: Buffer.concat(stderr).toString("utf8"), fault });
+        });
+      });
+      hosts.push({ pid, closed, ended: () => ended });
+      assert.deepEqual(child.spawnargs, [process.execPath, ...argv]);
+      return { pid, closed };
+    };
+    const reached = async (path: string, host: typeof hosts[number]) => {
+      for (let attempt = 0; attempt < 700 && !existsSync(path) && !host.ended(); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.ok(existsSync(path), `Captured bootstrap host did not reach ${path}`);
+    };
+    const checkClose = async (host: ReturnType<typeof start>) => {
+      const seen = await host.closed;
+      assert.deepEqual([seen.code, seen.signal, seen.err, seen.fault], [0, null, "", undefined]);
+      assert.ok(Number.isFinite(seen.closedAt));
+      const row = JSON.parse(seen.out);
+      assert.equal(row.pid, host.pid);
+      return row;
+    };
+    let failed = false, primary: unknown;
+    try {
+      const initializer = start("initializer");
+      assert.ok(Number.isSafeInteger(initializer.pid) && initializer.pid! > 0);
+      await reached(ready, hosts[0]!);
+      assert.deepEqual(JSON.parse(await readFile(ready, "utf8")), { pid: initializer.pid, holder: initializer.pid });
+      const names = seed.files[0]!;
+      const observed = fs.lstatSync(names.path, { bigint: true });
+      const reader = start("reader", initializer.pid);
+      assert.ok(Number.isSafeInteger(reader.pid) && reader.pid! > 0 && reader.pid !== initializer.pid);
+      await reached(blocked, hosts[1]!);
+      const refusedRename = JSON.parse(await readFile(blocked, "utf8"));
+      assert.deepEqual([refusedRename.pid, refusedRename.holder], [reader.pid, initializer.pid]);
+      assert.equal(typeof refusedRename.code, "string");
+      assert.deepEqual(await readdir(seed.directory), [".names.json"]);
+      assert.equal(JSON.parse(await readFile(join(lock, "owner.json"), "utf8")).pid, initializer.pid);
+      await writeFile(gate, "release\n");
+      const files = seed.files.map(file => file.path);
+      const [first, second] = await Promise.all([checkClose(initializer), checkClose(reader)]);
+      assert.deepEqual(first, { pid: initializer.pid, admitted: !refuse, reads: refuse ? [] : files, writes: refuse ? files.slice(0,1) : files, reported: false });
+      assert.deepEqual(second, { pid: reader.pid, admitted: !refuse, reads: refuse ? files.slice(0,1) : files, writes: [], reported: true });
+      const after = fs.lstatSync(names.path, { bigint: true });
+      assert.deepEqual([after.dev, after.ino, after.birthtimeNs, after.ctimeNs], [observed.dev, observed.ino, observed.birthtimeNs, observed.ctimeNs]);
+      for (const { path, text } of refuse ? seed.files.slice(0,1) : seed.files) assert.equal(await readFile(path, "utf8"), text);
+      if (refuse) assert.deepEqual(await readdir(seed.directory), [".names.json"]);
+      assert.equal(existsSync(lock), false);
+    } catch (error) { failed = true; primary = error; }
+    try { if (!existsSync(gate)) await writeFile(gate, "release\n"); }
+    catch (error) {
+      primary = failed ? new AggregateError([primary, error], "Bootstrap fixture and gate release failed", { cause: primary }) : error;
+      failed = true;
+    }
+    await Promise.all(hosts.map(host => host.closed));
+    if (failed) { t.diagnostic(`Bootstrap fixture failed; retaining captured state: ${base}`); throw primary; }
+    try {
+      for (const { pid } of hosts) {
+        assert.ok(Number.isSafeInteger(pid) && pid! > 0);
+        assert.throws(() => process.kill(pid!, 0), { code: "ESRCH" });
+      }
+      await rm(base, { recursive: true });
+    } catch (error) { t.diagnostic(`Bootstrap fixture cleanup withheld: ${base}`); throw error; }
+  }
+});
 
 const execFileAsync = promisify(execFile);
 const controlRaceWorker = fileURLToPath(
@@ -246,7 +510,7 @@ test("Fixture cleanup preserves exact falsy failures, ordered dual causes and pr
   assert.equal(await withFixtureCleanup(async () => "retained result", async () => undefined), "retained result");
 });
 
-async function stopCapturedFixtureRun(meta: ReturnType<typeof startRun>, stateDir: string): Promise<void> {
+async function stopCapturedFixtureRun(meta: ReturnType<typeof startFixtureRun>, stateDir: string): Promise<void> {
   if (readProcessLiveness(meta.pid) !== "dead") {
     assert.ok(meta.process_identity, "Captured fixture birth identity is unavailable; retaining state");
     signalOwnedRunProcess(meta.pid, "SIGKILL", meta.process_identity);
@@ -254,131 +518,751 @@ async function stopCapturedFixtureRun(meta: ReturnType<typeof startRun>, stateDi
   await waitForRunProcessExit(stateDir);
 }
 
-test("Async runs reject reuse of an active run state", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-active-"));
-  const stateDir = join(root, "active");
+test("An exact Run name works once per session; omitted names take the next free ordinal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-names-"));
+  let settled = false;
   try {
-    startRun(
-      {
-        run_id: "active",
-        state_dir: stateDir,
-        template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 10000)"`,
-      },
-      process.cwd(),
-    );
-    await waitForStatus(stateDir, "running");
-    assert.throws(
-      () =>
-        startRun(
-          {
-            run_id: "active",
-            state_dir: stateDir,
-            template: `${JSON.stringify(process.execPath)} -e "console.log('replacement')"`,
-          },
-          process.cwd(),
-        ),
-      /active owned process/,
-    );
-    cancelRun(stateDir);
+    const template = (text: string) => `${JSON.stringify(process.execPath)} -e "console.log('${text}')"`;
+    const first = startFixtureRun(root, { run_id: "named", template: template("first") }, process.cwd());
+    assert.equal(first.run, "named");
+    assert.equal(first.state_dir, fixtureRunDir(root, "named"));
+    await waitForStatus(first.state_dir, "done", 80);
+    assert.throws(() => startFixtureRun(root, { run_id: "named", template: template("second") }, process.cwd()),
+      /Run name run:named was already used in this session; choose another name or omit it\./);
+    const allocated = startFixtureRun(root, { template: template("auto") }, process.cwd());
+    assert.match(allocated.run, /^run-\d+$/u);
+    assert.equal(allocated.state_dir, fixtureRunDir(root, allocated.run));
+    await waitForStatus(allocated.state_dir, "done", 80);
+    for (const meta of [first, allocated]) {
+      for (let i = 0; i < 200 && readProcessLiveness(meta.pid) !== "dead"; i += 1) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(readProcessLiveness(meta.pid), "dead");
+    }
+    settled = true;
+  } finally { if (settled) await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
+});
+
+test("Flat launch refuses legacy routing, existing slots and revoked session admission without spawning", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-launch-refusal-"));
+  const ownerId = "isolated-flat-refusal", paths = directRunSessionPaths(root, ownerId)!;
+  const launch = { template: "never-run" };
+  let current = true;
+  const scope = { root, ownerId, sessionIsCurrent: () => current };
+  const spawn = childProcess.spawn;
+  try {
+    await mkdir(paths.directory);
+    childProcess.spawn = (() => assert.fail("A refused flat path cannot spawn")) as typeof childProcess.spawn;
+    syncBuiltinESMExports();
+    assert.throws(() => startDirectSessionRun(launch, root, scope), /ledger_invalid/);
+    const emptyLedger = JSON.stringify({ schema: "run-names-v2", owner_id: ownerId, names: {} });
+    await writeFile(paths.ledgerPath, emptyLedger);
+    assert.throws(() => startDirectSessionRun({ ...launch, run_id: "invalid/name" }, root, scope), /Run id may contain only/);
+    assert.throws(() => startDirectSessionRun({ ...launch, run_id: ".delivery.json" }, root, scope), /name_invalid/);
+    assert.equal(await readFile(paths.ledgerPath, "utf8"), emptyLedger);
+    assert.deepEqual(await readdir(paths.directory), [".names.json"]);
+    for (const input of [{ ...launch, state_dir: join(root, "legacy") }, { ...launch, reenter: true },
+      { ...launch, retire_when: "children_terminal" as const }]) {
+      assert.throws(() => startDirectSessionRun(input, root, scope), /ordinary fresh Run/);
+    }
+    await writeFile(join(root, "retire.json"), JSON.stringify({ ...launch, async: true, retire_when: "children_terminal" }));
+    await writeFile(join(root, "delegate.json"), JSON.stringify({ template: "./retire.json" }));
+    assert.throws(() => startDirectSessionRun({ file: "./delegate.json" }, root, scope), /ordinary fresh Run/);
+    assert.throws(() => startDirectSessionRun({ ...launch, ownerId: "foreign" }, root, scope), /session is unavailable/);
+    const inherited = process.env.PI_ACTORS_DELIVERY_OWNER_ID;
+    try {
+      process.env.PI_ACTORS_DELIVERY_OWNER_ID = "foreign-coordinator";
+      assert.throws(() => startDirectSessionRun(launch, root, scope), /cannot join inherited delivery lineage/);
+    } finally {
+      if (inherited === undefined) delete process.env.PI_ACTORS_DELIVERY_OWNER_ID;
+      else process.env.PI_ACTORS_DELIVERY_OWNER_ID = inherited;
+    }
+    const occupied = join(paths.directory, "run-0");
+    await mkdir(occupied);
+    await writeFile(join(occupied, "keep.txt"), "keep");
+    assert.throws(() => startDirectSessionRun(launch, root, scope), { code: "EEXIST" });
+    assert.equal(await readFile(join(occupied, "keep.txt"), "utf8"), "keep");
+    const second = join(paths.directory, "run-1");
+    assert.throws(() => startDirectSessionRun(launch, root, scope, { captureDraftRecipe: () => { current = false; return join(root, "draft.json"); } }), /directory or session changed/);
+    assert.equal(existsSync(join(second, "run.json")), false);
+    assert.equal(existsSync(join(second, "stdout.txt")), false);
+    const names = JSON.parse(await readFile(paths.ledgerPath, "utf8")).names;
+    assert.deepEqual(Object.keys(names), ["run-0", "run-1"]);
   } finally {
+    childProcess.spawn = spawn;
+    syncBuiltinESMExports();
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("An exact Run name is refused after use unless the caller declares re-entry", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-names-"));
-  const session = `names-${randomUUID()}`;
-  const first = startRun({ run_id: "named", ownerId: session, template: `${JSON.stringify(process.execPath)} -e "console.log('first')"` }, process.cwd());
+test("Flat launch refuses birth when empty-session cleanup wins the root lock", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-flat-birth-expiry-")));
+  const ownerId = "birth-expiry-owner", { directory, ledgerPath, deliveryPath } = directRunSessionPaths(root, ownerId)!;
   try {
-    assert.equal(first.run, "named");
-    assert.equal(first.state_dir, join(getRunStateRoot(), session, "named"));
-    await waitForStatus(first.state_dir, "done", 80);
-    for (let i = 0; i < 200 && readProcessLiveness(first.pid) !== "dead"; i += 1) await new Promise(resolve => setTimeout(resolve, 25));
-    await waitForStatus(first.state_dir, "done", 80);
-    assert.throws(
-      () => startRun({ run_id: "named", ownerId: session, template: `${JSON.stringify(process.execPath)} -e "console.log('second')"` }, process.cwd()),
-      (error: Error) => /was already used in this session/u.test(error.message) &&
-        error.message.includes("run:named") && error.message.includes(String(first.run_instance_id)) &&
-        /generation/u.test(error.message) && /done/u.test(error.message),
-    );
-    assert.throws(() => startRun({ run_id: "archived", ownerId: session, template: `${JSON.stringify(process.execPath)} -e "0"` }, process.cwd()),
-      /Run name archived is reserved by the runtime/u);
-    assert.equal(existsSync(join(getRunStateRoot(), session, "archived")), false, "A refused reserved name creates no directory");
-    const reentered = startRun({ run_id: "named", ownerId: session, reenter: true,
-      template: `${JSON.stringify(process.execPath)} -e "console.log('again')"` }, process.cwd());
+    const admitted = admitDirectRunSession(root, ownerId, () => true);
+    assert.ok(admitted);
+    const rootLock = mutationLockPath(root), lock = mutationLockPath(runLifecycleLockTarget(join(directory, "selected")));
+    let competed = false, expired: ReturnType<typeof cleanupExpiredRuns> | undefined, births = 0;
+    const rename = fs.renameSync;
+    const publish = t.mock.method(fs, "renameSync", (source: fs.PathLike, target: fs.PathLike) => {
+      if (target === rootLock && !competed) {
+        competed = true;
+        assert.equal(existsSync(lock), true, "The selected slot lock precedes the root lock");
+        assert.equal(existsSync(join(directory, "selected")), false);
+        assert.ok(admitted.frame());
+        assert.ok(JSON.parse(fs.readFileSync(ledgerPath, "utf8")).names.selected, "Reservation completed before birth");
+        const then = new Date(Date.now() - RUN_MAX_AGE_MS - 60_000);
+        for (const path of [ledgerPath, deliveryPath, directory]) fs.utimesSync(path, then, then);
+        expired = cleanupExpiredRuns(root, "other-session");
+      }
+      return rename(source, target);
+    });
+    const native = t.mock.method(childProcess, "spawn", () => { births++; throw new Error("Unexpected runner spawn"); });
+    syncBuiltinESMExports();
     try {
-      assert.equal(reentered.run, "named");
-      assert.notEqual(reentered.run_instance_id, first.run_instance_id);
-      await waitForStatus(reentered.state_dir, "done", 80);
-    } finally { if (reentered.pid > 0) cancelRun(reentered.state_dir); }
-    const allocated = startRun({ ownerId: session, template: `${JSON.stringify(process.execPath)} -e "console.log('auto')"` }, process.cwd());
-    try { assert.match(allocated.run, /^run-\d+$/u); assert.equal(allocated.state_dir, join(getRunStateRoot(), session, allocated.run)); await waitForStatus(allocated.state_dir, "done", 80); }
-    finally { if (allocated.pid > 0) cancelRun(allocated.state_dir); }
-  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
+      assert.throws(() => startDirectSessionRun({ template: "never-run", run_id: "selected" }, root,
+        { root, ownerId, sessionIsCurrent: admitted.frame }), /Flat Run launch session is unavailable or changed/);
+      assert.equal(competed, true);
+      assert.deepEqual(expired, { runs: 0, sessions: 1 });
+      assert.equal(births, 0);
+      assert.equal(existsSync(directory), false);
+      assert.equal(admitted.frame(), false);
+    } finally { publish.mock.restore(); native.mock.restore(); syncBuiltinESMExports(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("A singleton Recipe refuses a second service from another logical session", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-singleton-cross-"));
-  const skillDir = join(root, "cross-service");
-  const recipeDir = join(skillDir, "recipes");
-  const recipe = join(recipeDir, "service.json");
+test("Flat shutdown stop rechecks Trace-only status after lifecycle lock acquisition", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-locked-status-"));
+  const ownerId = "flat-locked-status", run = "test-0", generation = "selected", pid = 987654321;
+  const { directory } = directRunSessionPaths(root, ownerId)!;
+  const stateDir = claimRunStateDirectory(join(directory, run), run);
+  const lock = mutationLockPath(runLifecycleLockTarget(stateDir)), trace = join(stateDir, "trace.jsonl");
+  const old = join(stateDir, "events.jsonl"), oldBytes = '{"event":"run.kill"}\n';
+  await writeFile(join(stateDir, "run.json"), JSON.stringify({ ownerId, run, run_instance_id: generation, state_dir: stateDir, pid }));
+  await writeFile(old, oldBytes);
+  appendRunTraceEvent(stateDir, { kind: "runtime.note" });
+  const { renameSync, readFileSync } = fs, kill = process.kill;
+  let acquisitions = 0, before = 0, locked = 0, traceUnderLock = 0, legacyReads = 0;
+  const acquire = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    const result = renameSync(from, to);
+    if (to === lock) acquisitions++;
+    return result;
+  });
+  const probe = t.mock.method(process, "kill", (candidate: number, signal?: NodeJS.Signals | number) => {
+    assert.equal(signal, 0, "Controlled process probes must never dispatch a signal");
+    if (candidate !== pid) return kill(candidate, signal);
+    if (!acquisitions) { before++; return true; }
+    if (existsSync(lock)) locked++;
+    throw Object.assign(new Error("controlled missing process"), { code: "ESRCH" });
+  });
+  const read = t.mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (path === old) legacyReads++;
+    if (path === trace && existsSync(lock)) traceUnderLock++;
+    return Reflect.apply(readFileSync, fs, [path, ...args]);
+  });
+  syncBuiltinESMExports();
+  try {
+    const observed = teardownDirectSessionRuns(root, ownerId, () => true);
+    assert.equal(acquisitions, 1); assert.equal(before, 2, "Initial selection and pre-stop status both saw a running candidate");
+    assert.equal(traceUnderLock, 1); assert.equal(legacyReads, 0, "No flat shutdown reader opens pre-Trace events");
+    assert.equal(locked, 2, "Locked status and the existing exited-branch identity probe remain separate");
+    assert.equal(observed.attempted, 1); assert.equal(observed.killed, 0); assert.equal(observed.failed, 1);
+    assert.deepEqual(observed.attempts[0], { ownerId, run, runInstanceId: generation, stateDir, outcome: "failed", reason: "not running" });
+    assert.equal(existsSync(join(stateDir, "terminal-handled.json")), false);
+    assert.equal(existsSync(lock), false);
+    assert.equal(await readFile(old, "utf8"), oldBytes);
+    assert.deepEqual(readTraceTail(stateDir).map(event => event.kind), ["runtime.note", "run.parent_teardown"]);
+  } finally {
+    read.mock.restore(); probe.mock.restore(); acquire.mock.restore(); syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Flat teardown evidence rechecks the outgoing lifetime and exact directory after the Trace lock", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-teardown-fence-"));
+  const ownerId = "isolated-flat-teardown-evidence", { directory } = directRunSessionPaths(root, ownerId)!;
+  const kill = process.kill;
+  const probe = t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+    assert.equal(signal, 0, "No actuation against the synthetic unproven runner");
+    return kill(pid, signal);
+  });
+  try {
+    for (const scenario of ["replace", "revoke"] as const) {
+      const run = `${scenario}-0`, stateDir = claimRunStateDirectory(join(directory, run), run);
+      const trace = join(stateDir, "trace.jsonl"), meta = { ownerId, run, run_instance_id: "original", state_dir: stateDir, pid: process.pid };
+      const retired = `${stateDir}.retired`;
+      writeJsonAtomic(join(stateDir, "run.json"), meta);
+      appendRunTraceEvent(stateDir, { kind: "runtime.note" });
+      const original = await readFile(trace);
+      const lock = mutationLockPath(trace), rename = fs.renameSync;
+      let current = true, changed = 0;
+      const beforeAdmission = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+        if (to === lock) {
+          changed++;
+          if (scenario === "revoke") current = false;
+          else {
+            rename(stateDir, retired);
+            claimRunStateDirectory(stateDir, run);
+            writeJsonAtomic(join(stateDir, "run.json"), { ...meta, run_instance_id: "replacement" });
+          }
+        }
+        return rename(from, to);
+      });
+      syncBuiltinESMExports();
+      try {
+        const observed = teardownDirectSessionRuns(root, ownerId, () => current);
+        assert.equal(changed, 1);
+        assert.equal(observed.attempted, 1);
+        assert.equal(observed.killed, 0);
+        assert.equal(observed.failed, 1);
+        assert.equal(observed.attempts[0]?.runInstanceId, "original");
+        assert.match(observed.attempts[0]?.reason ?? "", /unsupported proof.*evidence: Direct Run shutdown (directory or generation|lifetime) changed/);
+        assert.equal(existsSync(lock), false);
+        assert.deepEqual(await readFile(scenario === "replace" ? join(retired, "trace.jsonl") : trace), original);
+        if (scenario === "replace") assert.equal(existsSync(trace), false);
+      } finally { beforeAdmission.mock.restore(); syncBuiltinESMExports(); }
+      await rm(stateDir, { recursive: true, force: true });
+      await rm(retired, { recursive: true, force: true });
+    }
+  } finally { probe.mock.restore(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("Flat Inspector confirmation uses canonical Kill and fences dispatch and separate evidence commits", { skip: process.platform !== "linux" }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-kill-port-")), ownerId = "flat-stop-fixture";
+  const { directory } = directRunSessionPaths(root, ownerId)!;
+  const rename = fs.renameSync, write = fs.writeFileSync, kill = process.kill;
+  const processIdentity = readProcessIdentity(process.pid);
+  assert.ok(processIdentity, "Only the live test host's identity is observed; no runner is spawned or signalled");
+  try {
+    for (const phase of ["valid", "terminal", "under-lifecycle", "after-dispatch", "under-trace", "before-progress-publish"] as const) {
+      const run = `${phase}-0`, stateDir = claimRunStateDirectory(join(directory, run), run);
+      const legacy = join(root, "runs", ownerId, run);
+      await mkdir(legacy, { recursive: true });
+      await writeFile(join(legacy, "run.json"), "untouched 1.0 sentinel");
+      const steps = join(stateDir, "steps.json"), trace = join(stateDir, "trace.jsonl"), terminal = join(stateDir, "terminal-handled.json");
+      const metadata = join(stateDir, "run.json");
+      const meta = { ownerId, run, run_instance_id: "original", state_dir: stateDir, pid: process.pid, process_identity: processIdentity };
+      const initialSteps = { status: "running", completed: 1, commands: [] };
+      writeJsonAtomic(metadata, meta);
+      writeJsonAtomic(steps, initialSteps);
+      const lifecycle = mutationLockPath(runLifecycleLockTarget(stateDir)), traceLock = mutationLockPath(trace);
+      let active = true, dispatches = 0, injected = 0;
+      const view = observeDirectActorInspectorList(root, ownerId, () => active, killDirectRun);
+      const ticket = view.prepareKill(view.items.find(item => item.run === run)!);
+      assert.ok(ticket);
+      if (phase === "terminal") writeJsonAtomic(join(stateDir, "result.json"), { code: 0, run_instance_id: "original" });
+      const processPort = t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+        if (signal === 0) return kill(pid, signal);
+        assert.deepEqual([pid, signal], [-process.pid, "SIGKILL"], "This dispatch is only recorded, never forwarded");
+        assert.ok(existsSync(lifecycle));
+        dispatches++;
+        if (phase === "after-dispatch") active = false;
+        return true;
+      });
+      const move = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+        rename(from, to);
+        if (phase === "under-lifecycle" && to === lifecycle) {
+          injected++;
+          rename(stateDir, `${stateDir}.held`);
+          claimRunStateDirectory(stateDir, run);
+          writeJsonAtomic(metadata, meta); // Exact same generation tuple, different physical frame.
+        }
+        if (phase === "under-trace" && to === traceLock) { injected++; active = false; }
+      });
+      const stage = t.mock.method(fs, "writeFileSync", ((...args: Parameters<typeof fs.writeFileSync>) => {
+        Reflect.apply(write, fs, args);
+        if (phase === "before-progress-publish" && String(args[0]).startsWith(steps + ".") && String(args[0]).endsWith(".tmp")) {
+          injected++;
+          active = false;
+        }
+      }) as typeof fs.writeFileSync);
+      syncBuiltinESMExports();
+      let result;
+      try { result = ticket.confirm(); }
+      finally { stage.mock.restore(); move.mock.restore(); processPort.mock.restore(); syncBuiltinESMExports(); }
+      assert.equal(result.ok, phase === "valid", `${phase}: ${result.message}`);
+      assert.equal(dispatches, ["terminal", "under-lifecycle"].includes(phase) ? 0 : 1, phase);
+      assert.equal(injected, ["under-lifecycle", "under-trace", "before-progress-publish"].includes(phase) ? 1 : 0, phase);
+      assert.match(ticket.confirm().message, /confirmation already consumed/);
+      assert.deepEqual([existsSync(lifecycle), existsSync(traceLock)], [false, false]);
+      const progressed = phase === "valid", earlierCommits = progressed || phase === "before-progress-publish";
+      assert.equal(existsSync(terminal), earlierCommits);
+      assert.deepEqual(readTraceTail(stateDir).map(event => event.kind), earlierCommits ? ["run.kill"] : []);
+      if (phase === "under-lifecycle") {
+        assert.equal(existsSync(steps), false);
+        assert.deepEqual(JSON.parse(await readFile(join(`${stateDir}.held`, "steps.json"), "utf8")), initialSteps);
+      } else {
+        assert.equal(JSON.parse(await readFile(steps, "utf8")).status, progressed ? "killed" : "running");
+      }
+      assert.equal(await readFile(join(legacy, "run.json"), "utf8"), "untouched 1.0 sentinel");
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+function observeSynchronousStop(operation: () => Record<string, unknown>) {
+  try { return { returned: true as const, value: operation() }; }
+  catch (error) { return { returned: false as const, error }; }
+}
+
+function stopReleaseProbe(t: TestContext, stateDir: string, inject?: () => never) {
+  const lock = mutationLockPath(runLifecycleLockTarget(stateDir)), ownerFile = join(lock, "owner.json");
+  const mkdir = fs.mkdirSync;
+  const owners: string[] = [];
+  const probe = t.mock.method(fs, "mkdirSync", ((...args: Parameters<typeof fs.mkdirSync>) => {
+    const path = String(args[0]);
+    if (path.startsWith(lock + ".reclaim.") && path.endsWith(".pending")) {
+      owners.push(fs.readFileSync(ownerFile, "utf8"));
+      if (inject) {
+        t.diagnostic(`Controlled stop release fault; retaining ${stateDir} and lock ${lock}`);
+        inject();
+      }
+    }
+    return Reflect.apply(mkdir, fs, args);
+  }) as typeof fs.mkdirSync);
+  return { lock, restore: () => probe.mock.restore(), check() {
+    assert.equal(owners.length, 1, "The exact lifecycle release path executes once");
+    const record = JSON.parse(owners[0]!);
+    assert.equal(record.pid, process.pid);
+    assert.ok(record.token);
+    if (inject) assert.equal(fs.readFileSync(ownerFile, "utf8"), owners[0], "Fault leaves original ownership bytes, not release proof");
+    else assert.equal(existsSync(lock), false);
+  } };
+}
+
+function assertSynchronousStopCauses(error: unknown, original: unknown, release: unknown) {
+  assert.ok(error instanceof AggregateError);
+  assert.equal(error.cause, original);
+  assert.equal(error.errors.length, 2);
+  assert.equal(error.errors[0], original);
+  assert.equal(error.errors[1], release);
+  for (const field of ["cause", "errors"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(error, field);
+    assert.ok(descriptor && !descriptor.enumerable);
+  }
+  assert.equal(JSON.stringify(error), "{}");
+}
+
+test("Synchronous stop preserves exact admission and lifecycle-release faults without dispatch", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-stop-close-fault-")), ownerId = "stop-release-owner";
+  const direct = directRunSessionPaths(root, ownerId)!.directory;
+  const opaque = { [Symbol.toPrimitive]() { assert.fail("Do not coerce original stop failure"); } };
+  const earlier = new AggregateError([undefined, opaque], "private original stop causes", { cause: opaque });
+  const nativeCalls: unknown[] = [];
+  const kill = t.mock.method(process, "kill", (...args: unknown[]) => { nativeCalls.push(args); return assert.fail("No PID probe or signal in predispatch fixtures"); });
+  try {
+    for (const mode of ["kill", "flat"] as const) for (const [index, original] of [null, undefined, 0, opaque, earlier].entries())
+      for (const releaseFails of [false, true]) {
+        const normal = original === null, run = `${mode}-${index}-${Number(releaseFails)}`, runInstanceId = "selected";
+        const stateDir = claimRunStateDirectory(join(mode === "flat" ? direct : join(root, "legacy"), run), run);
+        writeJsonAtomic(join(stateDir, "run.json"), { run, state_dir: stateDir, ownerId, delivery_owner_id: ownerId,
+          run_instance_id: runInstanceId, outcome_protocol: RUN_OUTCOME_PROTOCOL });
+        writeJsonAtomic(join(stateDir, "result.json"), { run_instance_id: runInstanceId, terminal_acceptance: "natural",
+          code: 0, completedAt: "2026-01-01T00:00:00.000Z" });
+        const release = index % 2 ? undefined : new AggregateError(["private release cause"], "private release aggregate");
+        const probe = stopReleaseProbe(t, stateDir, releaseFails ? () => { throw release; } : undefined);
+        let entered = false;
+        const gate = () => { assert.ok(existsSync(probe.lock)); entered = true; if (!normal) throw original; };
+        const slot = mode === "flat" ? observeNamedDirectRunSlot(root, ownerId, run, () => true) : undefined;
+        if (mode === "flat") assert.ok(slot);
+        syncBuiltinESMExports();
+        let outcome;
+        try {
+          outcome = observeSynchronousStop(() => slot
+            ? killDirectRun({ stateDir, run, ownerId, runInstanceId,
+              unchanged() { if (!entered && existsSync(probe.lock)) gate(); return slot.unchanged(); } })
+            : killRun(stateDir, { ownerId, runInstanceId, onLocked: gate }));
+        } finally { probe.restore(); syncBuiltinESMExports(); }
+        probe.check();
+        assert.ok(entered);
+        if (normal && !releaseFails) {
+          assert.ok(outcome.returned);
+          assert.equal(outcome.value.reason, "not running");
+          assert.equal(outcome.value.killed, false);
+        } else {
+          assert.ok(!outcome.returned);
+          if (normal) assert.equal(outcome.error, release);
+          else if (!releaseFails) assert.equal(outcome.error, original);
+          else assertSynchronousStopCauses(outcome.error, original, release);
+        }
+        assert.equal(existsSync(join(stateDir, "terminal-handled.json")), false);
+        assert.equal(existsSync(join(stateDir, "trace.jsonl")), false);
+      }
+    assert.deepEqual(earlier.errors, [undefined, opaque]);
+    assert.equal(earlier.cause, opaque);
+    assert.deepEqual(nativeCalls, []);
+  } finally { kill.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("Synchronous stop preserves late effects and failures across lifecycle release", { skip: process.platform !== "linux" }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-stop-effect-close-fault-")), ownerId = "stop-effect-owner";
+  const direct = directRunSessionPaths(root, ownerId)!.directory;
+  const pid = process.pid, fingerprint = readProcessIdentity(pid), rename = fs.renameSync;
+  assert.ok(fingerprint, "Fixture observes its own host identity, not a workload or host exit");
+  for (const mode of ["legacy", "flat"] as const) for (const phase of ["return", "transport-undefined", "progress-fault"] as const)
+    for (const releaseFails of [false, true]) {
+      const run = `${mode}-${phase}-${Number(releaseFails)}`, runInstanceId = "selected";
+      const stateDir = claimRunStateDirectory(join(mode === "flat" ? direct : join(root, "legacy"), run), run);
+      const metadata = { run, state_dir: stateDir, ownerId, delivery_owner_id: ownerId, run_instance_id: runInstanceId,
+        outcome_protocol: RUN_OUTCOME_PROTOCOL, pid, process_identity: fingerprint };
+      writeJsonAtomic(join(stateDir, "run.json"), metadata);
+      writeJsonAtomic(join(stateDir, "fixture-frame.json"), { ...metadata, kind: "controlled_live_host_stop", host_exit: "not_asserted" });
+      const progress = join(stateDir, "steps.json");
+      writeJsonAtomic(progress, { status: "running", commands: [] });
+      appendRunTraceEvent(stateDir, { kind: "runtime.fixture" });
+      const slot = mode === "flat" ? observeNamedDirectRunSlot(root, ownerId, run, () => true) : undefined;
+      if (mode === "flat") assert.ok(slot);
+      const release = new Error("controlled lifecycle release fault"), fault = Object.assign(Error("controlled progress publication fault"), { code: "EIO" });
+      const marker = join(stateDir, "terminal-handled.json");
+      const evidence = [join(stateDir, "trace.jsonl"), marker, progress];
+      const snapshot = () => evidence.map(path => existsSync(path) ? fs.readFileSync(path) : undefined);
+      let atRelease: ReturnType<typeof snapshot> | undefined;
+      const probe = stopReleaseProbe(t, stateDir, releaseFails ? () => { atRelease = snapshot(); throw release; } : undefined);
+      let attempts = 0, progressFaults = 0;
+      const native = t.mock.method(process, "kill", (target: number, signal?: NodeJS.Signals | number) => {
+        if (signal === 0) { assert.equal(target, pid); return true; }
+        assert.deepEqual([target, signal], [-pid, "SIGKILL"]);
+        assert.ok(existsSync(probe.lock)); attempts++;
+        if (phase === "transport-undefined") throw undefined;
+        return true; // No native operation is forwarded.
+      });
+      const writer = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+        if (phase === "progress-fault" && to === progress) { assert.ok(existsSync(probe.lock)); progressFaults++; throw fault; }
+        return rename(from, to);
+      });
+      syncBuiltinESMExports();
+      let outcome;
+      try {
+        outcome = observeSynchronousStop(() => slot
+          ? killDirectRun({ stateDir, run, runInstanceId, ownerId, unchanged: slot.unchanged })
+          : killRun(stateDir, { ownerId, runInstanceId }));
+      } finally { writer.mock.restore(); native.mock.restore(); probe.restore(); syncBuiltinESMExports(); }
+      probe.check();
+      assert.equal(attempts, 1);
+      assert.equal(progressFaults, Number(phase === "progress-fault"));
+      if (phase === "return" && !releaseFails) {
+        assert.ok(outcome.returned);
+        assert.deepEqual(outcome.value, { killed: true, stopped: true, pid, signal: "SIGKILL", signalTarget: "processGroup", state_dir: stateDir });
+      } else {
+        assert.ok(!outcome.returned);
+        const original = phase === "progress-fault" ? fault : undefined;
+        if (phase === "return") assert.equal(outcome.error, release);
+        else if (!releaseFails) assert.equal(outcome.error, original);
+        else assertSynchronousStopCauses(outcome.error, original, release);
+      }
+      if (releaseFails) assert.deepEqual(snapshot(), atRelease, "Already committed bytes survive the release fault unchanged");
+      const committed = phase !== "transport-undefined";
+      assert.deepEqual(readTraceTail(stateDir).map(row => row.kind), committed ? ["runtime.fixture", "run.kill"] : ["runtime.fixture"]);
+      assert.equal(existsSync(marker), committed);
+      if (committed) assert.equal(JSON.parse(await readFile(marker, "utf8")).event, "run.kill");
+      assert.equal(JSON.parse(await readFile(progress, "utf8")).status, phase === "return" ? "killed" : "running");
+      assert.equal(existsSync(join(stateDir, "result.json")), false);
+    }
+});
+
+test("Flat launch chooses its own reserved path and canonical teardown stops the real owned Run", { skip: process.platform !== "linux" },
+  t => witnessFlatSdkStop(t, "teardown"));
+
+test("Flat Inspector Kill closes the runner and SDK resume launches the next ordinal under the same ID", { skip: process.platform !== "linux" },
+  t => witnessFlatSdkStop(t, "inspector"));
+
+async function witnessFlatSdkStop(t: import("node:test").TestContext, mode: "teardown" | "inspector") {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-stop-"));
   const ready = join(root, "ready");
+  let dispose: (() => Promise<void>) | undefined;
+  const workload = "const fs=require('node:fs'),p=process.argv[1],tmp=p+'.'+process.pid; fs.writeFileSync(tmp,String(process.pid)); fs.renameSync(tmp,p); setTimeout(() => {},7000);";
+  const spawn = childProcess.spawn;
+  type Birth = { ready: string; pid?: number; workloadPid?: number;
+    closed?: { code: number | null; signal: NodeJS.Signals | null; observedAt: number } };
+  const births: Birth[] = [];
+  let spawnEntered = 0;
+  const capture = (path: string, launch: () => ReturnType<typeof startDirectSessionRun>) => {
+    childProcess.spawn = ((...args: unknown[]) => {
+      spawnEntered++;
+      const child: childProcess.ChildProcess = Reflect.apply(spawn, childProcess, args);
+      const birth: Birth = { ready: path, pid: child.pid };
+      births.push(birth);
+      child.once("close", (code, signal) => { birth.closed = { code, signal, observedAt: performance.now() }; });
+      return child;
+    }) as typeof childProcess.spawn;
+    syncBuiltinESMExports();
+    try { return launch(); }
+    finally { childProcess.spawn = spawn; syncBuiltinESMExports(); }
+  };
+  const sanity = (pid: unknown): pid is number => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
+  const absent = (pid: number): boolean => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException)?.code === "ESRCH") return true; throw error; }
+  };
+  const settled = (birth: Birth) => birth.closed && sanity(birth.pid) && sanity(birth.workloadPid) && absent(birth.pid) && absent(birth.workloadPid);
+  const template = (path: string) => `${JSON.stringify(process.execPath)} -e ${JSON.stringify(workload)} ${JSON.stringify(path)}`;
+  await withFixtureCleanup(async () => {
+    const { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, SessionManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+    const { createActorExtensionRuntime } = await import("../lib/extension-runtime.ts");
+    const agentDir = process.env.PI_CODING_AGENT_DIR!;
+    type Launch = NonNullable<ReturnType<ReturnType<typeof createActorExtensionRuntime>["getDirectRunLauncher"]>>;
+    type OpenInspector = (copyManager?: boolean) => import("../lib/inspector.ts").DirectActorInspectorAccess | undefined;
+    let launch: Launch | undefined, openInspector: OpenInspector | undefined;
+    const errors: unknown[] = [];
+    const initialManager = SessionManager.create(root, join(root, "sessions"));
+    const initialOwner = initialManager.getSessionId();
+    const initialSeed = planDirectRunSessionSeed(root, initialOwner)!;
+    const ledgerPath = directRunSessionPaths(root, initialOwner)!.ledgerPath;
+    const initialLedger = initialSeed.files.find(file => file.path === ledgerPath);
+    assert.ok(initialLedger);
+    // Vacancy now bootstraps. Use a real partial slot to keep this startup refusal witness.
+    await mkdir(initialSeed.directory);
+    await writeFile(initialLedger.path, initialLedger.text, { flag: "wx" });
+    const assertPartialSlotUnchanged = async () => {
+      assert.deepEqual(await readdir(initialSeed.directory), [basename(initialLedger.path)]);
+      assert.equal(await readFile(initialLedger.path, "utf8"), initialLedger.text);
+    };
+    const sdk = await createAgentSessionRuntime(async ({ cwd, sessionManager, sessionStartEvent }) => {
+      if (sessionStartEvent?.reason === "new") {
+        const seed = planDirectRunSessionSeed(root, sessionManager.getSessionId())!;
+        await mkdir(seed.directory);
+        for (const { path, text } of seed.files) await writeFile(path, text);
+      }
+      const services = await createAgentSessionServices({ cwd, agentDir,
+        settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+        resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+          extensionFactories: [pi => {
+            const kernel = createActorExtensionRuntime(pi, root);
+            pi.on("session_start", async (event, ctx) => {
+              await kernel.onSessionStart(ctx, event);
+              launch = kernel.getDirectRunLauncher(ctx);
+              openInspector = (copyManager = false) => kernel.getDirectRunInspector?.(copyManager
+                ? { ...ctx, sessionManager: { getSessionId: () => ctx.sessionManager.getSessionId() } } as typeof ctx : ctx);
+            });
+            pi.on("session_shutdown", (event, ctx) => kernel.onSessionShutdown(event.reason, ctx));
+          }] } });
+      const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, noTools: "all" });
+      created.session.prompt = async () => assert.fail("No model requests in an isolated flat Run lifecycle fixture");
+      return { ...created, services, diagnostics: services.diagnostics };
+    }, { cwd: root, agentDir, sessionManager: initialManager });
+    dispose = () => sdk.dispose();
+    const bind = async (session: typeof sdk.session) => { await session.bindExtensions({ onError: error => errors.push(error.error) }); };
+    sdk.setRebindSession(bind);
+    await bind(sdk.session);
+    assert.equal(launch, undefined);
+    const startupInspector = openInspector as OpenInspector | undefined;
+    assert.ok(startupInspector, "The actual SDK startup reached the kernel");
+    assert.equal(startupInspector(), undefined);
+    await assertPartialSlotUnchanged();
+    assert.equal((await sdk.newSession()).cancelled, false);
+    const admittedLaunch = launch as Launch | undefined, open = openInspector as OpenInspector | undefined;
+    assert.ok(admittedLaunch && open);
+    assert.deepEqual(open()?.observeList().items, [], "Inspector uses the preprovisioned admission before any launch");
+    const ownerId = sdk.session.sessionManager.getSessionId(), paths = directRunSessionPaths(root, ownerId)!;
+    const expectedPath = join(paths.directory, "run-0");
+    const meta = capture(ready, () => admittedLaunch({ template: template(ready) }));
+    const birth = births[0];
+    assert.ok(birth);
+    assert.equal(meta.state_dir, expectedPath);
+    assert.equal(meta.ownerId, ownerId);
+    assert.ok(meta.process_identity);
+    assert.equal(meta.pid, birth?.pid);
+    await waitForFile(ready);
+    const workloadPid = birth.workloadPid = Number(await readFile(ready, "utf8"));
+    assert.ok(sanity(workloadPid) && workloadPid !== meta.pid);
+    const workloadIdentity = readProcessIdentity(workloadPid);
+    assert.ok(workloadIdentity, "ready workload identity is observable");
+    await waitForStatus(expectedPath, "running");
+    // Ordinary flat work uses the shared runner with work admission, not a sealed launch ledger.
+    const manifest = JSON.parse(await readFile(join(expectedPath, "steps.json"), "utf8"));
+    assert.equal(manifest.run_instance_id, meta.run_instance_id);
+    assert.ok(manifest.commands.some((command: { status: string }) => command.status === "running"));
+    assert.equal(readProcessLiveness(workloadPid), "alive", "both negative guards clear while admitted work is alive");
+    assert.equal(teardownDirectSessionRuns(root, ownerId, () => false).attempted, 0);
+    assert.equal(getRunStatus(expectedPath).status, "running");
+    let dispatchAt: number | undefined;
+    if (mode === "teardown") {
+      const legacyReports = join(getRunStateRoot(), "teardown");
+      const reports = () => existsSync(legacyReports) ? fs.readdirSync(legacyReports).sort() : undefined;
+      const before = reports();
+      assert.equal((await sdk.newSession()).cancelled, false);
+      assert.deepEqual(reports(), before, "Admitted flat shutdown must not publish a legacy teardown report");
+      const attempts = readTraceTail(expectedPath).filter(event => event.kind === "run.parent_teardown");
+      assert.equal(attempts.length, 1);
+      const evidence = attempts[0]!.data as Record<string, unknown>;
+      assert.equal(evidence.run_instance_id, meta.run_instance_id);
+      assert.equal(evidence.outcome, "killed");
+    } else {
+      const inspector = open();
+      assert.ok(inspector && inspector.isCurrent());
+      assert.equal(open(true), undefined, "A copy of the admitted logical ID cannot open Inspector");
+      const oldState = join(root, "runs", ownerId, meta.run);
+      await mkdir(oldState, { recursive: true });
+      const sentinel = join(oldState, "run.json");
+      await writeFile(sentinel, "untouched 1.0 sentinel");
+      const view = inspector.observeList();
+      assert.deepEqual(view.items.map(item => [item.run, item.status]), [[meta.run, "running"]]);
+      const item = view.items[0]!;
+      const ticket = view.prepareKill(item), staleTicket = view.prepareKill(item);
+      assert.ok(ticket && staleTicket);
+      assert.equal(ticket.runInstanceId, meta.run_instance_id);
+      assert.equal(birth?.closed, undefined);
+      assert.equal(process.kill(meta.pid, 0), true);
+      assert.equal(process.kill(workloadPid, 0), true);
+      assert.deepEqual(readProcessIdentity(workloadPid), workloadIdentity);
+      const kill = process.kill, dispatched: Array<[number, NodeJS.Signals | number | undefined]> = [];
+      const observeDispatch = t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+        if (signal === 0) return kill(pid, signal);
+        assert.deepEqual([pid, signal], [-meta.pid, "SIGKILL"], "Forward only the captured detached runner group");
+        assert.ok(existsSync(mutationLockPath(runLifecycleLockTarget(expectedPath))));
+        const sent = kill(pid, signal);
+        dispatched.push([pid, signal]);
+        dispatchAt = performance.now();
+        return sent;
+      });
+      try {
+        const report = ticket.confirm();
+        assert.equal(report.ok, true, report.message);
+        assert.match(ticket.confirm().message, /confirmation already consumed/);
+      } finally { observeDispatch.mock.restore(); }
+      assert.deepEqual(dispatched, [[-meta.pid, "SIGKILL"]]);
+      assert.equal(birth?.closed, undefined, "No runner close has been observed at the synchronous dispatch boundary");
+      const killed = readTraceTail(expectedPath).filter(event => event.kind === "run.kill");
+      assert.equal(killed.length, 1);
+      assert.equal((killed[0]!.data as Record<string, unknown>).pid, meta.pid);
+      assert.equal(JSON.parse(await readFile(join(expectedPath, "terminal-handled.json"), "utf8")).event, "run.kill");
+      assert.equal(await readFile(sentinel, "utf8"), "untouched 1.0 sentinel");
+      assert.equal(inspector.isCurrent(), true);
+      for (let i = 0; i < 200 && !settled(birth); i++) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(settled(birth), "Settle both captured PIDs before changing the SDK lifetime");
+      const manager = sdk.session.sessionManager;
+      manager.appendMessage({ role: "user", content: "Controlled saved conversation", timestamp: Date.now() });
+      const file = manager.getSessionFile()!, saved = await readFile(file), ledger = await readFile(paths.ledgerPath);
+      assert.equal((await sdk.switchSession(file)).cancelled, false);
+      assert.equal(sdk.session.sessionManager.getSessionId(), ownerId);
+      assert.notEqual(sdk.session.sessionManager, manager);
+      assert.equal(inspector.isCurrent(), false);
+      assert.equal(open(), undefined);
+      assert.deepEqual(inspector.observeList().items, []);
+      assert.match(staleTicket.confirm().message, /run selection changed/);
+      assert.throws(() => admittedLaunch({ template: "never-run" }), /session is unavailable or changed/);
+      assert.deepEqual(await readFile(paths.ledgerPath), ledger, "Reopen and the stale launcher leave the ledger intact");
+      assert.equal(existsSync(join(paths.directory, "run-1")), false);
+      const reopenedLaunch = launch as Launch | undefined, nextReady = join(root, "ready-1");
+      assert.ok(reopenedLaunch);
+      const next = capture(nextReady, () => reopenedLaunch({ template: template(nextReady) }));
+      const nextBirth = births[1];
+      assert.ok(nextBirth && sanity(nextBirth.pid) && next.process_identity);
+      assert.deepEqual([next.ownerId, next.run, next.state_dir, next.pid], [ownerId, "run-1", join(paths.directory, "run-1"), nextBirth.pid]);
+      assert.notEqual(next.run_instance_id, meta.run_instance_id);
+      await waitForFile(nextReady);
+      nextBirth.workloadPid = Number(await readFile(nextReady, "utf8"));
+      assert.ok(sanity(nextBirth.workloadPid) && nextBirth.workloadPid !== nextBirth.pid && readProcessIdentity(nextBirth.workloadPid));
+      await waitForStatus(next.state_dir, "running");
+      assert.deepEqual(Object.keys(JSON.parse(await readFile(paths.ledgerPath, "utf8")).names), ["run-0", "run-1"]);
+      assert.deepEqual(await readFile(file), saved);
+      assert.equal((await sdk.newSession()).cancelled, false);
+      assert.equal(getRunStatus(next.state_dir).status, "killed");
+      for (let i = 0; i < 200 && !settled(nextBirth); i++) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(settled(nextBirth) && nextBirth.closed?.signal === "SIGKILL");
+      assert.deepEqual(await readFile(file), saved);
+    }
+    assert.throws(() => admittedLaunch({ template: "never-run" }), /session is unavailable or changed/);
+    assert.equal(existsSync(join(paths.directory, "run-1")), mode === "inspector");
+    await assertPartialSlotUnchanged();
+    assert.deepEqual(errors, []);
+    for (let i = 0; i < 200 && !birth?.closed; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    const closed = birth?.closed;
+    assert.ok(closed && Number.isFinite(closed.observedAt));
+    if (mode === "inspector") assert.ok(dispatchAt !== undefined && closed.observedAt >= dispatchAt);
+    assert.equal(closed.code, null);
+    assert.equal(closed.signal, "SIGKILL");
+    assert.equal(getRunStatus(expectedPath).status, "killed");
+  }, () => withFixtureCleanup(async () => { await dispose?.(); }, async () => {
+    // A reported stop and a settled result are not exit proof. Never delete uncertain native fixtures.
+    assert.equal(births.length, spawnEntered, `Runner birth observation unavailable; retaining ${root}`);
+    for (const birth of births) {
+      assert.ok(sanity(birth.pid), `Runner PID unavailable; retaining ${root}`);
+      for (let i = 0; i < 400 && !settled(birth); i++) {
+        if (birth.workloadPid === undefined && existsSync(birth.ready)) birth.workloadPid = Number(await readFile(birth.ready, "utf8"));
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+    assert.ok(births.every(settled), `Runner close or captured PID absence unproven; retaining ${root}`);
+    await rm(root, { recursive: true, force: true });
+  }));
+}
+
+test("Flat singleton admits one service across sessions, attaches compatibly and restarts in its own slot", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-singleton-"));
+  const skillDir = join(root, "flat-service"), recipeDir = join(skillDir, "recipes"), recipe = join(recipeDir, "service.json"), ready = join(root, "ready");
   const workload = "const fs=require('node:fs'),p=process.argv[1],tmp=p+'.'+process.pid; fs.writeFileSync(tmp,String(process.pid)); fs.renameSync(tmp,p); setTimeout(() => {}, Number(process.argv[2]));";
   await mkdir(recipeDir, { recursive: true });
-  await writeFile(join(skillDir, "SKILL.md"), "---\nname: cross-service\ndescription: Test singleton exclusivity.\n---\n");
+  await writeFile(join(skillDir, "SKILL.md"), "---\nname: flat-service\ndescription: Test flat singleton.\n---\n");
   await writeFile(recipe, JSON.stringify({ async: true, singleton: true, args: ["source:string"], defaults: { source: "x" }, control: ["stop"],
     template: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(workload)} ${JSON.stringify(ready)} 10000` }));
-  const spawn = childProcess.spawn; const births: { pid?: number; close?: boolean; meta?: ReturnType<typeof startRun> }[] = [];
+  const flatRoot = join(root, "flat");
+  const scope = (ownerId: string) => ({ root: flatRoot, ownerId, sessionIsCurrent: () => true });
+  const spawn = childProcess.spawn; const births: { pid?: number; close?: boolean; meta?: ReturnType<typeof startDirectSessionRun> }[] = [];
   t.mock.method(childProcess, "spawn", (...args: any[]) => {
     const child: childProcess.ChildProcess = Reflect.apply(spawn, childProcess, args);
-    const birth: { pid?: number; close?: boolean; meta?: ReturnType<typeof startRun> } = { pid: child.pid };
+    const birth: { pid?: number; close?: boolean; meta?: ReturnType<typeof startDirectSessionRun> } = { pid: child.pid };
     births.push(birth); child.once("close", () => { birth.close = true; }); return child;
   });
   syncBuiltinESMExports();
+  await mkdir(flatRoot);
+  for (const owner of ["flat-a", "flat-b"]) {
+    const paths = directRunSessionPaths(flatRoot, owner)!;
+    await mkdir(paths.directory);
+    await writeFile(paths.ledgerPath, JSON.stringify({ schema: "run-names-v2", owner_id: owner, names: {} }));
+  }
   await withFixtureCleanup(async () => {
-    const first = startRun({ file: recipe, ownerId: "session-a" }, process.cwd());
+    const first = startDirectSessionRun({ file: recipe }, process.cwd(), scope("flat-a"));
     births[0]!.meta = first;
     await waitForFile(ready);
     await waitForStatus(first.state_dir, "running");
-    assert.equal(first.ownerId, "session-a");
-    assert.throws(() => startRun({ file: recipe, ownerId: "session-b" }, process.cwd()),
-      /already running for another logical session/u);
-    const sibling = startRun({ file: recipe, ownerId: "session-a" }, process.cwd());
+    assert.equal(first.run, "flat-service", "A singleton is addressed by its Skill name alone");
+    assert.equal(first.singleton, true);
+    assert.equal(first.state_dir, join(directRunSessionPaths(flatRoot, "flat-a")!.directory, "flat-service"));
+    await writeFile(join(first.state_dir, "checkpoint.json"), "{\"kept\":true}");
+    assert.throws(() => startDirectSessionRun({ file: recipe }, process.cwd(), scope("flat-b")), /already running for another logical session/u);
+    const sibling = startDirectSessionRun({ file: recipe }, process.cwd(), scope("flat-a"));
     assert.equal(sibling.reused, true);
     assert.equal(sibling.run_instance_id, first.run_instance_id);
-    // A singleton keeps its own session-local address across a restart, with a new generation, instead of being refused as a used exact name.
-    cancelRun(first.state_dir);
+    assert.equal(births.length, 1, "Attachment never starts another process");
+    assert.throws(() => startDirectSessionRun({ file: recipe, values: { source: "changed" } }, process.cwd(), scope("flat-a")), /incompatible/u);
+    assert.deepEqual(fs.readdirSync(directRunSessionPaths(flatRoot, "flat-a")!.directory).filter(name => !name.startsWith(".")), [first.run]);
+    killRun(first.state_dir);
     const firstBirth = births[0]!;
     for (let i = 0; i < 200 && !(firstBirth.close && readProcessLiveness(firstBirth.pid!) === "dead"); i += 1) await new Promise(resolve => setTimeout(resolve, 25));
     assert.equal(firstBirth.close, true, `Stopped singleton runner close remains unproven; retaining ${root}`);
     await rm(ready, { force: true });
-    const restarted = startRun({ file: recipe, ownerId: "session-a" }, process.cwd());
+    const restarted = startDirectSessionRun({ file: recipe }, process.cwd(), scope("flat-a"));
     const restartBirth = births.find(birth => birth.pid === restarted.pid && birth.meta === undefined);
     assert.ok(restartBirth, `Restarted singleton has no captured birth; retaining ${root}`);
     restartBirth.meta = restarted;
     await waitForFile(ready);
-    assert.equal(restarted.run, first.run);
-    assert.equal(restarted.state_dir, first.state_dir);
-    assert.equal(restarted.state_dir, join(getRunStateRoot(), "session-a", "cross-service"));
+    assert.equal(restarted.state_dir, first.state_dir, "The next execution takes over the same slot");
     assert.notEqual(restarted.run_instance_id, first.run_instance_id);
-    // A runner that died without finalizing leaves a recorded "running" phase; provable absence must not lock out other sessions.
-    signalOwnedRunProcess(restarted.pid, "SIGKILL", restarted.process_identity!);
-    for (let i = 0; i < 200 && !(restartBirth.close && readProcessLiveness(restarted.pid) === "dead"); i += 1) await new Promise(resolve => setTimeout(resolve, 25));
-    assert.equal(restartBirth.close, true, `Killed singleton runner close remains unproven; retaining ${root}`);
-    assert.equal(JSON.parse(await readFile(join(restarted.state_dir, "progress.json"), "utf8")).phase, "running");
-    await rm(ready, { force: true });
-    const other = startRun({ file: recipe, ownerId: "session-b" }, process.cwd());
-    const otherBirth = births.find(birth => birth.pid === other.pid && birth.meta === undefined);
-    assert.ok(otherBirth, `Other-session singleton has no captured birth; retaining ${root}`);
-    otherBirth.meta = other;
-    await waitForFile(ready);
-    assert.equal(other.state_dir, join(getRunStateRoot(), "session-b", "cross-service"));
+    assert.equal(await readFile(join(restarted.state_dir, "checkpoint.json"), "utf8"), "{\"kept\":true}");
+    assert.equal(getRunStatus(restarted.state_dir).result, null, "The previous generation's evidence is replaced");
+    assert.deepEqual(readTraceTail(restarted.state_dir).filter(event => event.kind === "run.start").map(event => (event.data as { run_instance_id: string }).run_instance_id),
+      [restarted.run_instance_id]);
+    // An ordinary Run holding a singleton's name is never taken over.
+    const taken = join(directRunSessionPaths(flatRoot, "flat-b")!.directory, "flat-service");
+    const ordinary = startDirectSessionRun({ run_id: "flat-service", template: "controlled-ordinary" }, process.cwd(), scope("flat-b"));
+    const ordinaryBirth = births.find(birth => birth.pid === ordinary.pid && birth.meta === undefined)!;
+    ordinaryBirth.meta = ordinary;
     for (const birth of births) {
-      assert.ok(Number.isSafeInteger(birth.pid) && (birth.pid ?? 0) > 0);
       if (birth.meta?.process_identity && readProcessLiveness(birth.pid!) !== "dead") signalOwnedRunProcess(birth.pid!, "SIGKILL", birth.meta.process_identity);
       for (let i = 0; i < 200 && !birth.close; i += 1) await new Promise(resolve => setTimeout(resolve, 25));
       assert.equal(birth.close, true, `Captured runner close remains unproven; retaining ${root}`);
     }
+    assert.throws(() => startDirectSessionRun({ file: recipe }, process.cwd(), scope("flat-b")), /run:flat-service in this session holds another or unreadable Run/u);
+    assert.equal(JSON.parse(await readFile(join(taken, "run.json"), "utf8")).run_instance_id, ordinary.run_instance_id);
+    assert.equal(births.length, 3);
+    // A killed runner leaves a "running" step record; its proven absence does not lock out another session.
+    assert.equal(JSON.parse(await readFile(join(restarted.state_dir, "steps.json"), "utf8")).status, "running");
+    await rm(ready, { force: true });
+    const third = startFixtureRun(flatRoot, { file: recipe, ownerId: "flat-c" }, process.cwd());
+    const thirdBirth = births.find(birth => birth.pid === third.pid && birth.meta === undefined)!;
+    thirdBirth.meta = third;
+    await waitForFile(ready);
+    signalOwnedRunProcess(third.pid, "SIGKILL", third.process_identity!);
+    for (let i = 0; i < 200 && !thirdBirth.close; i += 1) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(thirdBirth.close, true, `Captured runner close remains unproven; retaining ${root}`);
   }, async () => { await rm(root, { recursive: true, maxRetries: 10, retryDelay: 50 }); });
 });
 
@@ -388,7 +1272,7 @@ test("Singleton Skill Recipes reuse one compatible active Run and reject conflic
   const recipeDir = join(skillDir, "recipes");
   const recipe = join(recipeDir, "playback.json");
   const alternateRecipe = join(recipeDir, "alternate.json");
-  const stateDir = join(root, "state"), ready = join(root, "ready");
+  const stateDir = fixtureRunDir(root, "music-player", "session-a"), ready = join(root, "ready");
   const workload = "const fs=require('node:fs'),p=process.argv[1],tmp=p+'.'+process.pid; fs.writeFileSync(tmp,String(process.pid)); fs.renameSync(tmp,p); setTimeout(() => {}, Number(process.argv[2]));";
   const template = (duration: number) => `${JSON.stringify(process.execPath)} -e ${JSON.stringify(workload)} ${JSON.stringify(ready)} ${duration}`;
   await mkdir(recipeDir, { recursive: true });
@@ -418,7 +1302,7 @@ test("Singleton Skill Recipes reuse one compatible active Run and reject conflic
       template: template(20000),
     }),
   );
-  type Birth = { pid: number | undefined; close?: { code: number | null; signal: NodeJS.Signals | null }; meta?: ReturnType<typeof startRun>; stopAttempted?: boolean };
+  type Birth = { pid: number | undefined; close?: { code: number | null; signal: NodeJS.Signals | null }; meta?: ReturnType<typeof startFixtureRun>; stopAttempted?: boolean };
   const births: Birth[] = [], workloads = new Set<number>(), spawn = childProcess.spawn;
   let dispatched = false, accepted = false;
   const spawnHook = t.mock.method(childProcess, "spawn", (...args: any[]) => {
@@ -443,7 +1327,7 @@ test("Singleton Skill Recipes reuse one compatible active Run and reject conflic
   try { await withFixtureCleanup(async () => {
     const launch = () => {
       dispatched = true;
-      const meta = startRun({ file: recipe, state_dir: stateDir, ownerId: "session-a" }, process.cwd());
+      const meta = startFixtureRun(root, { file: recipe, ownerId: "session-a" }, process.cwd());
       if (!meta.reused) {
         const birth = births.find(item => item.pid === meta.pid && item.meta === undefined);
         assert.ok(birth, `Returned runner has no captured birth; retaining ${root}`); birth.meta = meta;
@@ -460,99 +1344,33 @@ test("Singleton Skill Recipes reuse one compatible active Run and reject conflic
     await rememberWorkload();
     assert.equal(first.run, "music-player");
     assert.equal(first.singleton, true);
-    assert.equal(first.started_at, first.createdAt);
-    assert.deepEqual(first.supervision, { report_every_ms: null, max_runtime_ms: null, deadline_at: null });
-    assert.deepEqual(first.supervision_provenance, { report_every: "unset", max_runtime: "unset" });
     const beforeReuse = await readFile(join(stateDir, "run.json"), "utf8");
-    const catalog = join(getRunStateRoot(), "index.json");
-    const firstRegistration = JSON.parse(await readFile(catalog, "utf8")).entries.find((row: { state_dir: string }) => row.state_dir === stateDir);
-    assert.equal(firstRegistration.run_instance_id, first.run_instance_id); assert.equal(firstRegistration.ownerId, "session-a");
     const reused = launch();
     assert.equal(reused.reused, true);
     assert.match(compactAsyncRunStatus(reused), /existing Run reused/);
     assert.doesNotMatch(compactAsyncRunStatus(first), /existing Run reused/);
     assert.equal(reused.pid, first.pid);
     assert.equal(reused.run_instance_id, first.run_instance_id);
-    assert.equal(reused.started_at, first.started_at);
-    assert.deepEqual(reused.supervision, first.supervision);
-    assert.equal(reused.catalog_registration, undefined);
-    const afterReuse = JSON.parse(await readFile(catalog, "utf8")).entries;
-    assert.equal(afterReuse[0].state_dir, stateDir); assert.equal(afterReuse[0].run_instance_id, first.run_instance_id);
-    assert.equal(afterReuse.filter((row: { state_dir: string }) => row.state_dir === stateDir).length, 1);
+    assert.equal(reused.createdAt, first.createdAt);
     assert.equal(await readFile(join(stateDir, "run.json"), "utf8"), beforeReuse);
-    const stored = JSON.parse(beforeReuse);
-    const malformed = { ...stored };
-    delete malformed.supervision;
-    const malformedBytes = JSON.stringify(malformed);
-    writeTextAtomic(join(stateDir, "run.json"), malformedBytes);
-    assert.throws(launch, /supervision clock metadata is incomplete/);
-    assert.equal(await readFile(join(stateDir, "run.json"), "utf8"), malformedBytes);
-    const different = JSON.stringify({
-      ...stored,
-      supervision: {
-        ...stored.supervision,
-        max_runtime_ms: 60_000,
-        deadline_at: new Date(Date.parse(stored.started_at) + 60_000).toISOString(),
-      },
-      supervision_provenance: { report_every: "unset", max_runtime: "recipe" },
-    });
-    writeTextAtomic(join(stateDir, "run.json"), different);
-    assert.throws(launch, /incompatible supervision policy/);
-    assert.equal(await readFile(join(stateDir, "run.json"), "utf8"), different);
-    const legacy = { ...stored };
-    delete legacy.started_at;
-    delete legacy.supervision;
-    delete legacy.supervision_provenance;
-    const legacyBytes = JSON.stringify(legacy);
-    writeTextAtomic(join(stateDir, "run.json"), legacyBytes);
-    const legacyReused = launch();
-    assert.equal(legacyReused.reused, true);
-    assert.equal(legacyReused.started_at, undefined);
-    assert.equal(legacyReused.supervision, undefined);
-    assert.equal(await readFile(join(stateDir, "run.json"), "utf8"), legacyBytes);
-    writeTextAtomic(join(stateDir, "run.json"), beforeReuse);
-    assert.throws(
-      () =>
-        startRun(
-          {
-            file: recipe,
-            state_dir: stateDir,
-            ownerId: "session-a",
-            values: { source: "other" },
-          },
-          process.cwd(),
-        ),
-      /incompatible Recipe identity, owner, startup values, or Control contract/,
-    );
-    assert.throws(
-      () =>
-        startRun(
-          { file: alternateRecipe, state_dir: stateDir, ownerId: "session-a" },
-          process.cwd(),
-        ),
-      /incompatible Recipe identity, owner, startup values, or Control contract/,
-    );
-    assert.throws(
-      () =>
-        startRun(
-          { file: recipe, run_id: "other", state_dir: join(root, "other") },
-          process.cwd(),
-        ),
-      /singleton Recipe run identity is run:music-player/,
-    );
+    assert.throws(() => startFixtureRun(root, { file: recipe, ownerId: "session-a", values: { source: "other" } }, process.cwd()),
+      /incompatible Recipe identity, owner, startup values or Control contract/);
+    // Another singleton Recipe of the same Skill shares the name and never takes over a live service.
+    assert.throws(() => startFixtureRun(root, { file: alternateRecipe, ownerId: "session-a" }, process.cwd()),
+      /holds another or unreadable Run/);
+    assert.throws(() => startFixtureRun(root, { file: recipe, run_id: "other", ownerId: "session-a" }, process.cwd()),
+      /singleton Recipe run identity is run:music-player/);
     assert.equal(births.length, 1, "Reuse and refusals must not create another runner");
     await writeFile(join(stateDir, "workload-state.json"), "retained\n");
-    births[0].stopAttempted = true; cancelRun(stateDir);
+    births[0].stopAttempted = true; killRun(stateDir);
     await settle(births[0]);
     await rm(ready);
     const restarted = launch();
     await waitForFile(ready); await rememberWorkload();
     assert.equal(restarted.run, "music-player");
     assert.notEqual(restarted.run_instance_id, first.run_instance_id);
-    assert.equal(restarted.started_at, restarted.createdAt);
-    assert.deepEqual(restarted.supervision, first.supervision);
     assert.equal(await readFile(join(stateDir, "workload-state.json"), "utf8"), "retained\n");
-    assert.equal(births.length, 2); births[1].stopAttempted = true; cancelRun(stateDir); accepted = true;
+    assert.equal(births.length, 2); births[1].stopAttempted = true; killRun(stateDir); accepted = true;
   }, async () => {
     assert.ok(!dispatched || births.length > 0, `Runner birth remains unknown; retaining ${root}`);
     for (const birth of [...births].reverse()) await settle(birth);
@@ -572,8 +1390,8 @@ test("Singleton reuse rejects a terminal result while its runner process exits",
   const skillDir = join(root, "service");
   const recipeDir = join(skillDir, "recipes");
   const recipe = join(recipeDir, "worker.json");
-  const stateDir = join(root, "state"), ready = join(root, "ready");
-  let captured: ReturnType<typeof startRun> | undefined;
+  const stateDir = fixtureRunDir(root, "service", "session-a"), ready = join(root, "ready");
+  let captured: ReturnType<typeof startFixtureRun> | undefined;
   await mkdir(recipeDir, { recursive: true });
   await writeFile(
     join(skillDir, "SKILL.md"),
@@ -588,10 +1406,8 @@ test("Singleton reuse rejects a terminal result while its runner process exits",
     }),
   );
   await withFixtureCleanup(async () => {
-    const first = startRun(
-      { file: recipe, state_dir: stateDir, ownerId: "session-a" },
-      process.cwd(),
-    );
+    const first = startFixtureRun(root, { file: recipe, ownerId: "session-a" }, process.cwd());
+    assert.equal(first.state_dir, stateDir);
     captured = first;
     await waitForFile(ready); // Mutate evidence only after the real workload crossed producer admission.
     await waitForStatus(stateDir, "running");
@@ -601,10 +1417,7 @@ test("Singleton reuse rejects a terminal result while its runner process exits",
     );
     assert.throws(
       () =>
-        startRun(
-          { file: recipe, state_dir: stateDir, ownerId: "session-a" },
-          process.cwd(),
-        ),
+        startFixtureRun(root, { file: recipe, ownerId: "session-a" }, process.cwd()),
       /active owned process/,
     );
   }, async () => {
@@ -616,18 +1429,11 @@ test("Singleton reuse rejects a terminal result while its runner process exits",
 
 test("Async run controls fail closed on persisted process identity mismatch", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-process-identity-"));
-  const stateDir = join(root, "identity"), ready = join(root, "ready");
+  const stateDir = fixtureRunDir(root, "identity"), ready = join(root, "ready");
   const template = `${JSON.stringify(process.execPath)} -e ${JSON.stringify("require('node:fs').writeFileSync(process.argv[1], 'ready'); setTimeout(() => {}, 30000)")} ${JSON.stringify(ready)}`;
-  let captured: ReturnType<typeof startRun> | undefined;
+  let captured: ReturnType<typeof startFixtureRun> | undefined;
   await withFixtureCleanup(async () => {
-    const meta = startRun(
-      {
-        run_id: "identity",
-        state_dir: stateDir,
-        template,
-      },
-      process.cwd(),
-    );
+    const meta = startFixtureRun(root, { run_id: "identity", singleton: true, singleton_run_id: "identity", singleton_recipe_id: "fixture/identity", template }, process.cwd());
     captured = meta;
     assert.equal(typeof meta.process_identity?.start_time, "string");
     await waitForFile(ready);
@@ -646,21 +1452,14 @@ test("Async run controls fail closed on persisted process identity mismatch", as
     );
     assert.throws(
       () =>
-        startRun(
-          {
-            run_id: "identity",
-            state_dir: stateDir,
-            template,
-          },
-          process.cwd(),
-        ),
+        startFixtureRun(root, { run_id: "identity", singleton: true, singleton_run_id: "identity", singleton_recipe_id: "fixture/identity", template }, process.cwd()),
       /identity does not match the live pid/,
     );
     assert.doesNotThrow(() => process.kill(meta.pid, 0));
     const status = getRunStatus(stateDir);
     assert.equal(status.process_identity_status, "owner_mismatch");
-    const cancelled = cancelRun(stateDir);
-    assert.equal(cancelled.cancelled, false);
+    const cancelled = killRun(stateDir);
+    assert.equal(cancelled.killed, false);
     assert.equal(cancelled.process_identity_status, "owner_mismatch");
     assert.doesNotThrow(() => process.kill(meta.pid, 0));
     await writeFile(runPath, JSON.stringify(stored));
@@ -678,14 +1477,13 @@ test(
     const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-symlink-cwd-"));
     const realCwd = join(root, "real-cwd");
     const aliasCwd = join(root, "alias-cwd");
-    const stateDir = join(root, "state");
+    const stateDir = fixtureRunDir(root, "symlink-cwd");
     try {
       await mkdir(realCwd);
       await symlink(realCwd, aliasCwd, "dir");
-      const meta = startRun(
+      const meta = startFixtureRun(root,
         {
           run_id: "symlink-cwd",
-          state_dir: stateDir,
           template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 3000)"`,
         },
         aliasCwd,
@@ -701,12 +1499,11 @@ test(
 
 test("Async runs write state files and finish", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "hello");
+  const stateDir = fixtureRunDir(root, "hello");
   try {
-    const meta = startRun(
+    const meta = startFixtureRun(root,
       {
         run_id: "hello",
-        state_dir: stateDir,
         template: `${JSON.stringify(process.execPath)} -e "console.log('hello ' + process.argv[1])" {name}`,
         values: { name: "world" },
       },
@@ -714,7 +1511,7 @@ test("Async runs write state files and finish", async () => {
     );
     assert.equal(meta.run, "hello");
     assert.equal(meta.state_schema, "run-kernel-v1");
-    assert.equal(meta.ownerId, undefined);
+    assert.equal(meta.ownerId, "fixture-owner");
     assert.equal(meta.values.actor_address, undefined);
     assert.equal(meta.values.communication_file, undefined);
     assert.equal(meta.values.default_room, undefined);
@@ -723,21 +1520,24 @@ test("Async runs write state files and finish", async () => {
     assert.equal(result.code, 0);
     const status = getRunStatus(stateDir);
     assert.equal(status.status, "done");
-    assert.equal((listRuns(root)[0] || {}).run, "hello");
     assert.match(
       await readFile(join(stateDir, "trace.jsonl"), "utf8"),
       /"kind":"run\.(start|runner\.start|done)"/,
     );
     assert.match(
-      await readFile(join(stateDir, "stdout.log"), "utf8"),
+      await readFile(join(stateDir, "stdout.txt"), "utf8"),
       /hello world/,
     );
     const evidence = JSON.parse(
-      await readFile(join(stateDir, "execution.json"), "utf8"),
+      await readFile(join(stateDir, "steps.json"), "utf8"),
     );
     assert.equal(evidence.version, 1);
     assert.equal(evidence.run, "hello");
     assert.equal(evidence.status, "done");
+    const list = observeDirectActorInspectorList(root, meta.ownerId!, () => true);
+    const ordinary = list.items.find(row => row.run === meta.run);
+    assert.ok(ordinary);
+    assert.deepEqual(list.readControl(ordinary)?.readiness, { state: "not_applicable" });
     assert.equal(evidence.commands.length, 1);
     assert.equal(evidence.commands[0].id, "command-001");
     assert.equal(evidence.commands[0].semantic_acceptance, "not_required");
@@ -748,11 +1548,10 @@ test("Async runs write state files and finish", async () => {
         native_exit_code: 0,
         killed: false,
         stdout: {
-          path: "captures/command-001/attempt-001/stdout.log",
+          path: "stdout.txt",
           bytes: 12,
         },
         stderr: {
-          path: "captures/command-001/attempt-001/stderr.log",
           bytes: 0,
         },
       },
@@ -764,12 +1563,11 @@ test("Async runs write state files and finish", async () => {
 
 test("Async review evidence rejects marker prefixes", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-review-marker-"));
-  const stateDir = join(root, "review-marker");
+  const stateDir = fixtureRunDir(root, "review-marker");
   try {
-    startRun(
+    startFixtureRun(root,
       {
         run_id: "review-marker",
-        state_dir: stateDir,
         template: {
           accept_output: "review_evidence",
           template: `${JSON.stringify(process.execPath)} -e "console.log('ACTOR_REVIEW_RESULT_BOGUS')"`,
@@ -779,7 +1577,7 @@ test("Async review evidence rejects marker prefixes", async () => {
     );
     const result = await waitForResult(stateDir);
     const evidence = await waitForJsonStatus(
-      join(stateDir, "execution.json"),
+      join(stateDir, "steps.json"),
       "failed",
     );
     assert.equal(result.code, 65);
@@ -798,11 +1596,11 @@ test("Async review evidence rejects marker prefixes", async () => {
     assert.equal(commandDone.level, "error");
     assert.match(commandDone.summary, /code 65/);
     const progress = await waitForJsonField(
-      join(stateDir, "progress.json"),
-      "phase",
+      join(stateDir, "steps.json"),
+      "status",
       "failed",
     );
-    assert.equal(progress.phase, "failed");
+    assert.equal(progress.status, "failed");
     assert.equal(progress.failures[0].code, 65);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -811,12 +1609,11 @@ test("Async review evidence rejects marker prefixes", async () => {
 
 test("Async review evidence accepts a large marker from complete capture", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-large-review-marker-"));
-  const stateDir = join(root, "large-review-marker");
+  const stateDir = fixtureRunDir(root, "large-review-marker");
   try {
-    startRun(
+    startFixtureRun(root,
       {
         run_id: "large-review-marker",
-        state_dir: stateDir,
         template: {
           accept_output: "review_evidence",
           template: `${JSON.stringify(process.execPath)} -e "process.stdout.write(['ACTOR_REVIEW_RESULT','X'.repeat(1100000)].join(String.fromCharCode(10)))"`,
@@ -826,7 +1623,7 @@ test("Async review evidence accepts a large marker from complete capture", async
     );
     const result = await waitForResult(stateDir);
     const evidence = await waitForJsonStatus(
-      join(stateDir, "execution.json"),
+      join(stateDir, "steps.json"),
       "done",
     );
     assert.equal(result.code, 0);
@@ -846,12 +1643,11 @@ test("Async review evidence accepts a large marker from complete capture", async
 
 test("Async review reports fail closed when complete evidence references are missing", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-review-evidence-"));
-  const stateDir = join(root, "review-evidence");
+  const stateDir = fixtureRunDir(root, "review-evidence");
   try {
-    startRun(
+    startFixtureRun(root,
       {
         run_id: "review-evidence",
-        state_dir: stateDir,
         template: [
           {
             actorRecipeContext: { alias: "reviewer", name: "reviewer" },
@@ -869,7 +1665,7 @@ test("Async review reports fail closed when complete evidence references are mis
     );
     const result = await waitForResult(stateDir);
     const evidence = JSON.parse(
-      await readFile(join(stateDir, "execution.json"), "utf8"),
+      await readFile(join(stateDir, "steps.json"), "utf8"),
     );
     assert.equal(result.code, 65, JSON.stringify(evidence));
     assert.equal(result.failure_reason, "incomplete review report evidence");
@@ -877,7 +1673,7 @@ test("Async review reports fail closed when complete evidence references are mis
     assert.equal(evidence.report_evidence.claims_complete, true);
     assert.equal(evidence.report_evidence.complete_allowed, false);
     assert.deepEqual(evidence.report_evidence.missing, [
-      "execution.json#command-001",
+      "steps.json#command-001",
     ]);
     const trace = (await readFile(join(stateDir, "trace.jsonl"), "utf8"))
       .trim()
@@ -896,12 +1692,11 @@ test("Async review reports fail closed when complete evidence references are mis
 
 test("Async runs persist bounded high-volume command captures", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-capture-"));
-  const stateDir = join(root, "capture");
+  const stateDir = fixtureRunDir(root, "capture");
   try {
-    startRun(
+    startFixtureRun(root,
       {
         run_id: "capture",
-        state_dir: stateDir,
         template: `${JSON.stringify(process.execPath)} -e "process.stdout.write('A'.repeat(1100000)); process.stderr.write('B'.repeat(1100000))"`,
       },
       process.cwd(),
@@ -913,14 +1708,10 @@ test("Async runs persist bounded high-volume command captures", async () => {
     assert.match(trace, /"stderr_bytes":1100000/);
     assert.match(trace, /"stdout_truncated":true/);
     assert.match(trace, /"stderr_truncated":true/);
-    assert.equal(
-      (await readFile(join(stateDir, "captures", "command-001", "attempt-001", "stdout.log"), "utf8")).length,
-      1100000,
-    );
-    assert.equal(
-      (await readFile(join(stateDir, "captures", "command-001", "attempt-001", "stderr.log"), "utf8")).length,
-      1100000,
-    );
+    // The only command's streams are the Run's own files; no second copy remains.
+    assert.equal((await readFile(join(stateDir, "stdout.txt"), "utf8")).length, 1100000);
+    assert.equal((await readFile(join(stateDir, "stderr.txt"), "utf8")).length, 1100000);
+    assert.deepEqual((await readdir(stateDir)).filter(name => name.startsWith("step-")), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -939,7 +1730,7 @@ test("Async lifecycle status files preserve terminal semantics", async () => {
     );
     await writeFile(join(exitedDir, "trace.jsonl"), `${JSON.stringify({ kind: "run.start" })}\n`);
     assert.equal(getRunStatus(exitedDir).status, "exited");
-    assert.match(tailRun(exitedDir), /run\.start/);
+    assert.match(await readFile(join(exitedDir, "trace.jsonl"), "utf8"), /run\.start/);
     await mkdir(cancelledDir, { recursive: true });
     await writeFile(
       join(cancelledDir, "run.json"),
@@ -959,60 +1750,74 @@ test("Async lifecycle status files preserve terminal semantics", async () => {
   }
 });
 
-test("A declaration cannot impersonate a canonical Run file", async () => {
+test("A declaration cannot impersonate a canonical Run file", async t => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-shadow-"));
-  const stateDir = join(root, "shadowed");
+  const stateDir = fixtureRunDir(root, "shadowed"), capture = captureFixtureBirths(t), errors: unknown[] = [];
   try {
     assert.throws(
-      () => startRun({
+      () => startFixtureRun(root, {
         run_id: "shadowed",
-        state_dir: stateDir,
-        artifacts: { summary: "{state_dir}/result.json", log: "{state_dir}/stdout.log" },
+        artifacts: { summary: "{state_dir}/result.json", log: "{state_dir}/stdout.txt" },
         template: `${JSON.stringify(process.execPath)} -e "console.log('x')"`,
       }, process.cwd()),
       /shadows a canonical Run file/,
     );
     assert.throws(
-      () => startRun({
-        state_dir: join(root, "shadowed-execution"),
-        artifacts: { outcome: join(root, "shadowed-execution", "execution.json") },
+      () => startFixtureRun(root, {
+        run_id: "shadowed-execution",
+        artifacts: { outcome: join(fixtureRunDir(root, "shadowed-execution"), "steps.json") },
         template: `${JSON.stringify(process.execPath)} -e "console.log('x')"`,
       }, process.cwd()),
       /shadows a canonical Run file/,
     );
-    assert.throws(
-      () => startRun({
-        state_dir: join(root, "shadowed-evidence"),
-        artifacts: { copy: join(root, "shadowed-evidence", "evidence", "result.json") },
-        template: `${JSON.stringify(process.execPath)} -e "console.log('x')"`,
-      }, process.cwd()),
-      /shadows a canonical Run file/,
-    );
-    for (const exported of runContextExportPaths()) {
-      const target = join(root, "shadowed-every", exported);
-      assert.throws(() => startRun({ state_dir: join(root, "shadowed-every"), artifacts: { copy: target },
-        template: `${JSON.stringify(process.execPath)} -e "console.log('x')"` }, process.cwd()), /shadows a canonical Run file/, exported);
-    }
-    assert.ok(runContextExportPaths().includes("evidence/recipe.json"));
-    assert.equal(existsSync(join(root, "shadowed-every")), false);
     assert.equal(existsSync(stateDir), false);
-    assert.doesNotThrow(() => startRun({
-      state_dir: stateDir,
-      artifacts: { report: "{state_dir}/reports/review.md" },
+    assert.equal(existsSync(fixtureRunDir(root, "shadowed-execution")), false);
+    for (const [name, file, declaration] of [
+      ["shadowed-endpoint", "endpoint.json", "{state_dir}/endpoint.json"],
+      ["shadowed-controls", "controls.jsonl", { path: join(fixtureRunDir(root, "shadowed-controls"), "controls.jsonl") }],
+      ["shadowed-request", "launch-request-0123456789abcdef.json", "{state_dir}/launch-request-0123456789abcdef.json"],
+    ] as const) {
+      assert.throws(() => startFixtureRun(root, {
+        run_id: name,
+        artifacts: { fake: declaration },
+        template: `${JSON.stringify(process.execPath)} -e "console.log('x')"`,
+      }, process.cwd()), (error: unknown) => error instanceof Error &&
+        error.message.startsWith("Run artifact declaration shadows a canonical Run file: ") && error.message.endsWith(file));
+      assert.equal(existsSync(fixtureRunDir(root, name)), false, "No Run slot is created");
+    }
+    assert.equal(capture.births.length, 0);
+    const meta = startFixtureRun(root, {
+      run_id: "shadowed-allowed",
+      artifacts: { report: "{state_dir}/reports/review.md", copy: "{state_dir}/evidence/result.json",
+        index: "{state_dir}/context-index.json" },
       template: `${JSON.stringify(process.execPath)} -e "console.log('x')"`,
-    }, process.cwd()));
-  } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
+    }, process.cwd());
+    const birth = bindFixtureBirth(capture.births, meta.pid);
+    await joinFixtureRunners([{ birth, path: join(meta.state_dir, "result.json") }]);
+    assert.equal(meta.artifacts?.copy, `${meta.state_dir}/evidence/result.json`);
+    assert.equal(meta.artifacts?.index, `${meta.state_dir}/context-index.json`);
+    assert.equal(existsSync(join(meta.state_dir, "context-index.json")), false, "The kernel does not write a context index");
+    assert.equal(existsSync(join(meta.state_dir, "evidence")), false, "The kernel does not write an export");
+  } catch (error) { errors.push(error); }
+  finally {
+    try { capture.restore(); } catch (error) { errors.push(error); }
+    if (!errors.length) try {
+      for (const birth of capture.births) requireFreshFixtureAbsence(birth);
+      await rm(root, { recursive: true, force: true });
+    } catch (error) { errors.push(error); }
+    if (errors.length) t.diagnostic(`Declaration fixture retained: ${root}`);
+  }
+  throwFixtureErrors(errors);
 });
 
 test("Async runs emit command completion Trace events", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "command-trace");
+  const stateDir = fixtureRunDir(root, "command-trace");
   const longArg = "x".repeat(220);
   try {
-    startRun(
+    startFixtureRun(root,
       {
         run_id: "command-trace",
-        state_dir: stateDir,
         defaults: { report_path: "{state_dir}/report.md" },
         artifacts: {
           report: "{report_path}",
@@ -1042,26 +1847,19 @@ test("Async runs emit command completion Trace events", async () => {
     assert.equal(commandDone.attention, undefined);
     assert.match(String(commandDone.summary), /completed with code 0/);
     assert.equal(String(commandDone.summary).includes(longArg), false);
-    assert.match(
-      String((commandDone.data as Record<string, unknown>).command),
-      new RegExp(longArg),
-    );
+    // The full command text is recorded once, at its start; completion refers to it by id.
+    const commandStart = trace.find((entry) => entry.kind === "command.start")!;
+    assert.match(String((commandStart.data as Record<string, unknown>).command), new RegExp(longArg));
+    assert.equal((commandStart.data as Record<string, unknown>).command_id, (commandDone.data as Record<string, unknown>).command_id);
     const commandData = commandDone.data as Record<string, unknown>;
     const result = JSON.parse(await readFile(join(stateDir, "result.json"), "utf8"));
     assert.equal(commandData.artifacts, undefined);
-    assert.deepEqual(commandData.artifact_inventory, result.artifact_inventory);
-    assert.equal((commandData.artifact_inventory as Record<string, unknown>).declarations_total, 2);
+    assert.equal(commandData.artifact_inventory, undefined);
+    assert.equal(result.artifact_inventory, undefined);
     assert.equal(Object.hasOwn(commandDone, "body"), false);
-    assert.deepEqual(
-      (commandDone.data as Record<string, unknown>).run_files,
-      [
-        join(stateDir, "stdout.log"),
-        join(stateDir, "stderr.log"),
-        join(stateDir, "result.json"),
-        join(stateDir, "trace.jsonl"),
-        join(stateDir, "execution.json"),
-      ],
-    );
+    for (const copied of ["command", "run_files", "stdout_file", "stderr_file", "prompt_file", "session_dir"]) {
+      assert.equal(Object.hasOwn(commandData, copied), false, copied);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1069,12 +1867,11 @@ test("Async runs emit command completion Trace events", async () => {
 
 test("Async runs expose failed terminal status", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "failed");
+  const stateDir = fixtureRunDir(root, "failed");
   try {
-    startRun(
+    startFixtureRun(root,
       {
         run_id: "failed",
-        state_dir: stateDir,
         template: `${JSON.stringify(process.execPath)} -e "process.exit(7)"`,
       },
       process.cwd(),
@@ -1082,22 +1879,19 @@ test("Async runs expose failed terminal status", async () => {
     const result = await waitForResult(stateDir);
     assert.equal(result.code, 7);
     assert.equal(getRunStatus(stateDir).status, "failed");
-    assert.equal((listRuns(root)[0] || {}).status, "failed");
-    assert.equal(listRuns(root, "running").length, 0);
-    assert.equal(listRuns(root, "terminal").length, 1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("Async run restart clears all prior bounded evidence", async () => {
+test("A singleton restart clears all prior bounded evidence", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "restart");
+  const stateDir = fixtureRunDir(root, "restart");
   try {
-    startRun(
+    startFixtureRun(root,
       {
         run_id: "restart",
-        state_dir: stateDir,
+        singleton: true, singleton_run_id: "restart", singleton_recipe_id: "fixture/restart",
         template: `${JSON.stringify(process.execPath)} -e "console.log('first')"`,
       },
       process.cwd(),
@@ -1111,12 +1905,12 @@ test("Async run restart clears all prior bounded evidence", async () => {
       appendRunControlInStateDir(stateDir, {
         action: "pause", input: { index }, run_instance_id: String(getRunStatus(stateDir).run_instance_id),
       });
-    await writeFile(join(stateDir, "control-endpoint.json"), "{}\n");
-    assert.equal(summarizeRunTraceJournal(readRunTraceJournal(stateDir)).compacted, true);
-    startRun(
+    await writeFile(join(stateDir, "endpoint.json"), "{}\n");
+    assert.equal(summarizeRunTraceJournal(readObservedTrace(stateDir)).compacted, true);
+    startFixtureRun(root,
       {
         run_id: "restart",
-        state_dir: stateDir,
+        singleton: true, singleton_run_id: "restart", singleton_recipe_id: "fixture/restart",
         template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 1000)"`,
       },
       process.cwd(),
@@ -1125,15 +1919,15 @@ test("Async run restart clears all prior bounded evidence", async () => {
     assert.equal(status.status, "running");
     assert.equal(status.result, null);
     assert.equal(existsSync(join(stateDir, "controls.jsonl")), false);
-    assert.equal(existsSync(join(stateDir, "control-endpoint.json")), false);
-    const trace = readRunTraceJournal(stateDir);
+    assert.equal(existsSync(join(stateDir, "endpoint.json")), false);
+    const trace = readObservedTrace(stateDir);
     const kinds = trace.events.map(({ event }) => event.kind);
     assert.equal(kinds.includes("run.start"), true);
     assert.equal(kinds.includes("restart.pressure"), false);
     assert.equal(summarizeRunTraceJournal(trace).compacted, false);
   } finally {
     try {
-      cancelRun(stateDir);
+      killRun(stateDir);
     } catch {}
     await waitForRunProcessExit(stateDir);
     await rm(root, { recursive: true, force: true });
@@ -1142,13 +1936,12 @@ test("Async run restart clears all prior bounded evidence", async () => {
 
 test("Async runs persist coordinator owner ids", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "owned");
+  const stateDir = fixtureRunDir(root, "owned", "session-a");
   try {
-    const meta = startRun(
+    const meta = startFixtureRun(root,
       {
         run_id: "owned",
         ownerId: "session-a",
-        state_dir: stateDir,
         template: `${JSON.stringify(process.execPath)} -e "console.log('owned')"`,
       },
       process.cwd(),
@@ -1163,7 +1956,7 @@ test("Async runs persist coordinator owner ids", async () => {
 
 test("Async runs can start from recipe files with overrides", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "file-run");
+  const stateDir = fixtureRunDir(root, "override-run");
   const file = join(root, "say.json");
   try {
     await writeFile(
@@ -1171,7 +1964,6 @@ test("Async runs can start from recipe files with overrides", async () => {
       JSON.stringify(
         {
           control: ["continue"],
-          retire_when: "children_terminal",
           template: `${JSON.stringify(process.execPath)} -e "console.log(process.argv[1] + ' ' + process.argv[2])" {greeting} {name}`,
           values: { greeting: "hello", name: "file" },
         },
@@ -1179,22 +1971,21 @@ test("Async runs can start from recipe files with overrides", async () => {
         2,
       ),
     );
-    const meta = startRun(
-      { file: "./say.json", run_id: "override-run", state_dir: stateDir, values: { name: "override" } },
+    const meta = startFixtureRun(root,
+      { file: "./say.json", run_id: "override-run", values: { name: "override" } },
       root,
     );
     assert.equal(meta.run, "override-run");
     assert.equal(meta.recipe, "say");
     assert.equal(meta.values.greeting, "hello");
     assert.deepEqual(meta.control, ["continue"]);
-    assert.equal(meta.retire_when, "children_terminal");
     assert.equal(meta.values.name, "override");
     assert.equal(meta.values.run_id, "override-run");
     assert.equal(meta.values.state_dir, stateDir);
     const result = await waitForResult(stateDir);
     assert.equal(result.code, 0);
     assert.match(
-      await readFile(join(stateDir, "stdout.log"), "utf8"),
+      await readFile(join(stateDir, "stdout.txt"), "utf8"),
       /hello override/,
     );
   } finally {
@@ -1208,7 +1999,7 @@ test("Async file Recipes expand runtime-owned recipe directories", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-origin-"));
   const skillDir = join(root, "skill");
   const recipeDir = join(skillDir, "recipes");
-  const stateDir = join(root, "run");
+  const stateDir = fixtureRunDir(root, "origin");
   try {
     await mkdir(recipeDir, { recursive: true });
     await writeFile(join(skillDir, "SKILL.md"), "# Skill\n");
@@ -1221,11 +2012,10 @@ test("Async file Recipes expand runtime-owned recipe directories", async () => {
         template: `${JSON.stringify(process.execPath)} -e "console.log(process.argv[1] + '|' + process.argv[2] + '|' + process.argv[3])" {recipe_dir} {skill_dir} {helper}`,
       }),
     );
-    const meta = startRun(
+    const meta = startFixtureRun(root,
       {
         file,
         run_id: "origin",
-        state_dir: stateDir,
         values: { recipe_dir: "/caller", skill_dir: "/caller-skill" },
       },
       process.cwd(),
@@ -1235,7 +2025,7 @@ test("Async file Recipes expand runtime-owned recipe directories", async () => {
     assert.deepEqual(meta.artifacts, { report: `${recipeDir}/report.md` });
     await waitForResult(stateDir);
     assert.equal(
-      (await readFile(join(stateDir, "stdout.log"), "utf8")).trim(),
+      (await readFile(join(stateDir, "stdout.txt"), "utf8")).trim(),
       `${recipeDir}|${skillDir}|${skillDir}/scripts/helper.mjs`,
     );
   } finally {
@@ -1256,23 +2046,11 @@ test("Async Recipe values follow caller then values then defaults then inline pr
         template: `${JSON.stringify(process.execPath)} -e "console.log(process.argv[1])" {mode}`,
       }),
     );
-    const boundState = join(root, "bound");
-    const bound = startRun(
-      { file, run_id: "bound", state_dir: boundState },
-      process.cwd(),
-    );
+    const bound = startFixtureRun(root, { file, run_id: "bound" }, process.cwd()), boundState = bound.state_dir;
     assert.equal(bound.values.mode, "bound");
     await waitForResult(boundState);
-    const callerState = join(root, "caller");
-    const caller = startRun(
-      {
-        file,
-        run_id: "caller",
-        state_dir: callerState,
-        values: { mode: "caller" },
-      },
-      process.cwd(),
-    );
+    const caller = startFixtureRun(root, { file, run_id: "caller", values: { mode: "caller" } }, process.cwd()),
+      callerState = caller.state_dir;
     assert.equal(caller.values.mode, "caller");
     await waitForResult(callerState);
   } finally {
@@ -1293,7 +2071,7 @@ test("Async Recipes reject invalid typed values and unknown defaults before laun
       }),
     );
     assert.throws(
-      () => startRun({ file: invalidEnum, run_id: "invalid" }, process.cwd()),
+      () => startFixtureRun(root, { file: invalidEnum, run_id: "invalid" }, process.cwd()),
       /Argument mode must be one of: check, fix/,
     );
     const unknownDefault = join(root, "unknown-default.json");
@@ -1306,7 +2084,7 @@ test("Async Recipes reject invalid typed values and unknown defaults before laun
       }),
     );
     assert.throws(
-      () => startRun({ file: unknownDefault, run_id: "unknown" }, process.cwd()),
+      () => startFixtureRun(root, { file: unknownDefault, run_id: "unknown" }, process.cwd()),
       /Unknown Recipe default argument: typo/,
     );
   } finally {
@@ -1323,7 +2101,7 @@ test("Async runs reject disabled recipe files", async () => {
       JSON.stringify({ disabled: true, template: "echo disabled" }, null, 2),
     );
     assert.throws(
-      () => startRun({ file, run_id: "disabled-run" }, process.cwd()),
+      () => startFixtureRun(root, { file, run_id: "disabled-run" }, process.cwd()),
       /Template recipe is disabled:/,
     );
   } finally {
@@ -1333,7 +2111,6 @@ test("Async runs reject disabled recipe files", async () => {
 
 test("Async runs can start from Markdown recipe files", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-md-"));
-  const stateDir = join(root, "md-run");
   const file = join(root, "say-md.md");
   try {
     await writeFile(
@@ -1350,11 +2127,11 @@ test("Async runs can start from Markdown recipe files", async () => {
         "",
       ].join("\n"),
     );
-    const meta = startRun({ file, state_dir: stateDir }, process.cwd());
+    const meta = startFixtureRun(root, { file }, process.cwd()), stateDir = meta.state_dir;
     assert.equal(meta.recipe, "say-md");
     const result = await waitForResult(stateDir);
     assert.equal(result.code, 0);
-    assert.match(await readFile(join(stateDir, "stdout.log"), "utf8"), /hello/);
+    assert.match(await readFile(join(stateDir, "stdout.txt"), "utf8"), /hello/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1362,7 +2139,6 @@ test("Async runs can start from Markdown recipe files", async () => {
 
 test("Async runs persist recipe context bundles for file-backed recipes", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-context-"));
-  const stateDir = join(root, "context-run");
   const child = join(root, "child.json");
   const parent = join(root, "parent.json");
   try {
@@ -1377,7 +2153,7 @@ test("Async runs persist recipe context bundles for file-backed recipes", async 
         template: [{ name: "child_step" }],
       }),
     );
-    const meta = startRun({ file: parent, state_dir: stateDir }, process.cwd());
+    const meta = startFixtureRun(root, { file: parent }, process.cwd()), stateDir = meta.state_dir;
     assert.equal(meta.recipe_context_records?.length, 2);
     assert.deepEqual(
       meta.recipe_context_records?.map((record) => ({
@@ -1419,7 +2195,6 @@ test("Async Skill Recipes capture logical provenance and private physical source
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-skill-context-"));
   const skillDir = join(root, "sample");
   const recipeDir = join(skillDir, "recipes");
-  const stateDir = join(root, "skill-run");
   try {
     await mkdir(recipeDir, { recursive: true });
     await writeFile(join(skillDir, "SKILL.md"), "# Sample\n");
@@ -1427,11 +2202,8 @@ test("Async Skill Recipes capture logical provenance and private physical source
     const skillContext = createActiveSkillRecipeContext([
       { name: "sample", baseDir: skillDir },
     ]);
-    const meta = startRun(
-      { file: "sample/task", state_dir: stateDir },
-      process.cwd(),
-      { skillContext },
-    );
+    const meta = startFixtureRun(root, { file: "sample/task" }, process.cwd(),
+      { skillContext }), stateDir = meta.state_dir;
     assert.deepEqual(meta.recipe_context_records?.map((record) => ({
       logicalReference: record.logical_reference,
       role: record.role,
@@ -1455,7 +2227,7 @@ test("Async Pi commands persist owned session provenance in review evidence", {
   skip: process.platform === "win32" ? "uses a POSIX shebang fake pi executable" : false,
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-session-"));
-  const stateDir = join(root, "session-run");
+  const stateDir = fixtureRunDir(root, "session-run");
   const fakePi = join(root, "pi");
   let settled = false;
   try {
@@ -1475,14 +2247,11 @@ test("Async Pi commands persist owned session provenance in review evidence", {
       ].join("\n"),
     );
     await chmod(fakePi, 0o755);
-    startRun(
-      { state_dir: stateDir, template: `${fakePi} -p inspect turns` },
-      process.cwd(),
-    );
+    startFixtureRun(root, { run_id: "session-run", template: `${fakePi} -p inspect turns` }, process.cwd());
     const result = await waitForResult(stateDir);
     assert.equal(result.code, 0);
     const evidence = JSON.parse(
-      await readFile(join(stateDir, "execution.json"), "utf8"),
+      await readFile(join(stateDir, "steps.json"), "utf8"),
     );
     assert.equal(evidence.commands[0].session_dir, "sessions/command-001");
     assert.deepEqual(evidence.commands[0].session_files, [
@@ -1493,10 +2262,10 @@ test("Async Pi commands persist owned session provenance in review evidence", {
     assert.equal(output.text_basis, "actor_response"); assert.equal(output.upstream_truncated, false);
     assert.equal(await readFile(output.source.path, "utf8"), "done\n");
     assert.doesNotMatch(output.preview, /--session-dir|inspect turns/);
-    const nontextDir = join(root, "json-session-run");
-    startRun({ state_dir: nontextDir, template: `${fakePi} --mode json -p inspect turns` }, process.cwd());
+    const nontextDir = fixtureRunDir(root, "json-session-run");
+    startFixtureRun(root, { run_id: "json-session-run", template: `${fakePi} --mode json -p inspect turns` }, process.cwd());
     const nontext = await waitForResult(nontextDir);
-    assert.equal(nontext.code, 0); assert.equal(nontext.output, null); assert.equal(nontext.output_unavailable, "selection_not_supported");
+    assert.equal(nontext.code, 0); assert.equal(nontext.output, null); assert.equal(nontext.output_unavailable, "response_format_unsupported");
     await waitForRunProcessExit(stateDir); await waitForRunProcessExit(nontextDir); settled = true;
   } finally {
     if (settled) await rm(root, { recursive: true, force: true });
@@ -1505,7 +2274,6 @@ test("Async Pi commands persist owned session provenance in review evidence", {
 
 test("Async runs allow recipes to opt out of actor recipe context", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-context-off-"));
-  const stateDir = join(root, "context-off-run");
   const file = join(root, "quiet.json");
   try {
     await writeFile(
@@ -1515,7 +2283,7 @@ test("Async runs allow recipes to opt out of actor recipe context", async () => 
         template: `${JSON.stringify(process.execPath)} -e "console.log('quiet')"`,
       }),
     );
-    const meta = startRun({ file, state_dir: stateDir }, process.cwd());
+    const meta = startFixtureRun(root, { file }, process.cwd()), stateDir = meta.state_dir;
     assert.equal(meta.recipe_context_records, undefined);
     assert.doesNotMatch(JSON.stringify(meta.template), /actorRecipeContext/);
     const result = await waitForResult(stateDir);
@@ -1527,7 +2295,6 @@ test("Async runs allow recipes to opt out of actor recipe context", async () => 
 
 test("Recipe files can put command-template flags at the recipe top level", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "top-level-parallel");
   const file = join(root, "parallel.json");
   try {
     await writeFile(
@@ -1544,13 +2311,13 @@ test("Recipe files can put command-template flags at the recipe top level", asyn
         2,
       ),
     );
-    const meta = startRun({ file, state_dir: stateDir }, process.cwd());
-    assert.equal(meta.run, "parallel");
+    const meta = startFixtureRun(root, { file }, process.cwd()), stateDir = meta.state_dir;
+    assert.equal(meta.run, "parallel-0");
     assert.equal(typeof meta.template, "object");
     assert.equal(Array.isArray(meta.template), false);
     const result = await waitForResult(stateDir);
     assert.equal(result.code, 0);
-    const stdout = await readFile(join(stateDir, "stdout.log"), "utf8");
+    const stdout = await readFile(join(stateDir, "stdout.txt"), "utf8");
     assert.match(stdout, /left/);
     assert.match(stdout, /right/);
     const trace = (await readFile(join(stateDir, "trace.jsonl"), "utf8"))
@@ -1570,13 +2337,15 @@ test("Recipe files can put command-template flags at the recipe top level", asyn
 
 test("Parallel branch failure remains Trace-only when the root Run succeeds", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-soft-quorum-"));
-  const stateDir = join(root, "soft-quorum");
+  const session = directRunSessionPaths(root, "session-a")!.directory, stateDir = join(session, "soft-quorum");
   try {
-    startRun(
+    assert.ok(admitDirectRunSession(root, "session-a", () => true));
+    const attention = createDirectRunAttentionState();
+    observeDirectRunAttention(attention, root, "session-a", () => true);
+    startFixtureRun(root,
       {
         ownerId: "session-a",
         run_id: "soft-quorum",
-        state_dir: stateDir,
         template: [
           {
             parallel: true,
@@ -1609,19 +2378,15 @@ test("Parallel branch failure remains Trace-only when the root Run succeeds", as
       true,
     );
     const state = createRunUiObservationState();
-    const snapshot = readRunUiSnapshot(state, "session-a", {
-      includeAttention: true,
-      stateRoot: root,
-    });
+    const select = () => readDirectRunDeliverySnapshot(state, root, "session-a", () => true)!.snapshot;
+    const snapshot = select();
     assert.equal(snapshot.transitions.length, 1);
     assert.equal(snapshot.transitions[0].run, "soft-quorum");
-    assert.deepEqual(snapshot.attentionEvents, []);
+    const offered: unknown[] = [], offer = (event: unknown) => { offered.push(event); };
+    observeDirectRunAttention(attention, root, "session-a", () => true, { ordinary: offer, steer: offer });
+    assert.deepEqual(offered, []);
     pruneRunUiObservationState(state, snapshot);
-    assert.equal(
-      readRunUiSnapshot(state, "session-a", { includeAttention: true, stateRoot: root })
-        .transitions.length,
-      1,
-    );
+    assert.equal(select().transitions.length, 1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1629,7 +2394,6 @@ test("Parallel branch failure remains Trace-only when the root Run succeeds", as
 
 test("Recipe imports execute under repeated parallel parent nodes", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "import-repeat");
   const child = join(root, "child.json");
   const parent = join(root, "parent.json");
   try {
@@ -1666,12 +2430,12 @@ test("Recipe imports execute under repeated parallel parent nodes", async () => 
         2,
       ),
     );
-    const meta = startRun({ file: parent, state_dir: stateDir }, process.cwd());
-    assert.equal(meta.run, "parent");
+    const meta = startFixtureRun(root, { file: parent }, process.cwd()), stateDir = meta.state_dir;
+    assert.equal(meta.run, "parent-0");
     const result = await waitForResult(stateDir);
     assert.equal(result.code, 0);
     assert.match(String(result.command), /0-0-00/);
-    const stdout = await readFile(join(stateDir, "stdout.log"), "utf8");
+    const stdout = await readFile(join(stateDir, "stdout.txt"), "utf8");
     assert.match(stdout, /0-0-00/);
     assert.match(stdout, /1-1-01/);
     assert.match(stdout, /2-2-02/);
@@ -1704,46 +2468,14 @@ test("Async run process control maps Windows force kill to taskkill tree", () =>
   });
 });
 
-test("Async run cancel terminates matching running runs", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "running");
-  try {
-    startRun(
-      {
-        run_id: "running",
-        state_dir: stateDir,
-        template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 5000)"`,
-      },
-      process.cwd(),
-    );
-    for (let i = 0; i < 20; i++) {
-      if (getRunStatus(stateDir).status === "running") break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    const result = cancelRun(stateDir);
-    assert.equal(result.cancelled, true);
-    const status = await waitForStatus(stateDir, "cancelled");
-    assert.equal(status.status, "cancelled");
-    const handled = status.terminal_handled as Record<string, unknown>;
-    assert.deepEqual(handled, {
-      event: "run.cancel",
-      signal: "SIGTERM",
-      ts: handled.ts,
-    });
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Async cancel and kill finalize in-flight review evidence", async () => {
+test("Async kill finalizes in-flight review evidence", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-interrupted-evidence-"));
   try {
-    for (const mode of ["cancelled", "killed"] as const) {
-      const stateDir = join(root, mode);
-      startRun(
+    {
+      const stateDir = fixtureRunDir(root, "review-killed");
+      startFixtureRun(root,
         {
-          run_id: `review-${mode}`,
-          state_dir: stateDir,
+          run_id: "review-killed",
           template: {
             accept_output: "review_evidence",
             template: `${JSON.stringify(process.execPath)} -e "process.stdout.write('partial');setInterval(()=>{},1000)"`,
@@ -1755,7 +2487,7 @@ test("Async cancel and kill finalize in-flight review evidence", async () => {
       for (let attempt = 0; attempt < 80; attempt += 1) {
         try {
           runningEvidence = JSON.parse(
-            await readFile(join(stateDir, "execution.json"), "utf8"),
+            await readFile(join(stateDir, "steps.json"), "utf8"),
           );
           if (runningEvidence.commands?.[0]?.status === "running") break;
         } catch {
@@ -1766,63 +2498,26 @@ test("Async cancel and kill finalize in-flight review evidence", async () => {
       assert.equal(runningEvidence?.commands?.[0]?.status, "running");
       const captureFile = join(
         stateDir,
-        "captures/command-001/attempt-001/stdout.log",
+        "step-1.stdout.txt",
       );
       await waitForFileContent(captureFile, /partial/, 7);
-      if (mode === "cancelled") cancelRun(stateDir);
-      else killRun(stateDir);
-      await waitForStatus(stateDir, mode);
+      killRun(stateDir);
+      await waitForStatus(stateDir, "killed");
       const evidence = JSON.parse(
-        await readFile(join(stateDir, "execution.json"), "utf8"),
+        await readFile(join(stateDir, "steps.json"), "utf8"),
       );
-      assert.equal(evidence.status, mode);
-      assert.equal(evidence.commands[0].status, mode);
+      assert.equal(evidence.status, "killed");
+      assert.equal(evidence.commands[0].status, "killed");
       assert.equal(evidence.commands[0].killed, true);
       assert.equal(
         evidence.commands[0].effective_exit_code,
-        mode === "killed" ? 137 : 143,
+        137,
       );
       assert.equal(evidence.commands[0].semantic_acceptance, "interrupted");
       assert.equal(evidence.commands[0].attempts.length, 1);
       assert.equal(evidence.commands[0].attempts[0].stdout.bytes, 7);
     }
   } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Async run cancel signals the running command process group", {
-  skip: process.platform === "win32" ? "Windows cancellation uses taskkill process-tree semantics" : false,
-}, async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "running-group");
-  const pidFile = join(root, "child.pid");
-  const termFile = join(root, "child.term");
-  let childPid = 0;
-  try {
-    startRun(
-      {
-        run_id: "running-group",
-        state_dir: stateDir,
-        template: `${JSON.stringify(process.execPath)} -e "const fs=require('fs');fs.writeFileSync(process.argv[1],String(process.pid));process.on('SIGTERM',()=>(fs.writeFileSync(process.argv[2],'term'),process.exit(0)));setTimeout(()=>0,5000)" {pidFile} {termFile}`,
-        values: { pidFile, termFile },
-      },
-      process.cwd(),
-    );
-    await waitForFile(pidFile);
-    childPid = Number(await readFile(pidFile, "utf8"));
-    const result = cancelRun(stateDir);
-    assert.equal(result.cancelled, true);
-    await waitForFile(termFile);
-    assert.equal(await readFile(termFile, "utf8"), "term");
-  } finally {
-    if (childPid > 0) {
-      try {
-        process.kill(childPid, "SIGKILL");
-      } catch {
-        // Already stopped by process-group cancellation.
-      }
-    }
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -1841,13 +2536,13 @@ test("Async run status keeps killed runs diagnosable with stale progress", async
       `${JSON.stringify({ kind: "run.kill", data: { signal: "SIGKILL" }, ts: new Date().toISOString() })}\n`,
     );
     await writeFile(
-      join(stateDir, "progress.json"),
-      `${JSON.stringify({ activeSubagents: 2, phase: "running" })}\n`,
+      join(stateDir, "steps.json"),
+      `${JSON.stringify({ active_subagents: 2, status: "running" })}\n`,
     );
     const status = getRunStatus(stateDir);
     assert.equal(status.status, "killed");
-    assert.deepEqual(status.progress, { activeSubagents: 2, phase: "running" });
-    assert.match(tailRun(stateDir), /run\.kill/);
+    assert.deepEqual(status.progress, { phase: "running", activeSubagents: 2 });
+    assert.match(await readFile(join(stateDir, "trace.jsonl"), "utf8"), /run\.kill/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1855,12 +2550,11 @@ test("Async run status keeps killed runs diagnosable with stale progress", async
 
 test("Async run kill terminates matching stuck runs", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-"));
-  const stateDir = join(root, "stuck");
+  const stateDir = fixtureRunDir(root, "stuck");
   try {
-    startRun(
+    startFixtureRun(root,
       {
         run_id: "stuck",
-        state_dir: stateDir,
         template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 5000)"`,
       },
       process.cwd(),
@@ -1891,13 +2585,12 @@ test("Async run kill terminates matching stuck runs", async () => {
 
 test("Canonical kill rejects a replacement run generation", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-generation-fence-"));
-  const stateDir = join(root, "replacement");
+  const stateDir = fixtureRunDir(root, "replacement", "session-a");
   try {
-    startRun(
+    startFixtureRun(root,
       {
         ownerId: "session-a",
         run_id: "replacement",
-        state_dir: stateDir,
         template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 5000)"`,
       },
       process.cwd(),
@@ -1926,7 +2619,7 @@ test("Canonical kill rejects a replacement run generation", async () => {
 
 test("Same-directory restart cannot cross held canonical control", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-control-restart-race-"));
-  const stateDir = join(root, "replacement");
+  const stateDir = fixtureRunDir(root, "replacement", "session-a");
   const readyPath = join(root, "control-ready");
   const releasePath = join(root, "control-release");
   const blockedPath = join(root, "restart-blocked");
@@ -1934,11 +2627,11 @@ test("Same-directory restart cannot cross held canonical control", async () => {
   const restartConfig = join(root, "restart.json");
   const workers: Promise<unknown>[] = [];
   try {
-    startRun(
+    startFixtureRun(root,
       {
         ownerId: "session-a",
         run_id: "replacement",
-        state_dir: stateDir,
+        singleton: true, singleton_run_id: "replacement", singleton_recipe_id: "fixture/replacement",
         template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 150)"`,
       },
       process.cwd(),
@@ -1955,6 +2648,7 @@ test("Same-directory restart cannot cross held canonical control", async () => {
     await writeFile(restartConfig, JSON.stringify({
       blockedPath,
       mode: "restart",
+      root,
       stateDir,
     }));
     const runWorker = (config: string) =>
@@ -1993,7 +2687,7 @@ test("Same-directory restart cannot cross held canonical control", async () => {
     const replacement = getRunStatus(stateDir);
     assert.equal(replacement.status, "running");
     assert.notEqual(replacement.run_instance_id, initial.run_instance_id);
-    assert.equal(replacement.ownerId, "session-b");
+    assert.equal(replacement.ownerId, "session-a");
   } finally {
     await writeFile(releasePath, "release\n");
     await Promise.all(workers);
@@ -2006,178 +2700,38 @@ test("Same-directory restart cannot cross held canonical control", async () => {
   }
 });
 
-test("Parent teardown kills only exact-session runs through canonical run control", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-parent-teardown-"));
-  const ownedDir = join(root, "owned");
-  const otherDir = join(root, "other");
-  try {
-    startRun(
-      {
-        ownerId: "session-a",
-        run_id: "owned",
-        state_dir: ownedDir,
-        template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 5000)"`,
-      },
-      process.cwd(),
-    );
-    startRun(
-      {
-        ownerId: "session-b",
-        run_id: "other",
-        state_dir: otherDir,
-        template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 5000)"`,
-      },
-      process.cwd(),
-    );
-    for (let i = 0; i < 20; i++) {
-      if (
-        getRunStatus(ownedDir).status === "running" &&
-        getRunStatus(otherDir).status === "running"
-      ) {
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    const result = teardownRunsOwnedByParent("session-a", root, {
-      trigger: "session_shutdown:quit",
-    });
-    assert.equal(result.killed, 1);
-    assert.equal(result.failed, 0);
-    assert.equal(typeof result.summaryPath, "string");
-    const teardownSummary = JSON.parse(
-      await readFile(result.summaryPath!, "utf8"),
-    );
-    assert.equal(teardownSummary.ownerId, "session-a");
-    assert.equal(teardownSummary.trigger, "session_shutdown:quit");
-    assert.equal(teardownSummary.killed, 1);
-    assert.equal(
-      (await waitForStatus(ownedDir, "killed", process.platform === "win32" ? 200 : 40))
-        .status,
-      "killed",
-    );
-    assert.equal(getRunStatus(otherDir).status, "running");
-    const trace = await readFile(join(ownedDir, "trace.jsonl"), "utf8");
-    assert.match(trace, /"kind":"run\.kill"/);
-    assert.match(trace, /"kind":"run\.parent_teardown"/);
-    assert.doesNotMatch(trace, /"type":"control\.kill"/);
-    assert.match(trace, /"trigger":"session_shutdown:quit"/);
-  } finally {
-    try {
-      killRun(otherDir);
-    } catch {
-      /* best effort */
-    }
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Parent teardown persists corrupt-state discovery failures", async () => {
+test("Parent teardown reports corrupt flat state as a discovery failure", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-parent-teardown-corrupt-"));
-  const corruptDir = join(root, "corrupt");
+  const ownerId = "session-a", { directory } = directRunSessionPaths(root, ownerId)!;
+  const corruptDir = claimRunStateDirectory(join(directory, "corrupt-0"), "corrupt-0");
   try {
-    await mkdir(corruptDir, { recursive: true });
     await writeFile(join(corruptDir, "run.json"), "{not-json\n");
-    const result = teardownRunsOwnedByParent("session-a", root, {
-      trigger: "session_shutdown:reload",
-    });
+    const result = teardownDirectSessionRuns(root, ownerId, () => true, { trigger: "session_shutdown:reload" });
     assert.equal(result.attempted, 0);
     assert.equal(result.discoveryFailed, 1);
     assert.equal(result.failed, 1);
-    assert.equal(typeof result.summaryPath, "string");
-    const summary = JSON.parse(await readFile(result.summaryPath!, "utf8"));
-    assert.equal(summary.discoveryFailed, 1);
-    assert.equal(summary.discoveryFailures[0].path, corruptDir);
+    assert.equal(result.discoveryFailures[0]?.path, corruptDir);
+    assert.equal(existsSync(join(root, "teardown")), false, "No root-level summary is persisted");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("Async run retirement smoke stops supervisor after nested child is terminal", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-retire-smoke-"));
-  const supervisorDir = join(root, "supervisor");
-  const childDir = join(supervisorDir, "child");
-  const serviceDir = join(root, "service");
-  try {
-    startRun(
-      {
-        run_id: "supervisor",
-        state_dir: supervisorDir,
-        retire_when: "children_terminal",
-        template: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)"`,
-      },
-      process.cwd(),
-    );
-    startRun(
-      {
-        run_id: "child",
-        state_dir: childDir,
-        template: `${JSON.stringify(process.execPath)} -e "console.log('child done')"`,
-      },
-      process.cwd(),
-    );
-    startRun(
-      {
-        run_id: "service",
-        state_dir: serviceDir,
-        template: `${JSON.stringify(process.execPath)} -e "setInterval(() => {}, 1000)"`,
-      },
-      process.cwd(),
-    );
-    await waitForResult(childDir);
-    await writeFile(
-      join(supervisorDir, "progress.json"),
-      JSON.stringify({ activeSubagents: 0, completed: 1, failures: [], updatedAt: new Date().toISOString() }),
-    );
-    const summary = summarizeRuns(root);
-    assert.deepEqual(
-      summary.runs.map((run) => run.run).sort(),
-      ["child", "service", "supervisor"],
-    );
-    const results = await executeRunRetirements(summary, {
-      cancelRun: (candidate) => cancelRun(candidate.stateDir),
-      sendStop: async () => { throw new Error("no actor-local stop action"); },
-    });
-    assert.deepEqual(results, [
-      { action: "cancel", run: "supervisor", stateDir: supervisorDir },
-    ]);
-    assert.equal((await waitForStatus(supervisorDir, "cancelled", 200)).status, "cancelled");
-    assert.equal(getRunStatus(childDir).status, "done");
-    assert.equal(getRunStatus(serviceDir).status, "running");
-    assert.match(
-      await readFile(join(supervisorDir, "trace.jsonl"), "utf8"),
-      /"kind":"run\.cancel"/,
-    );
-  } finally {
-    try {
-      cancelRun(supervisorDir);
-    } catch {
-      // Best-effort cleanup for the long-running supervisor process.
-    }
-    try {
-      cancelRun(serviceDir);
-    } catch {
-      // Best-effort cleanup for the non-retiring service process.
-    }
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Async run cancel consistently classifies completed-run races as not running", async () => {
+test("Async kill consistently classifies completed-run races as not running", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-completed-cancel-"));
   try {
     for (let iteration = 0; iteration < 30; iteration += 1) {
-      const stateDir = join(root, `done-${iteration}`);
-      startRun(
+      const stateDir = fixtureRunDir(root, `done-${iteration}`);
+      startFixtureRun(root,
         {
           run_id: `done-${iteration}`,
-          state_dir: stateDir,
           template: `${JSON.stringify(process.execPath)} -e "console.log('done')"`,
         },
         process.cwd(),
       );
       await waitForResult(stateDir);
-      const result = cancelRun(stateDir);
-      assert.equal(result.cancelled, false, JSON.stringify(result));
+      const result = killRun(stateDir);
+      assert.equal(result.killed, false, JSON.stringify(result));
       assert.equal(result.reason, "not running", JSON.stringify(result));
       assert.equal("process_identity_status" in result, false);
     }
@@ -2186,174 +2740,21 @@ test("Async run cancel consistently classifies completed-run races as not runnin
   }
 });
 
-test("Async run state index rebuilds and corrupt index falls back", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-index-"));
-  const parentDir = join(root, "parent");
-  const childDir = join(parentDir, "child");
-  try {
-    // Controlled owned metadata/legacy display outcomes, not launched work or native exits.
-    for (const [stateDir, run] of [[parentDir, "index-parent"], [childDir, "index-child"]]) {
-      claimRunStateDirectory(stateDir, run);
-      await writeFile(join(stateDir, "run.json"), JSON.stringify({ run, state_dir: stateDir,
-        ownerId: "session-a", run_instance_id: `generation-${run}`, pid: 0,
-        createdAt: "2001-01-01T00:00:00.000Z" }));
-      await writeFile(join(stateDir, "result.json"), JSON.stringify({ code: 0 }));
-    }
-    const index = rebuildRunStateIndex(root);
-    assert.equal(index.length, 2);
-    assert.deepEqual(index.map((entry) => entry.state_dir).sort(), [childDir, parentDir].sort());
-    assert.equal(readRunStateIndex(root)?.length, 2);
-    assert.equal(listRuns(root, "done").length, 2);
-    await writeFile(join(root, "index.json"), "not-json");
-    assert.equal(listRuns(root, "done").length, 2);
-    assert.equal(readRunStateIndex(root), undefined);
-    assert.equal(await readFile(join(root, "index.json"), "utf8"), "not-json");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Async run archive and prune only allow terminal run state", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-retention-"));
-  const activeDir = join(root, "active");
-  const doneDir = join(root, "done");
-  const pruneDir = join(root, "prune");
-  const failedPruneDir = join(root, "failed-prune");
-  try {
-    startRun(
-      {
-        run_id: `active-${process.pid}-${Date.now()}`,
-        state_dir: activeDir,
-        template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 3000)"`,
-      },
-      process.cwd(),
-    );
-    assert.throws(() => archiveRun(activeDir), /Only terminal runs/);
-    assert.throws(() => pruneRun(activeDir), /Only terminal runs/);
-    killRun(activeDir);
-    startRun(
-      {
-        run_id: `archive-${process.pid}-${Date.now()}`,
-        state_dir: doneDir,
-        template: `${JSON.stringify(process.execPath)} -e "console.log('done')"`,
-      },
-      process.cwd(),
-    );
-    await waitForResult(doneDir);
-    for (let index = 0; index < Limits.TRACE_JOURNAL_MAX_EVENTS + 1; index += 1)
-      appendRunTraceEvent(doneDir, { kind: "archive.pressure", data: { index } });
-    const archived = archiveRun(doneDir);
-    assert.equal(archived.archived, true);
-    await readFile(join(doneDir, "archive-tombstone.json"), "utf8");
-    const archiveDir = String(archived.archive_dir);
-    await readFile(join(archiveDir, "run.json"), "utf8");
-    const archivedTrace = readRunTraceJournal(archiveDir);
-    assert.equal(summarizeRunTraceJournal(archivedTrace).compacted, true);
-    assert.ok(archivedTrace.fileBytes <= Limits.TRACE_JOURNAL_MAX_BYTES);
-    startRun(
-      {
-        artifacts: {
-          first: { path: "{state_dir}/one/report.txt", required: true },
-          second: { path: "{state_dir}/two/report.txt", required: true },
-          optional: { path: "{state_dir}/missing/report.txt", required: false },
-        },
-        run_id: `prune-${process.pid}-${Date.now()}`,
-        state_dir: pruneDir,
-        template: `${JSON.stringify(process.execPath)} -e "console.log('done')"`,
-      },
-      process.cwd(),
-    );
-    await waitForResult(pruneDir);
-    await mkdir(join(pruneDir, "one"), { recursive: true });
-    await mkdir(join(pruneDir, "two"), { recursive: true });
-    await writeFile(join(pruneDir, "one", "report.txt"), "first");
-    await writeFile(join(pruneDir, "two", "report.txt"), "second");
-    const pruned = pruneRun(pruneDir, { preserveArtifacts: true });
-    assert.equal(pruned.pruned, true);
-    const preserved = pruned.preserved_artifacts as Record<string, string>;
-    assert.notEqual(preserved.first, preserved.second);
-    assert.equal(await readFile(preserved.first, "utf8"), "first");
-    assert.equal(await readFile(preserved.second, "utf8"), "second");
-    assert.equal(preserved.optional, undefined);
-    assert.throws(() => getRunStatus(pruneDir), /Run not found/);
-    const retention = (await readFile(join(root, "retention.jsonl"), "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    assert.deepEqual(
-      retention.map((record) => [record.action, record.outcome]),
-      [
-        ["archive", "queued"],
-        ["archive", "handled"],
-        ["prune", "queued"],
-        ["prune", "handled"],
-      ],
-    );
-    assert.equal(retention[0].id, retention[1].id);
-    assert.equal(retention[2].id, retention[3].id);
-    assert.equal(archived.retention_id, retention[0].id);
-    assert.equal(pruned.retention_id, retention[2].id);
-    startRun(
-      {
-        artifacts: { report: { path: "{state_dir}/report.txt", required: true } },
-        run_id: `failed-prune-${process.pid}-${Date.now()}`,
-        state_dir: failedPruneDir,
-        template: `${JSON.stringify(process.execPath)} -e "console.log('done')"`,
-      },
-      process.cwd(),
-    );
-    await waitForResult(failedPruneDir);
-    await writeFile(join(failedPruneDir, "report.txt"), "keep");
-    assert.throws(
-      () =>
-        pruneTerminalRun(
-          getRunStatus(failedPruneDir),
-          { preserveArtifacts: true },
-          { copyArtifact: () => { throw new Error("simulated copy failure"); } },
-        ),
-      /simulated copy failure/,
-    );
-    await readFile(join(failedPruneDir, "run.json"), "utf8");
-    assert.equal(await readFile(join(failedPruneDir, "report.txt"), "utf8"), "keep");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-
-test("Real ordinary primary publication joins full UTF-8 source, classifies export EIO, and never retries a failed result commit", async () => {
-  for (const mode of ["success", "export_eio", "artifact_eio", "diagnostics_eio", "diagnostics_failure_eio", "workload_failure", "result_eio", "source_refusal", "diagnostics_refusal"]) {
-    const root = await mkdtemp(join(tmpdir(), "pi-actors-primary-live-")); const stateDir = join(root, "state");
+test("Real ordinary Runs publish their own output files once and never retry a failed result commit", async () => {
+  for (const mode of ["success", "workload_failure", "silent_failure", "result_eio"]) {
+    const root = await mkdtemp(join(tmpdir(), "pi-actors-primary-live-"));
+    const session = directRunSessionPaths(root, "primary-fixture")!.directory, stateDir = join(session, "primary-live");
     const previousAgent = process.env.PI_CODING_AGENT_DIR; const previousOptions = process.env.NODE_OPTIONS;
     let pid: number | undefined; let settled = false;
     try {
-      const text = "HEAD🌍\n" + "x".repeat(128 * 1024) + "\nBearer hidden-live-token\nTAIL🌈";
-      const script = join(root, "emit.cjs"); await writeFile(script, `process.stdout.write(${JSON.stringify(text)});process.exitCode=${mode === "workload_failure" || mode === "diagnostics_failure_eio" ? 7 : 0};`);
+      const text = "HEAD🌍\n" + "x".repeat(128 * 1024) + "\nBearer printed-as-is\nTAIL🌈";
+      const failing = mode === "workload_failure" || mode === "silent_failure";
+      const script = join(root, "emit.cjs"); await writeFile(script, `${mode === "silent_failure" ? "" : `process.stdout.write(${JSON.stringify(text)});`}` +
+        `${mode === "workload_failure" ? 'process.stderr.write("boom: printed reason\\n");' : ""}process.exitCode=${failing ? 7 : 0};`);
       const preload = join(root, "fault.mjs"); const attemptsPath = join(root, "result-attempts.txt");
       await writeFile(preload, `
-        import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; import { createHash } from "node:crypto"; import { join } from "node:path";
-        const rename = fs.renameSync; const link = fs.linkSync; const stat = fs.lstatSync; const write = fs.writeFileSync; let attempts = 0; let refused = false;
-        fs.writeFileSync = function(path, ...args) {
-          if (${JSON.stringify(mode)} === "artifact_eio" && /artifact-inventory\\.json$/.test(String(path))) {
-            Reflect.apply(write, fs, [path, "partial", {flag:"wx"}]); throw Object.assign(Error("fixture artifact source EIO"), {code:"EIO"});
-          }
-          if (${JSON.stringify(mode)}.startsWith("diagnostics_") && ${JSON.stringify(mode)} !== "diagnostics_refusal" && /result-diagnostics\\.json$/.test(String(path))) {
-            Reflect.apply(write, fs, [path, "partial", {flag:"wx"}]); throw Object.assign(Error("fixture diagnostic source EIO"), {code:"EIO"});
-          }
-          return Reflect.apply(write, fs, [path, ...args]);
-        };
-        fs.lstatSync = function(path, ...args) {
-          if (${JSON.stringify(mode)} === "diagnostics_refusal" && /result-diagnostics\\.json$/.test(String(path)) && !refused) {
-            refused = true; fs.writeFileSync(path,"foreign diagnostic bytes");
-          }
-          if (${JSON.stringify(mode)} === "source_refusal" && String(path) === ${JSON.stringify(join(stateDir, "evidence"))} && !refused) {
-            refused = true; fs.mkdirSync(path, {recursive:true});
-            const meta = JSON.parse(fs.readFileSync(${JSON.stringify(join(stateDir, "run.json"))}, "utf8"));
-            const identity = createHash("sha256").update(JSON.stringify([meta.run, meta.run_instance_id, meta.ownerId ?? null])).digest("hex");
-            fs.writeFileSync(join(path, "primary.txt"), "foreign bytes");
-          }
-          return Reflect.apply(stat, fs, [path, ...args]);
-        };
+        import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+        const rename = fs.renameSync; let attempts = 0;
         fs.renameSync = function(from, to, ...args) {
           if (String(to) === ${JSON.stringify(join(stateDir, "result.json"))}) {
             fs.writeFileSync(${JSON.stringify(attemptsPath)}, String(++attempts));
@@ -2361,15 +2762,11 @@ test("Real ordinary primary publication joins full UTF-8 source, classifies expo
           }
           return Reflect.apply(rename, fs, [from, to, ...args]);
         };
-        fs.linkSync = function(from, to, ...args) {
-          if (${JSON.stringify(mode)} === "export_eio" && String(to).includes("primary-")) throw Object.assign(Error("fixture export EIO"), {code:"EIO"});
-          return Reflect.apply(link, fs, [from, to, ...args]);
-        };
         syncBuiltinESMExports();
       `);
       process.env.PI_CODING_AGENT_DIR = join(root, "agent");
       process.env.NODE_OPTIONS = `${previousOptions ?? ""} --import=${JSON.stringify(pathToFileURL(preload).href)}`;
-      const run = startRun({ run_id: "primary-live", state_dir: stateDir, template: "{node} {script}", values: { node: process.execPath, script },
+      const run = startFixtureRun(root, { run_id: "primary-live", ownerId: "primary-fixture", template: "{node} {script}", values: { node: process.execPath, script },
         artifacts: Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`declared-${i}`, join(root, `never-created-${i}.bin`)])) }, root);
       pid = run.pid; assert.ok(pid);
       if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgent;
@@ -2377,97 +2774,56 @@ test("Real ordinary primary publication joins full UTF-8 source, classifies expo
       for (let i = 0; i < 200 && !settled; i++) { settled = readProcessLiveness(pid) === "dead"; if (!settled) await new Promise(resolve => setTimeout(resolve, 25)); }
       assert.equal(settled, true);
       const metadata = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
-      if (mode === "source_refusal" || mode === "diagnostics_refusal") {
-        assert.equal(existsSync(join(stateDir, "result.json")), false);
-        assert.equal(existsSync(attemptsPath), false, "Admission refusal is not an ordinary failed-command result");
-        assert.match(await readFile(join(stateDir, "stderr.log"), "utf8"), /different bytes/);
-      } else if (mode === "result_eio") {
-        assert.equal(existsSync(join(stateDir, "result.json")), false);
+      const names = await readdir(stateDir);
+      assert.deepEqual(names.filter(name => name === "evidence" || name.startsWith("step-") || name === "context-index.json"), []);
+      if (mode === "result_eio") {
+        assert.equal(names.includes("result.json"), false);
         assert.equal(await readFile(attemptsPath, "utf8"), "1", "No fallback synthetic result after precommit failure");
-        assert.equal((await readdir(join(stateDir, "evidence"))).filter(name => name === "primary.txt").length, 1);
-      } else if (mode === "workload_failure" || mode === "diagnostics_failure_eio") {
-        const result = JSON.parse(await readFile(join(stateDir, "result.json"), "utf8"));
-        assert.equal(result.code, 7); assert.equal(result.terminal_acceptance, "natural"); assert.equal(await readFile(attemptsPath, "utf8"), "1");
-        assert.equal(result.output, null); assert.equal(result.output_unavailable, "primary_not_selected_for_failure");
-        assert.equal(result.artifact_inventory_protocol, "run-artifact-inventory-v1"); assert.equal(result.artifact_inventory.declarations_total, 5);
-        const { summarizeRuns, detectRunTransitions, collectRunCompletionBatchMembers } = await import("../lib/observability.ts");
-        const { admitRunCompletionBatch, formatRunCompletionBatchMessage } = await import("../lib/run-delivery.ts");
-        const summary = summarizeRuns(root); const members = collectRunCompletionBatchMembers(detectRunTransitions(new Map([[stateDir, "running"]]), summary), summary.runs);
-        assert.equal(members.length, 1); assert.equal(members[0].output, undefined);
-        if (mode === "workload_failure") { assert.equal(members[0].diagnostic_excerpt?.field, "error"); assert.deepEqual(members[0].result_diagnostics, result.result_diagnostics); }
-        else { assert.equal(members[0].result_diagnostics, null); assert.equal(members[0].result_diagnostics_unavailable, "publication_failed"); }
-        const packet = admitRunCompletionBatch({ members, ownerId: metadata.ownerId ?? "primary-fixture", tempDir: root });
-        const message = formatRunCompletionBatchMessage(packet); assert.doesNotMatch(message, /hidden-live-token|Legacy diagnostic display/);
-        if (mode === "workload_failure") assert.match(message, /Recorded diagnostic metadata only; admission privacy/);
-        else {
-          const metadata = parseDocument(message, { version: "1.2", schema: "core", uniqueKeys: true });
-          assert.deepEqual(metadata.errors, []); assert.deepEqual(metadata.warnings, []);
-          assert.equal(metadata.get("diagnostic_metadata_unavailable"), "publication_failed");
-        }
-      } else {
-        const result = JSON.parse(await readFile(join(stateDir, "result.json"), "utf8")); assert.equal(result.code, 0); assert.equal(result.terminal_acceptance, "natural");
-        assert.equal(result.artifact_inventory_protocol, "run-artifact-inventory-v1"); assert.equal(await readFile(attemptsPath, "utf8"), "1");
-        if (mode === "artifact_eio") { assert.equal(result.artifact_inventory, null); assert.equal(result.artifact_inventory_unavailable, "publication_failed"); }
-        else { assert.equal(result.artifact_inventory.declarations_total, 5); }
-        const { summarizeRuns, detectRunTransitions, collectRunCompletionBatchMembers } = await import("../lib/observability.ts");
-        const { admitRunCompletionBatch, readRunDeliveryJournal, formatRunCompletionBatchMessage } = await import("../lib/run-delivery.ts");
-        const summary = summarizeRuns(root);
-        const members = collectRunCompletionBatchMembers(detectRunTransitions(new Map([[stateDir, "running"]]), summary), summary.runs);
-        assert.equal(members.length, 1);
-        assert.deepEqual(members[0].primary_text, result.output === null
-          ? { output: null, output_unavailable: result.output_unavailable } : { output: result.output });
-        assert.equal(members[0].output, undefined, "Primary export loss cannot fall back to runner text");
-        const packetOwner = metadata.ownerId ?? "primary-fixture";
-        const packet = admitRunCompletionBatch({ members, ownerId: packetOwner, tempDir: root });
-        const message = formatRunCompletionBatchMessage(packet);
-        assert.equal(formatRunCompletionBatchMessage(readRunDeliveryJournal(root, packetOwner).completion_batch!), message);
-        assert.doesNotMatch(message, /hidden-live-token/);
-        if (result.output) {
-          assert.ok(message.includes(result.output.preview), "Fresh completion retains the admitted source prefix without outer indentation");
-          assert.ok(message.includes(JSON.stringify(basename(result.output.source.path))));
-          assert.ok(!message.includes(result.output.source.sha256));
-          assert.deepEqual(packet.members[0].primary_text?.output?.source, result.output.source);
-        }
-        else {
-          const metadata = parseDocument(message, { version: "1.2", schema: "core", uniqueKeys: true });
-          assert.deepEqual(metadata.errors, []); assert.deepEqual(metadata.warnings, []);
-          assert.equal(metadata.get("primary_unavailable"), "export_failed");
-        }
-        if (mode === "export_eio") { assert.equal(result.output, null); assert.equal(result.output_unavailable, "export_failed"); }
-        else {
-          const output = result.output; const body = await readFile(output.source.path, "utf8");
-          assert.equal(output.source.run_instance_id, metadata.run_instance_id); assert.ok(body.length > 128 * 1024);
-          assert.ok(body.startsWith("HEAD🌍")); assert.ok(body.endsWith("TAIL🌈")); assert.doesNotMatch(body, /hidden-live-token/);
-          assert.equal(output.bytes_total, Buffer.byteLength(body)); assert.equal(output.chars_total, [...body].length);
-          assert.equal(output.chars_shown + output.chars_omitted, output.chars_total);
-          assert.equal(Buffer.from(body).subarray(output.shown_bytes.start, output.shown_bytes.end).toString("utf8"), output.preview);
-          assert.equal(output.redacted, true);
-          const { readRunPrimaryTextSource } = await import("../lib/runs-context-exports.ts");
-          const recovered = readRunPrimaryTextSource(stateDir, metadata); assert.equal(recovered.state, "available");
-          if (recovered.state === "available") assert.deepEqual(recovered.output, output);
-          const bytes = Buffer.from(body); let rebuilt = ""; let start = 0;
-          while (start < bytes.length) {
-            let end = Math.min(start + 8192, bytes.length); while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
-            const page = readRunPrimaryTextSource(stateDir, metadata, { start, end }); assert.equal(page.state, "available");
-            if (page.state !== "available") throw Error("Published source page unavailable after captured producer exit");
-            rebuilt += page.output.preview; start = end;
-          }
-          assert.equal(rebuilt, body);
-        }
+        continue;
       }
-      if (!["source_refusal", "diagnostics_refusal", "result_eio"].includes(mode)) {
-        const result = JSON.parse(await readFile(join(stateDir, "result.json"), "utf8"));
-        assert.equal(result.result_diagnostics_protocol, "run-result-diagnostics-v1");
-        if (mode === "diagnostics_eio" || mode === "diagnostics_failure_eio") {
-          assert.equal(result.result_diagnostics, null); assert.equal(result.result_diagnostics_unavailable, "publication_failed");
-        } else {
-          const reference = result.result_diagnostics; const source = await readFile(reference.source.path);
-          const { createHash } = await import("node:crypto"); const data = JSON.parse(source.toString("utf8"));
-          assert.equal(reference.bytes_total, source.length); assert.equal(reference.source.sha256, createHash("sha256").update(source).digest("hex"));
-          assert.deepEqual(reference.fields, Object.keys(data.fields)); assert.equal(data.privacy_scope, "producer_admission");
-          assert.equal(data.primary_text, "not_included"); assert.doesNotMatch(source.toString(), /hidden-live-token/);
-        }
+      const result = JSON.parse(await readFile(join(stateDir, "result.json"), "utf8"));
+      assert.equal(result.code, failing ? 7 : 0); assert.equal(result.terminal_acceptance, "natural");
+      assert.equal(await readFile(attemptsPath, "utf8"), "1");
+      for (const field of ["artifact_inventory", "artifact_inventory_protocol", "result_diagnostics", "result_diagnostics_protocol"]) {
+        assert.equal(Object.hasOwn(result, field), false, field);
       }
+      // A failed Run answers with its errors; one that printed none still reports the runner's own reason.
+      const source = join(stateDir, failing ? "stderr.txt" : "stdout.txt"), body = await readFile(source, "utf8");
+      const output = result.output;
+      assert.equal(output.source.path, source); assert.equal(output.source.run_instance_id, metadata.run_instance_id);
+      assert.equal(output.bytes_total, Buffer.byteLength(body)); assert.equal(output.chars_total, [...body].length);
+      assert.equal(output.chars_shown + output.chars_omitted, output.chars_total);
+      assert.equal(Buffer.from(body).subarray(output.shown_bytes.start, output.shown_bytes.end).toString("utf8"), output.preview);
+      assert.equal(output.redacted, false);
+      if (mode === "workload_failure") assert.equal(body, "boom: printed reason\n");
+      else if (mode === "silent_failure") { assert.match(body, /\S/); assert.equal(names.includes("stdout.txt"), false); }
+      else {
+        assert.equal(body, text, "Output is published exactly as printed");
+        assert.equal(names.includes("stderr.txt"), false, "An empty stream is not a file");
+      }
+      const reading = readRunCompletionOutput(stateDir, metadata);
+      assert.equal(reading.state, "available");
+      if (reading.state === "available") {
+        assert.deepEqual(reading.original_output, output);
+        assert.ok(body.startsWith(reading.output.preview)); assert.equal(reading.unchanged(), true);
+      }
+      const { readDirectRunDeliverySnapshot, createRunUiObservationState, collectRunCompletionBatchMembers } = await import("../lib/observability.ts");
+      const { formatRunCompletionBatchMessage } = await import("../lib/run-delivery.ts");
+      const { admitRunCompletionBatch, readRunDeliveryJournal } = await import("./fixtures/delivery-journal.ts");
+      const { transitions } = readDirectRunDeliverySnapshot(createRunUiObservationState(), root, "primary-fixture", () => true)!.snapshot;
+      const members = collectRunCompletionBatchMembers(transitions);
+      assert.equal(members.length, 1); assert.deepEqual(members[0].primary_text, { output });
+      assert.equal(members[0].output, undefined); assert.equal(members[0].exit_code, failing ? 7 : undefined);
+      assert.equal(Object.keys(members[0].artifacts ?? {}).length, 5);
+      const packet = admitRunCompletionBatch({ members, ownerId: "primary-fixture", tempDir: root });
+      const message = formatRunCompletionBatchMessage(packet);
+      assert.equal(formatRunCompletionBatchMessage(readRunDeliveryJournal(root, "primary-fixture").completion_batch!), message);
+      assert.ok(message.includes(JSON.stringify(basename(source))));
+      assert.equal(message.includes("exit_code: 7"), failing);
+      assert.ok(!message.includes(output.source.sha256));
+      // A later change to the published file withholds the completion read.
+      await writeFile(source, `${body}later`);
+      assert.deepEqual(readRunCompletionOutput(stateDir, metadata), { state: "unavailable", reason: "source_invalid" });
     } finally {
       if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgent;
       if (previousOptions === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = previousOptions;
@@ -2481,13 +2837,12 @@ test("Real ordinary primary publication joins full UTF-8 source, classifies expo
 
 await describe("Control integration", { concurrency: false }, async () => {
 
-
 async function writeNamedPipeEndpoint(
   stateDir: string,
   runInstanceId: string,
 ): Promise<void> {
   await writeFile(
-    join(stateDir, "control-endpoint.json"),
+    join(stateDir, "endpoint.json"),
     `${JSON.stringify({
       path: "named-pipe-test",
       ready_at: new Date().toISOString(),
@@ -2499,8 +2854,8 @@ async function writeNamedPipeEndpoint(
 
 test("Runtime kill bypasses actor-local Control saturation", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-kill-saturation-"));
-  const stateDir = join(root, "saturated");
-  const meta = startRun({ ownerId: "session-a", run_id: "saturated", state_dir: stateDir,
+  const stateDir = fixtureRunDir(root, "saturated", "session-a");
+  const meta = startFixtureRun(root, { ownerId: "session-a", run_id: "saturated",
     template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 30000)"` }, process.cwd());
   try {
     for (let index = 0; index < Limits.RUN_CONTROL_PENDING_LIMIT; index += 1)
@@ -2509,8 +2864,8 @@ test("Runtime kill bypasses actor-local Control saturation", async () => {
       });
     const killed = killRun(stateDir, { ownerId: "session-a", runInstanceId: meta.run_instance_id });
     assert.equal(killed.killed, true);
-    assert.equal(readRunControlsFromStateDir(stateDir).length, Limits.RUN_CONTROL_PENDING_LIMIT);
-    assert.equal(readRunControlsFromStateDir(stateDir).every(({ status }) => status === "queued"), true);
+    assert.equal(readControlRecords(stateDir).length, Limits.RUN_CONTROL_PENDING_LIMIT);
+    assert.equal(readControlRecords(stateDir).every(({ status }) => status === "queued"), true);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -2528,7 +2883,7 @@ test("Awaited Control facade preserves delivery and lifecycle-release failures w
       writeJsonAtomic(join(stateDir, "fixture-frame.json"), { ...meta, kind: "controlled_live_host_port", host_exit: "not_asserted" });
       t.diagnostic(`Live-host Control fixture retained: ${stateDir}; phase=${phase}; host_exit=not_asserted; release_fault=${releaseFails}`);
       assert.ok(Number.isSafeInteger(pid) && pid > 0 && identity && generation && owner && stateDir);
-      writeJsonAtomic(join(stateDir, "control-endpoint.json"), { type: "named-pipe", path: "CONTROLLED_PORT_NO_SOCKET", run_instance_id: generation });
+      writeJsonAtomic(join(stateDir, "endpoint.json"), { type: "named-pipe", path: "CONTROLLED_PORT_NO_SOCKET", run_instance_id: generation });
       const underlying = new Error("private delivery cause"); const transport = new AggregateError([underlying, undefined], "controlled transport fault", { cause: underlying });
       let coerced = 0;
       const preflight: unknown = phase === "preflight-undefined" ? undefined : phase === "preflight-primitive" ? 0
@@ -2593,7 +2948,7 @@ test("Awaited Control facade preserves delivery and lifecycle-release failures w
             }
           }
         }
-        const records = readRunControlsFromStateDir(stateDir);
+        const records = readControlRecords(stateDir);
         assert.equal(sends, phase.startsWith("preflight") ? 0 : 1);
         assert.equal(records.length, phase.startsWith("preflight") ? 0 : 1);
         if (records.length) { assert.equal(records[0].status, "handled"); assert.equal(records[0].id, wire?.id); assert.equal(records[0].run_instance_id, generation); }
@@ -2607,12 +2962,11 @@ test("Awaited Control facade preserves delivery and lifecycle-release failures w
 
 test("Canonical Run Control revalidates owner and generation under the lifecycle lock", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-canonical-control-"));
-  const stateDir = join(root, "demo");
-  const meta = startRun(
+  const stateDir = fixtureRunDir(root, "demo", "session-a");
+  const meta = startFixtureRun(root,
     {
       ownerId: "session-a",
       run_id: "demo",
-      state_dir: stateDir,
       template: `${JSON.stringify(process.execPath)} -e "setTimeout(() => {}, 30000)"`,
     },
     process.cwd(),
@@ -2663,53 +3017,79 @@ test("Canonical Run Control revalidates owner and generation under the lifecycle
 
 });
 
-await describe("Launch usage", { concurrency: false }, async () => {
-/**
- * Async run usage telemetry regressions
- * Covers extension-owned launch counter increments for recipe-file runs
- */
-
-
-
-test("Async run start increments user recipe launch counter", async () => {
-  const agentDir = await mkdtemp(join(tmpdir(), "pi-actors-async-usage-"));
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  try {
-    const { getRunStatus, startRun } = await import(
-      `../lib/async-runs.ts?usage=${Date.now()}`
-    );
-    async function waitForResult(stateDir: string): Promise<void> {
-      for (let i = 0; i < 40; i += 1) {
-        if (getRunStatus(stateDir).result) return;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      throw new Error("run did not finish");
-    }
-    const recipeRoot = join(agentDir, "recipes");
-    await import("node:fs/promises").then((fs) =>
-      fs.mkdir(recipeRoot, { recursive: true }),
-    );
-    const recipe = join(recipeRoot, "counted.json");
-    await writeFile(
-      recipe,
-      JSON.stringify({
-        async: true,
-        template: `${JSON.stringify(process.execPath)} -e "console.log('counted')"`,
-      }),
-    );
-    const meta = startRun({ file: recipe, run_id: "counted-run" }, process.cwd());
-    await waitForResult(meta.state_dir);
-    const usage = readRecipeUsage(recipe)!;
-    assert.equal(usage.calls, 1);
-    assert.equal(typeof usage.last_called, "string");
-    const unchanged = JSON.parse(await readFile(recipe, "utf8"));
-    assert.equal(unchanged.usage, undefined);
-  } finally {
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-    await rm(agentDir, { recursive: true, force: true });
+test("Flat launch refused inside a real Actor reaches only its coordinator, once per distinct request", { timeout: 60000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-launch-request-"));
+  let settled = false;
+  t.after(async () => { if (settled) await rm(root, { recursive: true, force: true }); });
+  const ownerId = "launch-request-coordinator", paths = directRunSessionPaths(root, ownerId)!;
+  const support = admitDirectRunSession(root, ownerId, () => true);
+  assert.ok(support);
+  const script = join(root, "actor.mjs"), { href: spawnTool } = new URL("../lib/tools-spawn.ts", import.meta.url),
+    { href: localTool } = new URL("../lib/tools-local.ts", import.meta.url);
+  const longPrompt = `Проверь разбор. ${"ы".repeat(6000)} КОНЕЦ`;
+  await writeFile(script, `
+    import { createSpawnToolDefinition } from ${JSON.stringify(spawnTool)};
+    import { createRuntimeToolDefinition } from ${JSON.stringify(localTool)};
+    const ctx = { cwd: process.cwd(), sessionManager: { getSessionId: () => "nested-actor-session" } };
+    const ask = async (as, prompt) => {
+      try {
+        const reply = await createSpawnToolDefinition().execute("nested", { as, template: "echo {prompt}", values: { prompt } }, undefined, undefined, ctx);
+        process.stdout.write(reply.content[0].text + "\\n---\\n");
+      } catch (error) { process.stdout.write(error.message + "\\n---\\n"); }
+    };
+    await ask("run:child", ${JSON.stringify(longPrompt)});
+    await ask("run:child", ${JSON.stringify(longPrompt)});
+    const tool = createRuntimeToolDefinition({ name: "repo_check", description: "Check", args: ["scope"], defaults: {},
+      template: "check {scope}", recipe: { async: true, template: "echo {scope}" } }, async () => { throw new Error("must not execute"); });
+    process.stdout.write((await tool.execute("nested-tool", { scope: "lib" }, undefined, undefined, ctx)).content[0].text + "\\n---\\n");
+    for (let index = 1; index <= 7; index++) await ask("run:child-" + index, "short " + index);
+  `);
+  const meta = startDirectSessionRun({ run_id: "asking", template: "{node} {script}", values: { node: process.execPath, script } },
+    root, { root, ownerId, sessionIsCurrent: support.frame });
+  for (let attempt = 0; attempt < 400 && !getRunStatus(meta.state_dir).result; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
-});
+  const pid = getRunStatus(meta.state_dir).pid as number;
+  for (let attempt = 0; attempt < 200 && readProcessLiveness(pid) !== "dead"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  settled = readProcessLiveness(pid) === "dead";
+  assert.equal(getRunStatus(meta.state_dir).status, "done", await readFile(join(meta.state_dir, "stderr.txt"), "utf8").catch(() => ""));
+  const recorded = JSON.parse(await readFile(join(meta.state_dir, "run.json"), "utf8"));
+  assert.equal(recorded.delivery_owner_id, ownerId);
+  assert.equal(Object.hasOwn(recorded, "delivery_parent"), false, "The child environment, not Run metadata, carries the asking-Run identity");
+  const replies = (await readFile(join(meta.state_dir, "stdout.txt"), "utf8")).split("\n---\n").filter(Boolean);
+  assert.match(replies[0]!, /^result: forwarded_to_coordinator\nlaunched: false\n/);
+  assert.match(replies[0]!, /do not wait for or expect a result/);
+  assert.match(replies[1]!, /^result: already_forwarded\n/);
+  assert.match(replies[2]!, /^result: forwarded_to_coordinator\nlaunched: false\nrequest: tool repo_check\n/);
+  assert.equal(replies.filter((reply) => reply.startsWith("result: forwarded_to_coordinator")).length, 8);
+  assert.match(replies.at(-1)!, /already forwarded 8 launch requests\. Nothing was started/);
+  // Nothing was launched: the session holds the requesting Run only.
+  assert.deepEqual((await readdir(paths.directory, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith(".")).map((entry) => entry.name), ["asking"]);
 
+  const state = createDirectRunAttentionState(), events: RunAttentionEvent[] = [];
+  observeDirectRunAttention(state, root, ownerId, () => true);
+  observeDirectRunAttention(state, root, ownerId, () => true, { steer: (event) => { events.push(event); } });
+  assert.equal(events.length, 8);
+  const first = events.find((event) => event.body?.includes("Проверь разбор"))!;
+  const message = formatRunSteerMessage(first);
+  assert.match(formatRunSteerMessage(events.find((event) => event.summary.includes("tool repo_check"))!),
+    /\n---\ntool: repo_check\n(?:as: .+\n)?values:\n  scope: lib$/);
+  assert.match(message, /run: "asking"/);
+  assert.match(message, /asks to launch an inline template\. Nothing was started; you decide whether to launch it\./);
+  assert.match(message, /as: child\n/);
+  assert.match(message, /Проверь разбор\./);
+  assert.match(message, /\[\d+ characters omitted\]/);
+  assert.doesNotMatch(message, /Legacy record|nested-actor-session|current_model/);
+  const requestPath = (first.data as { run_files: string[] }).run_files[0]!;
+  const framed = /^---\n([\s\S]*?)\n---\n/u.exec(message);
+  assert.ok(framed, "Expected a YAML header before the opaque request");
+  const header = parseDocument(framed[1]!, { uniqueKeys: true });
+  assert.deepEqual(header.errors, []);
+  assert.ok(header.toJS().run_files.paths.includes(requestPath));
+  assert.deepEqual(JSON.parse(await readFile(requestPath, "utf8")),
+    { template: "echo {prompt}", as: "child", values: { prompt: longPrompt } });
+  assert.ok(Buffer.byteLength(message) <= 16 * 1024);
 });

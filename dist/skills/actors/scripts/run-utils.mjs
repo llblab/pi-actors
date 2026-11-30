@@ -5,7 +5,7 @@
 // @ts-nocheck
 
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 function fail(message) {
   console.error(message);
@@ -15,18 +15,17 @@ function fail(message) {
 function usage() {
   console.error(`Usage:
   run-utils.mjs run-summary <state-root>
-  run-utils.mjs run-ops-snapshot <state-root> <run-id> [lines] [stale-minutes]`);
+  run-utils.mjs run-ops-snapshot <state-root> [lines] [stale-minutes] [run]`);
 }
 
-function walkFiles(dir, maxDepth = 2, depth = 0, out = []) {
-  if (depth > maxDepth || !existsSync(dir)) return out;
-  for (const entry of readdirSync(dir)) {
-    const path = join(dir, entry);
-    const stat = statSync(path);
-    if (stat.isDirectory()) walkFiles(path, maxDepth, depth + 1, out);
-    else if (stat.isFile()) out.push(path);
+function* runSlots(root) {
+  if (!existsSync(root)) return;
+  for (const session of readdirSync(root, { withFileTypes: true })) {
+    if (!session.isDirectory()) continue;
+    for (const entry of readdirSync(join(root, session.name), { withFileTypes: true })) {
+      if (entry.isDirectory()) yield { session: session.name, name: entry.name };
+    }
   }
-  return out;
 }
 
 function readJson(file) {
@@ -38,39 +37,36 @@ function readJson(file) {
   }
 }
 
-function getRunStatus(run, progress, result) {
-  if (progress?.phase) return progress.phase;
+function getRunStatus(run, steps, result) {
+  if (steps?.status) return steps.status;
   if (result?.code !== undefined) return result.code === 0 ? "done" : "failed";
   return run.status ?? "unknown";
 }
 
-function collectRunSummary(rootValue) {
-  const root = resolve(rootValue.replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
-  const files = walkFiles(root, 2).filter((file) => basename(file) === "run.json");
+function collectRunSummary(root) {
   const rows = [];
-  for (const file of files) {
+  for (const { session, name } of runSlots(root)) {
+    const runDir = join(root, session, name);
+    const file = join(runDir, "run.json");
+    if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
     const run = readJson(file);
     if (!run) {
       rows.push({ run: relative(root, file), status: "invalid-json", recipe: "", updated: "" });
       continue;
     }
-    const runDir = dirname(file);
-    const progress = readJson(join(runDir, "progress.json"));
+    const steps = readJson(join(runDir, "steps.json"));
     const result = readJson(join(runDir, "result.json"));
-    // A Run lives inside its session namespace (<session>/<run>); a pre-layout flat Run has no session segment.
-    const segments = relative(root, runDir).split(sep);
-    const session = segments.length === 2 ? segments[0] : undefined;
     rows.push({
-      run: run.run_id ?? run.run ?? segments.at(-1),
-      ...(session === undefined ? {} : { session }),
-      status: getRunStatus(run, progress, result),
+      run: run.run_id ?? run.run ?? name,
+      session,
+      status: getRunStatus(run, steps, result),
       recipe: run.recipe ?? run.recipe_file ?? "",
       updated:
-        progress?.updatedAt ??
+        steps?.updated_at ??
         result?.completedAt ??
         run.updated_at ??
         run.completed_at ??
-        run.started_at ??
+        run.createdAt ??
         "",
     });
     Object.defineProperty(rows.at(-1), "dir", { value: runDir, enumerable: false });
@@ -79,19 +75,17 @@ function collectRunSummary(rootValue) {
   return rows;
 }
 
-/** Locate one Run's Trace by exact `<session>/<run>` or a bare name that only one session uses; never guess. */
-function locateRunTrace(root, runs, inspectedRun) {
-  const [sessionPart, namePart] = inspectedRun.includes("/") ? inspectedRun.split("/", 2) : [undefined, inspectedRun];
-  const matches = runs.filter((row) => row.run === namePart && (sessionPart === undefined || row.session === sessionPart));
+/** Select Trace only from a reported Run; the selector is not a filesystem path. */
+function locateRunTrace(runs, inspectedRun) {
+  const [first, name, extra] = inspectedRun.split("/", 3);
+  if (!first || name === "" || extra !== undefined) return { unavailable: "run_not_in_report" };
+  const matches = runs.filter((row) => row.dir && row.run === (name ?? first) && (name === undefined || row.session === first));
   if (matches.length === 1) return { file: join(matches[0].dir, "trace.jsonl") };
-  if (matches.length > 1) {
-    return { unavailable: "ambiguous_run_name", sessions: matches.map((row) => row.session ?? null) };
-  }
-  return { file: join(root, inspectedRun, "trace.jsonl") };
+  if (matches.length > 1) return { unavailable: "ambiguous_run_name", sessions: matches.map((row) => row.session) };
+  return { unavailable: "run_not_in_report" };
 }
 
-function tailJsonl(fileValue, linesValue = "80") {
-  const file = resolve(fileValue.replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
+function tailJsonl(file, linesValue = "80") {
   if (!existsSync(file)) return [];
   const lines = Number.parseInt(linesValue, 10);
   const count = Number.isFinite(lines) && lines > 0 ? lines : 80;
@@ -109,15 +103,9 @@ function tailJsonl(fileValue, linesValue = "80") {
     });
 }
 
-function runOpsSnapshot(
-  rootValue,
-  runIdValue = "music",
-  linesValue = "80",
-  staleMinutesValue = "60",
-) {
-  const runs = collectRunSummary(rootValue);
-  const root = resolve(rootValue.replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
-  const inspectedRun = String(runIdValue || "music");
+function runOpsSnapshot(root, linesValue = "80", staleMinutesValue = "60", runValue = "") {
+  const runs = collectRunSummary(root);
+  const inspectedRun = String(runValue);
   const staleMs = Number(staleMinutesValue) * 60 * 1000;
   const now = Date.now();
   const recommendations = runs.flatMap((run) => {
@@ -130,21 +118,22 @@ function runOpsSnapshot(
       return [{
         run: run.run,
         reason: "running-stale",
-        ...(run.session === undefined ? {} : { session: run.session }),
-        suggested_inspect: { target: `run:${run.run}`, view: "control" },
+        session: run.session,
+        suggested_inspect: { run: run.run },
       }];
     }
     if (["failed", "exited", "killed"].includes(run.status)) {
       return [{
         run: run.run,
         reason: `terminal-${run.status}`,
-        ...(run.session === undefined ? {} : { session: run.session }),
-        suggested_inspect: { target: `run:${run.run}`, view: "trace" },
+        session: run.session,
+        suggested_inspect: { run: run.run },
       }];
     }
     return [];
   });
-  const located = locateRunTrace(root, runs, inspectedRun);
+  // Without a selection the report covers the Runs only.
+  const located = inspectedRun ? locateRunTrace(runs, inspectedRun) : {};
   console.log(JSON.stringify({
     runs,
     inspectedRun,
@@ -154,27 +143,16 @@ function runOpsSnapshot(
   }, null, 2));
 }
 
-function runSummary(rootValue) {
-  console.log(JSON.stringify(collectRunSummary(rootValue), null, 2));
-}
-
 function run(argv = process.argv.slice(2)) {
-  const [command, ...args] = argv;
-  if (command === "run-summary") {
-    runSummary(args[0] ?? "~/.pi/agent/tmp/pi-actors/runs");
-    return;
+  const [command, stateRoot, ...args] = argv;
+  if (command !== "run-summary" && command !== "run-ops-snapshot") {
+    usage();
+    fail(`Unknown command: ${command ?? ""}`);
   }
-  if (command === "run-ops-snapshot") {
-    runOpsSnapshot(
-      args[0] ?? "~/.pi/agent/tmp/pi-actors/runs",
-      args[1] ?? "music",
-      args[2],
-      args[3],
-    );
-    return;
-  }
-  usage();
-  fail(`Unknown command: ${command ?? ""}`);
+  if (!stateRoot) fail("A non-empty <state-root> is required.");
+  const root = resolve(stateRoot.replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
+  if (command === "run-summary") console.log(JSON.stringify(collectRunSummary(root), null, 2));
+  else runOpsSnapshot(root, ...args);
 }
 
 try {

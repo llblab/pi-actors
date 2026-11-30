@@ -5,27 +5,7 @@ import test from "node:test";
 import { Document, parseDocument, isAlias, isCollection, isNode, visit } from "yaml";
 import { renderYamlMetadata } from "../lib/tools-response.ts";
 
-import {
-  compactAsyncRunStatus,
-  compactRecipeRegistry,
-  compactYamlDocument,
-  frameMetadataDocument,
-  formatYamlNotice,
-  formatInspectionHint,
-  formatInspectNextAction,
-  formatMarkdownField,
-  nextActionMetadata,
-  growYamlDocument,
-  selectYamlField,
-  selectYamlNode,
-  formatRunFileNavigationHandoff,
-  maybeJsonText,
-  runNextActions,
-  spaceToolError,
-  spaceToolResult,
-  spawnMetadataText,
-  withLeadingLineBreak,
-} from "../lib/tools-response.ts";
+import { compactAsyncRunStatus, compactYamlDocument, frameMetadataDocument, formatYamlNotice, growYamlDocument, selectYamlField, selectYamlNode, runNextActions, spaceToolError, spaceToolResult, spawnMetadataText, withLeadingLineBreak } from "../lib/tools-response.ts";
 
 test("Whole YAML nodes and string groups fit from omission seeds or fail explicitly without undefined text", () => {
   for (const values of [["file"], Array.from({ length: 1600 }, (_, i) => "input_" + i), ["\ud800"]]) {
@@ -77,60 +57,6 @@ test("AX document framing keeps exactly one host-separation blank line", () => {
   assert.equal(error.message, "\nfield: 1");
 });
 
-test("AX registry records select one read-only hint or opaque instruction without rewriting facts", () => {
-  const actions = ["actors_inspect target=recipes view=imports verbose=true", "actors_run_spawn file=/not/automatically/run.json"];
-  const summary = Object.freeze({ active: Object.freeze([{ current_policy: true }, {}]), drafts: Object.freeze([{}]), shadowed: Object.freeze([]),
-    invalid: Object.freeze([{}]), disabled: Object.freeze([]), diagnostics: Object.freeze([{}]), recommendations: Object.freeze([{}]),
-    skill_recipe_catalog_partial: true, next_actions: Object.freeze(actions) });
-  const before = JSON.stringify(summary), text = compactRecipeRegistry(summary);
-  assert.equal(text, [
-    "", 'recipes: "registry"', "active: 2", "drafts: 1", "retained: 0", "shadowed: 0", "invalid: 1", "disabled: 0",
-    "current_policy: 1", "skill_catalog_partial: true", "recommendations: 1", "diagnostics: 1",
-    "next:", '  tool: "actors_inspect"', '  target: "recipes"', '  view: "imports"', "  verbose: true",
-  ].join("\n"));
-  assert.equal(JSON.stringify(summary), before); assert.deepEqual(JSON.parse(maybeJsonText(summary, true, text)), summary);
-  for (const [action, view, verbose] of [["actors_inspect target=recipes view=doctor", "doctor", false], ["actors_inspect target=recipes view=summary verbose=true", "summary", true]] as const) {
-    const value = compactRecipeRegistry({ next_actions: [action] });
-    assert.ok(value.endsWith('next:\n  tool: "actors_inspect"\n  target: "recipes"\n  view: "' + view + '"' + (verbose ? "\n  verbose: true" : "")));
-  }
-  const advisory = "## Advice\r\n\r\n- tool: authored content · kept\n  - Nested";
-  const content = compactRecipeRegistry({ next_actions: [advisory, actions[0]] });
-  assert.ok(content.endsWith('next:\n  instruction: ' + JSON.stringify(advisory)));
-  assert.doesNotMatch(content, /^next: |^tool: |inspect_target=/mu);
-  const hostile = "actors_inspect target=recipes view=doctor\n- next: fake";
-  assert.ok(compactRecipeRegistry({ next_actions: [hostile] }).includes('instruction: ' + JSON.stringify(hostile)));
-  assert.doesNotMatch(compactRecipeRegistry({}), /next:|instruction:/mu);
-  for (const [action, view, verbose] of [
-    ["actors_inspect target=recipes view=doctor", "doctor", undefined],
-    ["actors_inspect target=recipes view=imports verbose=true", "imports", true],
-    ["actors_inspect target=recipes view=summary verbose=true", "summary", true],
-  ] as const) {
-    const expected = { next: { tool: "actors_inspect", target: "recipes", view, ...(verbose ? { verbose } : {}) } };
-    const metadata = nextActionMetadata(action, 32);
-    assert.deepEqual(metadata.full, expected); assert.equal(metadata.selected, metadata.full);
-    assert.equal(formatInspectionHint(action), formatInspectNextAction("recipes", view, verbose, "actors_inspect"));
-  }
-  for (const action of ["", advisory, hostile, " actors_inspect target=recipes view=doctor",
-    "actors_inspect target=recipes view=doctor ", "INSPECT target=recipes view=doctor",
-    "actors_inspect target=recipes view=summary", "actors_inspect target=recipes view=imports verbose=false",
-    "actors_inspect target=tool:demo view=status", "actors_inspect target=recipes view=doctor; actors_tool_register name=demo",
-    "actors_inspect target=recipes view=doctor\r\n", "界👩‍💻".repeat(200), "\ud800"]) {
-    for (const budget of [32, 16384]) {
-      const instruction = selectYamlField("instruction", action, budget);
-      assert.deepEqual(nextActionMetadata(action, budget), {
-        full: { next: instruction.full }, selected: { next: instruction.selected },
-      });
-    }
-    assert.equal(formatInspectionHint(action), formatMarkdownField("instruction", action));
-  }
-  const whole = "actors_run_spawn file=/owned/" + "directory/".repeat(2000) + "result.json";
-  // An oversized opaque instruction is omitted whole rather than clipped or emitted past the shared budget.
-  assert.ok(compactRecipeRegistry({ next_actions: [whole] }).endsWith([
-    "next:", '  instruction: "[omitted]"', "  instruction_omission:", '    reason: "response_too_large"',
-    "    shown: 0", "    omitted: 1", "    total: 1",
-  ].join("\n")));
-});
-
 function launchMetadata(text: string): Record<string, any> {
   assert.ok(text.startsWith("\n") && !text.startsWith("\n\n"));
   assert.ok(text.endsWith("\n"));
@@ -142,7 +68,7 @@ function launchMetadata(text: string): Record<string, any> {
   return document.toJS();
 }
 
-const launchHint = { tool: "actors_inspect", target: "runtime", view: "runs", verbose: true };
+const launchHint = (run = "demo") => ({ tool: "actors_inspect", run });
 const omittedLaunchRow = { state: "omitted", reason: "response_too_large", shown: 0, omitted: 1, total: 1 };
 
 test("Compact launch metadata is a native YAML mapping", () => {
@@ -159,8 +85,8 @@ test("AX launch records preserve flat facts, opaque values and the frozen comple
   const before = JSON.stringify(value), text = compactAsyncRunStatus(value);
   assert.deepEqual(launchMetadata(text), { run: "demo", state: "running", launch_kind: "tool", launch: "existing Run reused",
     model: { source: "inherited", value: "provider/model" }, tool: "worker", recipe: value.recipe, pid: 123,
-    file_investigation: "optional; current session", next: launchHint });
-  assert.equal(JSON.stringify(value), before); assert.deepEqual(JSON.parse(maybeJsonText(value, true, text)), value);
+    file_investigation: "optional; current session", next: launchHint() });
+  assert.equal(JSON.stringify(value), before);
   assert.equal(compactAsyncRunStatus({ ...value, run: "run:demo" }), text, "Labeled display removes only the redundant Run namespace");
   assert.doesNotMatch(text, /run: run:|run=|status=| · |model_policy|thinking_policy|^- thinking:|completion=/m);
   const thinkingOnly = { ...value, model_policy: { model: { source: "unused" }, thinking: { source: "explicit", value: "off" } } };
@@ -168,13 +94,11 @@ test("AX launch records preserve flat facts, opaque values and the frozen comple
   assert.deepEqual(launchMetadata(thinkingText).thinking, { source: "explicit", value: "off" });
   assert.equal(launchMetadata(thinkingText).model, undefined);
   assert.doesNotMatch(thinkingText, /^- (?:model|model_policy|thinking_policy):/m);
-  assert.deepEqual(JSON.parse(maybeJsonText(thinkingOnly, true, thinkingText)), thinkingOnly);
-  assert.equal(formatRunFileNavigationHandoff(), "Files (optional; current session):\n`inspect target=runtime view=runs verbose=true`", "Shared old packet helper must not silently acquire the new launch format");
   const crowded = compactAsyncRunStatus({ ...value, recipe: "x".repeat(20000) });
   const crowdedFields = launchMetadata(crowded);
   assert.equal(crowdedFields.launch_fields, "omitted");
   assert.equal(crowdedFields.run, "demo"); assert.equal(crowdedFields.launch, "existing Run reused");
-  assert.deepEqual(crowdedFields.next, launchHint);
+  assert.deepEqual(crowdedFields.next, launchHint());
 });
 
 test("A complete direct launch row needs no redundant session-wide map instruction", () => {
@@ -194,22 +118,24 @@ test("A complete direct launch row needs no redundant session-wide map instructi
   assert.doesNotMatch(exact, /file_investigation:|state: omitted/);
   const over = compactAsyncRunStatus({ ...base, file_navigation: { ...base.file_navigation, directory: "x".repeat(padding + 1) } });
   assert.deepEqual(launchMetadata(over).run_files, omittedLaunchRow);
-  assert.deepEqual(launchMetadata(over).next, launchHint);
+  assert.deepEqual(launchMetadata(over).next, launchHint());
 });
 
 test("A reused launch is explicit without claiming another Run was started", () => {
   const fresh = compactAsyncRunStatus({ run: "demo", status: "running", launch_kind: "spawn" });
   const reused = compactAsyncRunStatus({ run: "demo", status: "running", launch_kind: "spawn", reused: true });
   assert.match(reused, /existing Run reused/);
+  for (const text of [fresh, reused]) assert.equal(Object.hasOwn(launchMetadata(text), "launch_kind"), false);
   assert.doesNotMatch(fresh, /reused/);
   assert.doesNotMatch(reused, /new Run|restarted|new generation|completion=/);
-  const crowded = compactAsyncRunStatus({ run: "demo", run_instance_id: "generation-A", status: "running", reused: true, recipe: "x".repeat(16384), file_navigation: { state: "available" } });
+  const crowded = compactAsyncRunStatus({ run: "demo", run_instance_id: "generation-A", status: "running", launch_kind: "spawn", reused: true, recipe: "x".repeat(16384), file_navigation: { state: "available" } });
   assert.equal(launchMetadata(crowded).launch_fields, "omitted");
   assert.equal(launchMetadata(crowded).launch, "existing Run reused");
+  assert.equal(Object.hasOwn(launchMetadata(crowded), "launch_kind"), false);
   assert.ok(Buffer.byteLength(crowded) <= 16384);
 });
 
-test("Compact launch receipts hand off optional current-session file investigation while preserving spawn/tool and expert facts", () => {
+test("Compact launch receipts preserve the registered-tool witness and hand off optional current-session investigation", () => {
   for (const launch_kind of ["spawn", "tool"]) {
     for (const status of ["running", "done", "failed", "killed"]) {
       const value = { run: "receipt-demo", status, launch_kind, pid: 123, tool: launch_kind === "tool" ? "worker" : undefined,
@@ -218,13 +144,13 @@ test("Compact launch receipts hand off optional current-session file investigati
       const compact = compactAsyncRunStatus(value);
       const metadata = launchMetadata(compact);
       assert.equal(metadata.run, "receipt-demo");
-      for (const [key, expected] of Object.entries({ state: status, launch_kind, pid: 123, phase: "observed", completed: 2, active_subagents: 1, failures: 1, code: status === "failed" ? 1 : 0 })) assert.equal(metadata[key], expected);
+      assert.equal(Object.hasOwn(metadata, "launch_kind"), launch_kind === "tool");
+      if (launch_kind === "tool") assert.equal(metadata.launch_kind, "tool");
+      assert.equal(value.launch_kind, launch_kind);
+      for (const [key, expected] of Object.entries({ state: status, pid: 123, phase: "observed", completed: 2, active_subagents: 1, failures: 1, code: status === "failed" ? 1 : 0 })) assert.equal(metadata[key], expected);
       assert.doesNotMatch(compact, /next=|view[:=] ?recipe|view[:=] ?trace|view[:=] ?control|completion=|outcome=/);
-      assert.deepEqual(metadata.next, launchHint);
+      assert.deepEqual(metadata.next, launchHint(metadata.run));
       assert.equal(metadata.file_investigation, "optional; current session");
-      const verbose = JSON.parse(maybeJsonText(value, true, compact));
-      assert.deepEqual(verbose.next_actions, ["actors_inspect target=run:receipt-demo view=recipe", "actors_inspect target=run:receipt-demo view=trace", "actors_inspect target=run:receipt-demo view=control", "actors_inspect target=runtime view=runs verbose=true"]);
-      assert.equal(verbose.launch_kind, launch_kind); assert.equal(verbose.pid, 123);
     }
   }
   assert.deepEqual(runNextActions(""), []);
@@ -243,7 +169,7 @@ test("Compact launch receipts carry complete literal observed file locations wit
   const large = compactAsyncRunStatus({ ...value, file_navigation: { ...file_navigation, directory: "😀".repeat(16384) } });
   assert.deepEqual(launchMetadata(large).run_files, omittedLaunchRow);
   assert.ok(!large.includes("😀")); assert.ok(Buffer.byteLength(large) <= 16384);
-  assert.deepEqual(launchMetadata(large).next, launchHint);
+  assert.deepEqual(launchMetadata(large).next, launchHint(launchMetadata(large).run));
   const crowded = compactAsyncRunStatus({ ...value, recipe: "x".repeat(16300) });
   assert.equal(launchMetadata(crowded).run, "direct");
   assert.equal(launchMetadata(crowded).launch_fields, "omitted"); assert.ok(!crowded.includes("/owned"));
@@ -273,13 +199,12 @@ test("Compact launch native scalars, literal locations, privacy and wrapper spac
     nested: Object.freeze({ ["__proto__"]: Object.freeze({ path }), ["a\nb"]: "?" }) });
   const value = Object.freeze({ run: "run:run:demo", status: "running", pid: "123", file_navigation: navigation,
     progress: Object.freeze({ activeSubagents: "2", completed: 3, failures: Object.freeze(["failure"]) }),
-    result: Object.freeze({ code: 0, killed: true }), draft_recipe: "?", private_unselected: { secret: "not disclosed" },
-    catalog_registration: { state: "unavailable", reason: "catalog_registration_failed" } });
+    result: Object.freeze({ code: 0, killed: true }), draft_recipe: "?", private_unselected: { secret: "not disclosed" } });
   const before = JSON.stringify(value), text = compactAsyncRunStatus(value), metadata = launchMetadata(text);
   assert.equal(metadata.run, "run:demo"); assert.equal(metadata.pid, 123);
   assert.equal(metadata.active_subagents, 2); assert.equal(metadata.completed, 3); assert.equal(metadata.failures, 1);
   assert.equal(metadata.code, 0); assert.equal(metadata.killed, true); assert.equal(metadata.draft_recipe, "?");
-  assert.equal(metadata.catalog, "unavailable"); assert.deepEqual(metadata.run_files, { directory: path });
+  assert.deepEqual(metadata.run_files, { directory: path });
   assert.equal(metadata.next, undefined); assert.equal(metadata.file_investigation, undefined);
   assert.doesNotMatch(text, /not disclosed|```|^---|\{"state"/mu);
   assert.match(text, /^\nrun:/u); assert.match(text, /draft_recipe: "\?"/u);
@@ -290,7 +215,7 @@ test("Compact launch native scalars, literal locations, privacy and wrapper spac
   assert.deepEqual(spaceToolResult(wrapped), wrapped);
   assert.ok(`header\n${text}`.startsWith('header\n\nrun:'));
   for (const file_navigation of [null, { state: "unavailable", reason: "session_changed" }]) {
-    assert.deepEqual(launchMetadata(compactAsyncRunStatus({ run: "demo", file_navigation })).next, launchHint);
+    assert.deepEqual(launchMetadata(compactAsyncRunStatus({ run: "demo", file_navigation })).next, launchHint("demo"));
   }
 });
 
@@ -304,19 +229,19 @@ test("Compact launch encoded boundary includes escapes, UTF-8, final newline and
     assert.equal(launchMetadata(exact).run_files.directory, directory);
     assert.equal(launchMetadata(exact).next, undefined);
     const over = launchMetadata(compactAsyncRunStatus({ ...base, file_navigation: { ...base.file_navigation, directory: directory + "x" } }));
-    assert.deepEqual(over.run_files, omittedLaunchRow); assert.deepEqual(over.next, launchHint);
+    assert.deepEqual(over.run_files, omittedLaunchRow); assert.deepEqual(over.next, launchHint(over.run));
   }
   const extreme = launchMetadata(compactAsyncRunStatus({ run: "😀".repeat(20000), status: "x".repeat(20000),
     reused: true, run_instance_id: "x".repeat(20000), pid: 123, file_navigation: { state: "available", directory: "x".repeat(20000) } }));
   assert.equal(extreme.launch_fields, "omitted"); assert.equal(extreme.run, undefined);
-  assert.deepEqual(extreme.run_files, omittedLaunchRow); assert.deepEqual(extreme.next, launchHint);
+  assert.deepEqual(extreme.run_files, omittedLaunchRow); assert.deepEqual(extreme.next, { tool: "actors_inspect" });
 });
 
 test("Compact launch refuses whole malformed selected values and keeps ordinary JSON navigation selection", () => {
   const unavailable = { state: "unavailable", reason: "metadata_invalid" };
   for (const directory of ["\uD800", "prefix\uDC00tail"]) {
     const metadata = launchMetadata(compactAsyncRunStatus({ run: "demo", file_navigation: { state: "available", directory } }));
-    assert.deepEqual(metadata.run_files, unavailable); assert.deepEqual(metadata.next, launchHint);
+    assert.deepEqual(metadata.run_files, unavailable); assert.deepEqual(metadata.next, launchHint(metadata.run));
     assert.doesNotMatch(JSON.stringify(metadata), /prefix|tail|\uFFFD/u);
   }
   assert.deepEqual(launchMetadata(compactAsyncRunStatus({ run: "\uD800", recipe: "\uDC00" })).run, unavailable);
@@ -326,7 +251,7 @@ test("Compact launch refuses whole malformed selected values and keeps ordinary 
   let deep: unknown = {};
   for (let i = 0; i < 70; i++) deep = { child: deep };
   const refused = launchMetadata(compactAsyncRunStatus({ file_navigation: { state: "available", deep } }));
-  assert.deepEqual(refused.run_files, unavailable); assert.deepEqual(refused.next, launchHint);
+  assert.deepEqual(refused.run_files, unavailable); assert.deepEqual(refused.next, { tool: "actors_inspect" });
 });
 
 test("Compact launch observes selected getters and JSON hooks once in the existing order, preserving exact errors", () => {
@@ -352,13 +277,6 @@ test("Compact launch observes selected getters and JSON hooks once in the existi
   assert.throws(() => compactAsyncRunStatus({ file_navigation: cycle }), TypeError);
   assert.throws(() => compactAsyncRunStatus({ file_navigation: { x: 1n } }), TypeError);
   assert.throws(() => compactAsyncRunStatus({ file_navigation: { toJSON() { return undefined; } } }), TypeError);
-  let compactHooks = 0;
-  const verboseValue = { run: "demo", file_navigation: { state: "available", toJSON() { compactHooks++; return { state: "available" }; } } };
-  const compact = compactAsyncRunStatus(verboseValue);
-  assert.equal(compactHooks, 1);
-  const verbose = maybeJsonText(verboseValue, true, compact);
-  assert.equal(compactHooks, 2); assert.ok(verbose.startsWith("\n{"));
-  assert.deepEqual(JSON.parse(verbose), { run: "demo", file_navigation: { state: "available" } });
 });
 
 test("Compact policy and fallback retain observation order without adopting unsupported selected objects", () => {
@@ -375,7 +293,7 @@ test("Compact policy and fallback retain observation order without adopting unsu
   const metadata = launchMetadata(compactAsyncRunStatus(status));
   assert.deepEqual(observed, ["source", "source", "source", "source", "value", "value", "value", "pid", "pid", "generation", "generation", "pid", "pid"]);
   assert.equal(metadata.launch, "existing Run reused"); assert.equal(metadata.run_instance_id, "generation-A"); assert.equal(metadata.pid, 123);
-  assert.deepEqual(metadata.next, launchHint);
+  assert.deepEqual(metadata.next, launchHint(metadata.run));
   const model = launchMetadata(compactAsyncRunStatus({ model_policy: { model: { source: "explicit", value: " model " }, thinking: { source: "unused", value: "not selected" } } }));
   assert.deepEqual(model.model, { source: "explicit", value: "model" }); assert.equal(model.thinking, undefined);
   const malformed = launchMetadata(compactAsyncRunStatus({ model_policy: { model: { source: "explicit", value: "\uD800" } } }));
@@ -385,14 +303,35 @@ test("Compact policy and fallback retain observation order without adopting unsu
   assert.throws(() => compactAsyncRunStatus({ model_policy: { model: unstable } }), TypeError);
   assert.equal(reads, 4);
   const unavailable = launchMetadata(compactAsyncRunStatus({ file_navigation: { state: "available", toJSON() { return { state: "unavailable", reason: "selected_unavailable" }; } } }));
-  assert.deepEqual(unavailable.next, launchHint); assert.equal(unavailable.run_files.reason, "selected_unavailable");
+  assert.deepEqual(unavailable.next, { tool: "actors_inspect" }); assert.equal(unavailable.run_files.reason, "selected_unavailable");
 });
 
+function assertR3Yaml(text: string, expected: unknown): void {
+  for (const options of [{ version: "1.2", schema: "core" }, { version: "1.1", schema: "yaml-1.1" },
+    { version: "1.2", schema: "core", customTags: ["timestamp"] }, { version: "1.2", schema: "core", merge: true }] satisfies NonNullable<Parameters<typeof parseDocument>[1]>[]) {
+    const doc = parseDocument(text, { ...options, uniqueKeys: true });
+    assert.deepEqual(doc.errors, [], JSON.stringify(options));
+    assert.deepEqual(doc.warnings, [], JSON.stringify(options));
+    assert.deepEqual(doc.toJS({ maxAliasCount: 0 }), expected, JSON.stringify(options));
+  }
+}
+
 test("YAML metadata descriptive keys stay plain while ambiguous, BOM and prototype keys round-trip", () => {
+  const special = "\u007f\u0080\u0085\u009f\u2028\u2029\ufffe\uffff";
+  const literals = { no: "On", off: "YES", "012345": "1:30", "1:30": "1_000", "2026-11-20": "2026-11-20T12:32:00Z",
+    "<<": "literal", "\uFEFF": "\u0000\u001f\t\r\n\r\nlast\r\n", ["key" + special]: "value" + special, count: 2, ready: false };
   const value = { run: "demo", state: "running", next: { tool: "actors_inspect" }, ["__proto__"]: { path: "?" },
-    ["true"]: "string key", ["a\nb"]: "multiline key", ["\uFEFF"]: "BOM key" };
+    ["true"]: "string key", ["a\nb"]: "multiline key", ["\uFEFF"]: "BOM key", literals, nil: null };
   const text = yamlRoundTrip(value);
   assert.match(text, /^run:/u); assert.match(text, /^state:/mu); assert.match(text, /^next:/mu);
+  const forbidden = /[\u007f-\u009f\u2028\u2029\ufffe\uffff]/u;
+  for (const selected of [text, compactYamlDocument(value), spawnMetadataText(value, true, "unused")]) {
+    assert.doesNotMatch(selected, forbidden);
+    assertR3Yaml(selected, value);
+  }
+  const notice = formatYamlNotice(literals);
+  assert.doesNotMatch(notice, forbidden);
+  assertR3Yaml(notice, literals);
 });
 
 test("tool output contributes exactly one leading line break", () => {
@@ -491,6 +430,20 @@ test("YAML metadata budgets include UTF-8, escaping, indentation and final newli
     assert.deepEqual(renderYamlMetadata(value, bytes), { state: "available", text });
     assert.deepEqual(renderYamlMetadata(value, bytes - 1), { state: "unavailable", reason: "metadata_too_large" });
   }
+  const cap = 16384, prefix = '\ntool: "demo"\n"no": ', suffix = "🌍\u0000\r\n\u0085";
+  const escaped = (raw: string) => JSON.stringify(raw).replace("\u0085", "\\u0085");
+  const value = "x".repeat(cap - Buffer.byteLength(prefix + escaped(suffix) + "\n")) + suffix;
+  const compact = (selected: string) => {
+    const part = selectYamlField("no", selected, cap - 1);
+    return "\n" + growYamlDocument(() => ({ tool: "demo", ...part.selected }), [part], cap - 1);
+  };
+  const exact = compact(value);
+  assert.equal(exact, prefix + escaped(value) + "\n");
+  assert.equal(Buffer.byteLength(exact), cap, "Selection includes key quotes, value escaping and the public leading LF");
+  assertR3Yaml(exact, { tool: "demo", no: value });
+  const over = compact(value + "x");
+  assert.ok(Buffer.byteLength(over) <= cap);
+  assertR3Yaml(over, { tool: "demo", no: "[omitted]", no_omission: { reason: "response_too_large", shown: 0, omitted: 1, total: 1 } });
   for (const budget of [0, -1, 1.5, NaN, Infinity, 49153, Number.MAX_SAFE_INTEGER]) {
     assert.deepEqual(renderYamlMetadata({}, budget), { state: "unavailable", reason: "budget_invalid" });
   }

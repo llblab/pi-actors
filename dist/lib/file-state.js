@@ -202,6 +202,10 @@ function tryReclaimMutationLock(lockPath, options) {
 export function acquireFileMutationLock(path, options = {}) {
     mkdirSync(FILE_MUTATION_LOCK_ROOT, { recursive: true });
     const lockPath = mutationLockPath(path);
+    const expectedLockPath = options.expectedLockPath;
+    if (expectedLockPath !== undefined && expectedLockPath !== lockPath) {
+        throw new Error("File mutation lock address changed before acquisition.");
+    }
     const deadline = Date.now() + FILE_MUTATION_LOCK_TIMEOUT_MS;
     const token = randomUUID();
     const pendingPath = prepareLockBoundary(lockPath, token, options.onBeforeLockPublish);
@@ -307,8 +311,14 @@ function replaceFileWithRetry(source, target) {
     }
 }
 export function writeTextAtomic(path, content, options = {}) {
-    mkdirSync(dirname(path), { recursive: true });
-    const tempPath = `${path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+    if (options.createParent !== false)
+        mkdirSync(dirname(path), { recursive: true });
+    const parentUnchanged = options.stagingParentUnchanged;
+    if (parentUnchanged && parentUnchanged() !== true)
+        throw new Error("Atomic write staging parent changed.");
+    // Stage beside the target without overflowing a common filesystem component limit.
+    const suffix = `.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
+    const tempPath = Buffer.byteLength(basename(path) + suffix) <= 255 ? path + suffix : join(dirname(path), suffix);
     try {
         writeFileSync(tempPath, content, "utf8");
         options.onBeforeReplace?.();
@@ -317,12 +327,16 @@ export function writeTextAtomic(path, content, options = {}) {
             linkSync(tempPath, path);
             unlinkSync(tempPath);
         }
+        else if (options.retryReplacement === false)
+            renameSync(tempPath, path);
         else
             replaceFileWithRetry(tempPath, path);
     }
     catch (error) {
         try {
-            unlinkSync(tempPath);
+            // Do not unlink through a known replacement of the originally selected parent.
+            if (!parentUnchanged || parentUnchanged() === true)
+                unlinkSync(tempPath);
         }
         catch {
             /* best effort */

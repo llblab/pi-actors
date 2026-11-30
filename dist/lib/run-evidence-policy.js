@@ -9,11 +9,15 @@
 import * as Limits from "./limits.js";
 export const TRACE_COMPACTION_KIND = "runtime.trace_compacted";
 export const TRACE_COMPACTION_VERSION = 1;
-const PENDING_CONTROL_STATUSES = new Set(["queued", "delivered", "claimed"]);
-const TERMINAL_CONTROL_STATUSES = new Set(["handled", "failed"]);
+const CONTROL_STATUS_CLASS = {
+    queued: "pending",
+    delivered: "pending",
+    claimed: "pending",
+    handled: "terminal",
+    failed: "terminal",
+};
 const CONTROL_ADMISSION_NEXT_ACTIONS = [
-    "actors_inspect target=run:<id> view=control",
-    "actors_inspect target=runtime view=triage",
+    "actors_inspect run=<id>",
 ];
 function isCount(value) {
     return Number.isSafeInteger(value) && value >= 0;
@@ -86,15 +90,14 @@ export function accumulateTraceCompactionStatistics(previous, delta) {
 export function traceCompactionMarkerInput(data) {
     return { data, kind: TRACE_COMPACTION_KIND, level: "warning" };
 }
+export function classifyRunControlStatus(status) {
+    return typeof status === "string" && Object.hasOwn(CONTROL_STATUS_CLASS, status)
+        ? CONTROL_STATUS_CLASS[status] : undefined;
+}
 export function classifyRunControlRecord(value) {
     if (!value || typeof value !== "object" || Array.isArray(value))
         return undefined;
-    const status = value.status;
-    if (PENDING_CONTROL_STATUSES.has(status))
-        return "pending";
-    if (TERMINAL_CONTROL_STATUSES.has(status))
-        return "terminal";
-    return undefined;
+    return classifyRunControlStatus(value.status);
 }
 export function runControlStatusTimestamp(record, status) {
     if (status === "failed")

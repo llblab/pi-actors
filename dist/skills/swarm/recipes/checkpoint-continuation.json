@@ -16,7 +16,8 @@
   "defaults": {
     "reply": "No coordinator reply provided yet; produce a checkpoint artifact only.",
     "mode": "degraded-new-branch",
-    "tools": ""
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": [
     {

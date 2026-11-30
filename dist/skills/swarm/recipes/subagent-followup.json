@@ -14,8 +14,9 @@
     "mode": "degraded-new-branch",
     "continuity_policy": "If mode is degraded-new-branch, explicitly state what context continuity was lost and what was reconstructed from the checkpoint.",
     "output_format": "Markdown sections: Continuation Mode, Applied Reply, Lost Context, Continued Work, Next Actions.",
-    "thinking": "off",
-    "tools": ""
+    "thinking": "{current_thinking}",
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Continue from checkpoint using mode {mode}. Checkpoint: {checkpoint}. Coordinator reply: {reply}. Continuity policy: {continuity_policy}. Output format: {output_format}"
 }

@@ -13,6 +13,8 @@ export interface TraceEvent {
     level?: "info" | "warning" | "error";
     attention?: "notify" | "followup" | "steer";
 }
+/** An Actor asked for a launch it may not perform; its coordinator decides. */
+export declare const LAUNCH_REQUEST_EVENT_KIND = "launch.requested";
 export interface AppendTraceEventInput {
     kind: string;
     summary?: string;
@@ -44,6 +46,25 @@ export interface RunTraceSummary {
 }
 export declare function runTraceFile(stateDir: string): string;
 export declare function appendRunTraceEvent(stateDir: string, input: AppendTraceEventInput): TraceEvent;
-export declare function readRunTraceJournal(stateDir: string): RunTraceJournalRead;
+/** Existing canonical Trace only; carrier admission and Pi proof stay with the caller. */
+export declare function recordGuardedRunSteerPresentation(stateDir: string, data: {
+    event_id: string;
+    run_instance_id: string;
+    steer_id: string;
+}, isCurrent: () => boolean): void;
+/** Caller pins the outgoing SDK lifetime and Run generation; this grants neither stop nor retirement authority. */
+export declare function appendGuardedRunTeardownTrace(stateDir: string, input: Pick<AppendTraceEventInput, "summary" | "data" | "level">, isCurrent: () => boolean): TraceEvent;
+/** Publication of an already dispatched flat Kill observation, not native closure. */
+export declare function appendGuardedRunKillTrace(stateDir: string, input: Pick<AppendTraceEventInput, "summary" | "data">, isCurrent: () => boolean): TraceEvent;
+/** Bounded canonical observation for already admitted callers; no legacy outbox or ownership grant. */
+export declare function observeRunTraceJournal(stateDir: string, isCurrent?: () => boolean): {
+    state: "absent";
+    unchanged(): boolean;
+} | {
+    state: "unavailable";
+} | {
+    state: "observed";
+    read: RunTraceJournalRead;
+    unchanged(): boolean;
+};
 export declare function summarizeRunTraceJournal(read: RunTraceJournalRead): RunTraceSummary;
-export declare function readRunTraceEvents(stateDir: string, limit?: number): TraceEvent[];

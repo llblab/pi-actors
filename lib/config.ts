@@ -4,11 +4,9 @@
  * Owns registered-tool config loading, normalization, unsupported-shape rejection, and serialization
  */
 
-import { existsSync, readFileSync } from "node:fs";
 
 import type { CommandTemplateValue } from "./command-templates.ts";
 import * as CommandTemplates from "./command-templates.ts";
-import { writeJsonAtomic } from "./file-state.ts";
 import { normalizeToolName } from "./identity.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
@@ -24,56 +22,6 @@ export interface RegisteredTool {
   storedArgs?: string[];
   storedDefaults?: Record<string, string>;
   sourcePath?: string;
-}
-
-export interface LoadConfigResult {
-  tools: Map<string, RegisteredTool>;
-  warnings: string[];
-  changed: boolean;
-}
-
-export function serializeTools(
-  source: Map<string, RegisteredTool>,
-): Record<string, unknown> {
-  const entries = [...source.entries()].sort(([a], [b]) => a.localeCompare(b));
-  const result: Record<string, unknown> = {};
-  for (const [name, cfg] of entries) {
-    const entry: Record<string, unknown> = {
-      description: cfg.description,
-    };
-    if (cfg.storedArgs && cfg.storedArgs.length > 0)
-      entry.args = cfg.storedArgs;
-    if (cfg.storedDefaults && Object.keys(cfg.storedDefaults).length > 0)
-      entry.defaults = cfg.storedDefaults;
-    if (cfg.recipe?.name) entry.name = cfg.recipe.name;
-    if (cfg.recipe?.async !== undefined) entry.async = cfg.recipe.async;
-    if (cfg.recipe?.values) entry.values = cfg.recipe.values;
-    if (cfg.template) entry.template = cfg.template;
-    result[name] = entry;
-  }
-  return result;
-}
-
-export function saveTools(
-  path: string,
-  source: Map<string, RegisteredTool>,
-): string | undefined {
-  try {
-    writeJsonAtomic(path, serializeTools(source));
-    return undefined;
-  } catch (error) {
-    return getErrorMessage(error);
-  }
-}
-
-export function getStoredEntries(
-  raw: unknown,
-): Array<[string | undefined, unknown]> {
-  if (Array.isArray(raw)) return raw.map((value) => [undefined, value]);
-  if (raw && typeof raw === "object") {
-    return Object.entries(raw as Record<string, unknown>);
-  }
-  return [];
 }
 
 function getStoredTemplate(value: unknown): CommandTemplateValue | undefined {
@@ -216,46 +164,4 @@ export function normalizeStoredTool(
     description !== record.description ||
     declarations.changed;
   return { cfg, changed };
-}
-
-export function loadToolConfig(
-  path: string,
-  reservedToolNames: Set<string>,
-): LoadConfigResult {
-  const warnings: string[] = [];
-  const tools = new Map<string, RegisteredTool>();
-  let changed = false;
-  if (!existsSync(path)) return { tools, warnings, changed };
-  try {
-    const raw = JSON.parse(readFileSync(path, "utf8"));
-    const entries = getStoredEntries(raw);
-    for (const [key, value] of entries) {
-      const result = normalizeStoredTool(key, value, reservedToolNames);
-      changed = changed || result.changed;
-      if (result.warning) warnings.push(result.warning);
-      if (!result.cfg) continue;
-      if (tools.has(result.cfg.name)) {
-        warnings.push(
-          `Duplicate tool kept from last entry: ${result.cfg.name}`,
-        );
-      }
-      if (tools.has(result.cfg.name)) changed = true;
-      tools.set(result.cfg.name, result.cfg);
-    }
-    if (entries.length === 0 && raw && typeof raw !== "object") {
-      warnings.push(`Invalid ${path} format`);
-    }
-    if (entries.length === 0 && raw && typeof raw !== "object") changed = true;
-    return { tools, warnings, changed };
-  } catch (error) {
-    return {
-      tools,
-      warnings: [`Failed to load ${path}: ${getErrorMessage(error)}`],
-      changed: false,
-    };
-  }
-}
-
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

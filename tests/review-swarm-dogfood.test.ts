@@ -10,18 +10,38 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import test from "node:test";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { getRunStatus, startRun } from "../lib/async-runs.ts";
+import { getRunStatus } from "../lib/async-runs.ts";
+import { fixtureRunDir, startFixtureRun } from "./fixtures/flat-launch.ts";
 import { createActiveSkillRecipeContext } from "../lib/recipes-references.ts";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+import { bindFixtureBirth, captureFixtureBirths, joinFixtureRunners, requireFreshFixtureAbsence,
+  throwFixtureErrors, type FixtureBirth } from "./fixtures/runner-completion.ts";
+
+const skills = fileURLToPath(new URL("../skills/", import.meta.url));
+
+async function settleDogfood(t: TestContext, root: string, capture: ReturnType<typeof captureFixtureBirths>,
+  entries: { birth: FixtureBirth; path: string }[], errors: unknown[]) {
+  try {
+    assert.equal(entries.length, capture.births.length, "Unbound runner");
+    await joinFixtureRunners(entries);
+  } catch (error) { errors.push(error); }
+  try { capture.restore(); } catch (error) { errors.push(error); }
+  if (!errors.length) try {
+    for (const { birth } of entries) requireFreshFixtureAbsence(birth);
+    await rm(root, { recursive: true, force: true });
+  } catch (error) { errors.push(error); }
+  if (errors.length) t.diagnostic(`Dogfood fixture retained: ${root}`);
+  throwFixtureErrors(errors);
+}
 
 async function waitForFile(path: string, timeoutMs = 5000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -46,6 +66,7 @@ function fakePiScript(): string {
     'import { readFileSync } from "node:fs";',
     "",
     "const args = process.argv.slice(2);",
+    'if (args.includes("")) throw new Error("Unexpected empty Pi argument");',
     'const valueOptions = new Set(["--model", "--session-dir", "--thinking", "--tools"]);',
     "const promptFiles = [];",
     "const fragmentedPrompts = [];",
@@ -99,13 +120,8 @@ function fakePiScript(): string {
     "}",
     "",
     'if (task.includes("Normalize this subagent output")) {',
-    '  const refs = [...new Set(full.match(/ACTOR_EVIDENCE_REF: execution\\.json#command-\\d{3}/g) || [])];',
+    '  const refs = [...new Set(full.match(/ACTOR_EVIDENCE_REF: steps\\.json#command-\\d{3}/g) || [])];',
     '  console.log(`ACTOR_REVIEW_RESULT\\nStatus: degraded\\nSummary: deterministic dogfood fixture completed\\n${refs.join("\\n")}`);',
-    "  process.exit(0);",
-    "}",
-    "",
-    'if (task.includes("immutable pi-actors draft batch")) {',
-    '  console.log(`DRAFT_REVIEW_RESULT\\n{"batchId":"dogfood","createdAt":"2026-01-01T00:00:00.000Z","decisions":[]}`);',
     "  process.exit(0);",
     "}",
     "",
@@ -116,8 +132,9 @@ function fakePiScript(): string {
 
 test("Skill capability packs execute qualified source workflows", {
   skip: process.platform === "win32" ? "requires a POSIX fake pi executable" : false,
-}, async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-capability-packs-"));
+}, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-capability-packs-")));
+  const capture = captureFixtureBirths(t), entries: { birth: FixtureBirth; path: string }[] = [], errors: unknown[] = [];
   const binDir = join(root, "bin");
   const previousPath = process.env.PATH;
   try {
@@ -132,29 +149,42 @@ test("Skill capability packs execute qualified source workflows", {
     await chmod(fakeFfplay, 0o755);
     process.env.PATH = `${binDir}:${previousPath ?? ""}`;
     const skillContext = createActiveSkillRecipeContext(
-      ["actors", "artifacts", "music-player", "project-work", "recipe-memory", "swarm"]
-        .map((name) => ({ name, baseDir: join(__dirname, "..", "skills", name) })),
+      ["actors", "music-player", "project-work", "swarm"]
+        .map((name) => ({ name, baseDir: join(skills, name) })),
     );
-    const inputPath = join(root, "draft-input.json");
-    await writeFile(inputPath, "{}\n");
+    await writeFile(join(root, "saved-review.json"), JSON.stringify({
+      async: true,
+      imports: { review: "swarm/subagent-prompt", save: "actors/file-write" },
+      args: ["prompt:string", "report:path"],
+      artifacts: { report: "{report}" },
+      template: [{ name: "review" }, { name: "save", values: { path: "{report}", mode: "overwrite" } }],
+    }));
     const workflows = [
       {
         recipe: "project-work/repo-health",
         values: {
           repo: process.cwd(), docs_dir: "docs", validation_command: "true",
-          artifact_path: join(root, "repo-health.md"), model: "fake/model",
+          model: "fake/model",
           current_model: "fake/model", current_thinking: "off",
         },
       },
       {
         recipe: "project-work/release-readiness",
         values: {
-          scope: process.cwd(), version: "0.46.0", validation_command: "true",
-          artifact_path: join(root, "release-readiness.md"), lenses: ["release"],
+          scope: process.cwd(), version: "0.46.0", validation_command: "printf K6_RELEASE_VALIDATION_RAN",
+          lenses: ["release"],
           reviewer_model: "fake/model", verifier_model: "fake/model",
           merger_model: "fake/model", judge_model: "fake/model", thinking: "off",
           min_successful_reviewers: 1, subagent_ttl_ms: 5000,
           current_model: "fake/model", current_thinking: "off",
+        },
+      },
+      {
+        recipe: "swarm/development-tasking",
+        values: {
+          goal: "Prepare a task card for the isolated fixture", allowed: "one module",
+          avoided: "shared contracts", checks: "focused suite",
+          current_model: "fake/tasking-model", current_thinking: "off",
         },
       },
       {
@@ -166,58 +196,73 @@ test("Skill capability packs execute qualified source workflows", {
         },
       },
       {
-        recipe: "artifacts/bundle",
+        recipe: "project-work/release-summary",
         values: {
-          input: "Capability pack dogfood evidence", artifact_path: join(root, "bundle.md"),
-          manifest_path: join(root, "bundle.json"), model: "fake/model",
-          write_mode: "overwrite", current_model: "fake/model", current_thinking: "off",
+          scope: process.cwd(), version: "0.46.0", validation_command: "true",
+          current_model: "fake/model", current_thinking: "off",
         },
+      },
+      {
+        // A subagent's answer can still feed the maintained file sink.
+        recipe: join(root, "saved-review.json"),
+        values: { prompt: "Capability pack dogfood evidence", report: join(root, "saved.md"), current_model: "fake/model", current_thinking: "off" },
       },
       {
         recipe: "music-player/playback",
         values: { source: musicSource, loop: false, volume: 70, player: "ffplay" },
       },
-      {
-        recipe: "recipe-memory/draft-review",
-        values: { input_path: inputPath, model: "fake/model", thinking: "off" },
-      },
     ];
     for (const [index, workflow] of workflows.entries()) {
-      const stateDir = join(root, `run-${index}`);
-      const meta = startRun(
+      const meta = startFixtureRun(root,
         {
           file: workflow.recipe,
           launch_source: "spawn",
           ...(workflow.recipe === "music-player/playback"
             ? {}
             : { run_id: `capability-pack-${index}-${process.pid}-${Date.now()}` }),
-          state_dir: stateDir,
           values: workflow.values,
         },
         process.cwd(),
         { skillContext },
       );
-      await waitForFile(join(stateDir, "result.json"), 30000);
+      const stateDir = meta.state_dir;
+      const resultPath = join(stateDir, "result.json");
+      entries.push({ path: resultPath, birth: bindFixtureBirth(capture.births, meta.pid) });
+      await waitForFile(resultPath, 30000);
       const status = getRunStatus(stateDir);
-      const stdout = await readFile(join(stateDir, "stdout.log"), "utf8");
-      const stderr = await readFile(join(stateDir, "stderr.log"), "utf8");
+      const stdout = await readFile(join(stateDir, "stdout.txt"), "utf8").catch(() => "");
+      const stderr = await readFile(join(stateDir, "stderr.txt"), "utf8").catch(() => ""); // An empty stream makes no file.
       assert.equal(status.status, "done", `${workflow.recipe}\n${stdout}\n${stderr}`);
+      if (workflow.recipe === "project-work/release-readiness" || workflow.recipe === "swarm/development-tasking") {
+        const { commands } = JSON.parse(await readFile(join(stateDir, "steps.json"), "utf8"));
+        if (workflow.recipe === "project-work/release-readiness") {
+          const validation = commands.find((command: { command: string }) => command.command.includes("K6_RELEASE_VALIDATION_RAN"));
+          assert.ok(validation, "Versioned release review runs the selected command before fanout");
+          const path = validation.attempts[0].stdout.path;
+          assert.equal(await readFile(join(stateDir, path), "utf8"), "K6_RELEASE_VALIDATION_RAN");
+        } else {
+          assert.equal(commands.length, 4);
+          for (const { command } of commands) assert.match(command, /--model fake\/tasking-model(?:\s|$)/);
+        }
+      }
+      if (workflow.recipe.endsWith(".json")) continue;
       assert.equal(meta.recipe_context_records?.[0].logical_reference, workflow.recipe);
       assert.equal(meta.recipe_context_records?.[0].source_kind, "active_skill_component");
     }
-    assert.equal((await readFile(join(root, "bundle.md"), "utf8")).length > 0, true);
-  } finally {
+    assert.equal((await readFile(join(root, "saved.md"), "utf8")).length > 0, true);
+  } catch (error) { errors.push(error); }
+  finally {
     process.env.PATH = previousPath;
-    await rm(root, { recursive: true, force: true });
+    await settleDogfood(t, root, capture, entries, errors);
   }
 });
 
 test("Packaged review readiness pipeline dogfoods degraded reviewer fanout", {
   skip: process.platform === "win32" ? "requires a POSIX fake pi executable" : false,
-}, async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-review-dogfood-"));
+}, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-review-dogfood-")));
+  const capture = captureFixtureBirths(t), entries: { birth: FixtureBirth; path: string }[] = [], errors: unknown[] = [];
   const binDir = join(root, "bin");
-  const stateDir = join(root, "run-state");
   const previousPath = process.env.PATH;
   try {
     await mkdir(binDir, { recursive: true });
@@ -225,12 +270,12 @@ test("Packaged review readiness pipeline dogfoods degraded reviewer fanout", {
     await writeFile(fakePi, fakePiScript(), "utf8");
     await chmod(fakePi, 0o755);
     process.env.PATH = `${binDir}:${previousPath ?? ""}`;
-    const meta = startRun(
+    const run = `review-dogfood-${process.pid}-${Date.now()}`, stateDir = fixtureRunDir(root, run);
+    const meta = startFixtureRun(root,
       {
         file: "swarm/review-readiness",
         launch_source: "spawn",
-        run_id: `review-dogfood-${process.pid}-${Date.now()}`,
-        state_dir: stateDir,
+        run_id: run,
         values: {
           current_model: "fake-provider/fake-model",
           current_thinking: "medium",
@@ -244,31 +289,33 @@ test("Packaged review readiness pipeline dogfoods degraded reviewer fanout", {
       process.cwd(),
       {
         skillContext: createActiveSkillRecipeContext([
-          { name: "swarm", baseDir: join(__dirname, "..", "skills", "swarm") },
+          { name: "swarm", baseDir: join(skills, "swarm") },
         ]),
       },
     );
-    await waitForFile(join(stateDir, "result.json"), 20000);
+    const resultPath = join(stateDir, "result.json");
+    entries.push({ path: resultPath, birth: bindFixtureBirth(capture.births, meta.pid) });
+    await waitForFile(resultPath, 20000);
     const status = getRunStatus(stateDir);
     const result = JSON.parse(await readFile(join(stateDir, "result.json"), "utf8"));
-    const progress = JSON.parse(await readFile(join(stateDir, "progress.json"), "utf8"));
-    const stdout = await readFile(join(stateDir, "stdout.log"), "utf8");
-    const stderr = await readFile(join(stateDir, "stderr.log"), "utf8");
+    const progress = JSON.parse(await readFile(join(stateDir, "steps.json"), "utf8"));
+    const stdout = await readFile(join(stateDir, "stdout.txt"), "utf8");
+    const stderr = await readFile(join(stateDir, "stderr.txt"), "utf8").catch(() => ""); // An empty stream makes no file.
     const trace = await readFile(join(stateDir, "trace.jsonl"), "utf8");
     const evidence = JSON.parse(
-      await readFile(join(stateDir, "execution.json"), "utf8"),
+      await readFile(join(stateDir, "steps.json"), "utf8"),
     );
     assert.equal(meta.model_policy?.model.source, "inherited");
     assert.equal(status.status, "done", `${stdout}\n${stderr}`);
     assert.equal(result.code, 0);
-    assert.equal(progress.phase, "done");
-    assert.equal(Number(progress.activeSubagents ?? 0), 0);
+    assert.equal(progress.status, "done");
+    assert.equal(Number(progress.active_subagents ?? 0), 0);
     assert.match(stdout, /ACTOR_REVIEW_RESULT/);
     assert.match(stdout, /Status: degraded/);
     assert.doesNotMatch(stdout, /insufficient_data/);
     assert.equal(stderr.trim(), "");
-    assert.match(trace, /"prompt_file"/);
-    assert.match(trace, /"run_files"/);
+    // Trace names what happened; steps.json is the one place that names files.
+    assert.doesNotMatch(trace, /"prompt_file"|"run_files"|"stdout_file"|"stderr_file"/);
     assert.equal(evidence.status, "done");
     assert.equal(evidence.model_policy.model.source, "inherited");
     assert.equal(evidence.report_evidence.claims_complete, false);
@@ -330,14 +377,17 @@ test("Packaged review readiness pipeline dogfoods degraded reviewer fanout", {
       ),
       true,
     );
-    const captureFiles = (
-      await readdir(join(stateDir, "captures"), { recursive: true })
-    ).filter((path) => /(?:stdout|stderr)\.log$/.test(path));
-    assert.equal(captureFiles.length, evidence.commands.length * 2);
-    assert.equal(new Set(captureFiles).size, captureFiles.length);
-    await waitForFile(join(stateDir, "prompts", "command-001.md"));
-  } finally {
+    // Every recorded stream exists once and is not empty; no unrecorded capture remains.
+    const recorded: string[] = evidence.commands.flatMap((command: { attempts: Array<{ stdout: { path?: string }; stderr: { path?: string } }> }) =>
+      command.attempts.flatMap(attempt => [attempt.stdout.path, attempt.stderr.path].filter((path): path is string => Boolean(path))));
+    assert.equal(new Set(recorded).size, recorded.length);
+    for (const path of recorded) assert.ok((await readFile(join(stateDir, path))).length > 0, path);
+    const captureFiles = (await readdir(stateDir)).filter((path) => /^step-\d+(?:\.retry-\d+)?\.(?:stdout|stderr)\.txt$/.test(path));
+    assert.deepEqual(captureFiles.sort(), recorded.filter(path => path.startsWith("step-")).sort());
+    await waitForFile(join(stateDir, "step-1.prompt.md"));
+  } catch (error) { errors.push(error); }
+  finally {
     process.env.PATH = previousPath;
-    await rm(root, { recursive: true, force: true });
+    await settleDogfood(t, root, capture, entries, errors);
   }
 });

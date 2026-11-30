@@ -39,7 +39,7 @@ test("AX owned spawn guards retain exact selected-value and pre-launch observati
     const params = {
       get state_dir() { events.push("state_dir"); return mode === "state_dir" ? { toString() { throw Error("Do not coerce state_dir"); } } : undefined; },
       get as() { events.push("as"); assert.notEqual(mode, "state_dir"); return selected; },
-      get file(): never { throw Error("Guard must precede Recipe lookup"); },
+      get recipe(): never { throw Error("Guard must precede Recipe lookup"); },
       get template(): never { throw Error("Guard must precede launch"); },
       get verbose() { events.push("verbose"); return verbose; },
       input: "PRIVATE_INPUT",
@@ -60,13 +60,13 @@ test("AX owned spawn guards retain exact selected-value and pre-launch observati
     const hostTool = { ...tool, execute: (...values: [string, unknown, AbortSignal | undefined, unknown]) => { hostExecutions++; return tool.execute(...values, ctx); } };
     // The host clones public arguments before execute; facade accessor probes stay direct.
     const hostRequest = { ...(mode === "state_dir" ? { state_dir: "CALLER_STATE_PATH" } : { as: selected }), verbose };
-    const call = { type: "toolCall", id: "host-spawn-guard", name: "actors_run_spawn", arguments: hostRequest };
+    const call = { type: "toolCall", id: "host-spawn-guard", name: "actors_spawn", arguments: hostRequest };
     const outcome = await runToolCall(call, { tools: [hostTool], context: { systemPrompt: "", messages: [], tools: [hostTool] }, assistantMessage: { role: "assistant", content: [call] } });
     assert.equal(outcome.isError, true); assert.deepEqual(outcome.result.details, {});
     if (mode === "state_dir") {
-      assert.match(outcome.result.content[0].text, /^Validation failed for tool "actors_run_spawn":/u);
-      assert.match(outcome.result.content[0].text, /state_dir: schema is false/u);
       assert.equal(hostExecutions, 0, "Original host schema rejects this unsupported field before the facade; do not bypass it");
+      assert.match(outcome.result.content[0].text, /^Validation failed for tool "actors_spawn":/u);
+      assert.match(outcome.result.content[0].text, /^  - state_dir: (?:schema is false|unknown field)$/mu);
     } else {
       assert.deepEqual(outcome.result.content, [{ type: "text", text: expected }]);
       assert.equal(hostExecutions, 1);
@@ -87,8 +87,8 @@ test("AX owned spawn guards retain exact selected-value and pre-launch observati
     substituted({ startsWith: () => true, get slice(): never { throw token; } }),
     substituted({ startsWith: () => true, slice: () => ({ [Symbol.toPrimitive]() { throw token; } }) }),
     substituted({ startsWith: () => false, [Symbol.toPrimitive]() { throw token; } }),
-    { as: "run:valid", get file(): never { throw token; } },
-    Object.defineProperty(substituted(undefined), "file", { get(): never { throw token; } }),
+    { as: "run:valid", get recipe(): never { throw token; } },
+    Object.defineProperty(substituted(undefined), "recipe", { get(): never { throw token; } }),
   ];
   for (const params of originalFailures) {
     let rejected = false;

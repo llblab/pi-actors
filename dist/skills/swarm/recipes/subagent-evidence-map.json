@@ -13,8 +13,9 @@
     "sources": "Use only provided source notes, inspected artifacts, or explicit uncertainty.",
     "source_policy": "Separate direct evidence, weak evidence, contradictions, and missing evidence.",
     "output_format": "Markdown sections: Question, Evidence Map, Contradictions, Missing Evidence, Confidence.",
-    "thinking": "medium",
-    "tools": ""
+    "thinking": "{current_thinking}",
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Build an evidence map for question: {question}. Sources: {sources}. Source policy: {source_policy}. Output format: {output_format}"
 }

@@ -10,7 +10,8 @@ import * as Paths from "./lib/paths.ts";
 import * as Pi from "./lib/pi.ts";
 
 export default function toolRegistryExtension(pi: Pi.ExtensionAPI) {
-  const runtime = ExtensionRuntime.createActorExtensionRuntime(pi);
+  // 2.0.0: one Run-storage route under the extension tmp root; no legacy fallback.
+  const runtime = ExtensionRuntime.createActorExtensionRuntime(pi, Paths.getExtensionTmpDir());
   if (Paths.isRawExtensionCheckout(import.meta.url)) {
     pi.on("resources_discover", async () =>
       runtime.discoverResources(import.meta.url),
@@ -32,6 +33,6 @@ export default function toolRegistryExtension(pi: Pi.ExtensionAPI) {
       ctx,
     ),
   );
-  InspectorCommand.registerActorInspectorCommand(pi, runtime.getRunOwnerId);
+  InspectorCommand.registerActorInspectorCommand(pi, ctx => runtime.getDirectRunInspector(ctx));
   runtime.registerCoreTools();
 }

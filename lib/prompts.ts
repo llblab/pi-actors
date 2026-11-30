@@ -7,17 +7,14 @@
 export const REGISTER_TOOL_DESCRIPTION =
   "Register a persistent custom tool from one maintained Recipe, command template, or captured draft. " +
   "Use from for Recipe specialization, template for trusted commands, or draft for promotion. " +
-  "Set expose=false to retain a new template/from Recipe without tool activation. " +
   "Definitions persist under ~/.pi/agent/recipes; activation is reported separately.";
 
 export const REGISTER_TOOL_PROMPT_SNIPPET =
-  "Persist command templates or Recipes with actors_tool_register; use expose=false to retain without tool activation";
+  "Persist command templates or Recipes as tools with actors_tool_register";
 
 export const REGISTER_TOOL_GUIDELINES = [
   "Use actors_tool_register from=<skill>/<recipe> with defaults={...} to specialize a maintained Recipe without copying its contract.",
   "Use actors_tool_register template only for trusted command templates, and use actors_tool_register draft only for captured draft promotion.",
-  "Use actors_tool_register expose=false to retain a new named template/from Recipe without activation; update, delete and draft promotion are unsupported in this mode.",
-  "A actors_tool_register retained_recipe receipt with activation=not_requested is deliberate retention, not failed activation; reuse its exact Recipe path through actors_run_spawn.",
   "When actors_tool_register requests tool exposure, trust callable_now and activation; persistence alone is not callability.",
   'Set template=null or template="" in actors_tool_register to delete a persisted tool.',
   "Set update=true in actors_tool_register to overwrite an existing tool registration.",
@@ -25,7 +22,7 @@ export const REGISTER_TOOL_GUIDELINES = [
 
 export const ONBOARDING_SYSTEM_PROMPT = `pi-actors Skill routing:
 - Treat active bundled Skills as the operating authority.
-- Route actors_tool_register, actors_run_spawn, actors_control_apply, and actors_inspect to the actors Skill; use canonical tool names for new calls.
+- Route actors_tool_register, actors_spawn, actors_control_apply, and actors_inspect to the actors Skill; use canonical tool names for new calls.
 - For non-trivial pi-actors operation, diagnosis, or development, load and read the actors Skill before acting.
 - For work requiring multiple actors or subagents, additionally load and read the swarm Skill.
 - For capability-specific selection or constraints, load the owning capability Skill; actors owns generic mechanics and swarm owns multi-actor methodology.
@@ -46,8 +43,6 @@ export const REGISTER_TOOL_PARAM_DESCRIPTIONS = {
     "Optional caller-owned defaults. Keys and values must satisfy the effective source or command-template argument contract.",
   draft:
     "Promote a captured draft Recipe path from ~/.pi/agent/recipes/drafts. This is a source mode; do not combine it with from or template.",
-  expose:
-    "Set false to retain a new named template/from Recipe in recipes/library without registering or activating a tool. Default true preserves ordinary tool registration. Retained update, delete and draft promotion are unsupported.",
   async:
     "Set true for a co-located async template recipe. Omit for ordinary command templates or file-backed recipe references.",
   template:

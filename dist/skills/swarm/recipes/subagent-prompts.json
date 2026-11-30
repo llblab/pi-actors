@@ -11,9 +11,10 @@
     "output_format:string"
   ],
   "defaults": {
-    "thinking": "off",
+    "thinking": "{current_thinking}",
     "tools": "",
-    "output_format": "Concise Markdown with assumptions and next actions."
+    "output_format": "Concise Markdown with assumptions and next actions.",
+    "model": "{current_model}"
   },
   "repeat": "{prompts.length}",
   "parallel": true,

@@ -38,6 +38,7 @@ const LOCKER_JOURNAL_MAX_BYTES = 1024 * 1024;
 const { claimRunControlByIdInStateDir, updateRunControlStatusInStateDir } =
   await importRuntimeModule("runs-controls");
 const { appendRunTraceEvent } = await importRuntimeModule("runs-trace");
+const { openedRunControlEndpointRecord } = await importRuntimeModule("runs-control-delivery");
 
 function parseArgs(argv) {
   const args = { mode: "serve", stateDir: "", leaseMs: 600000, lines: 20 };
@@ -64,7 +65,6 @@ async function runLocker(argv = process.argv.slice(2)) {
   const journalPath = join(stateDir, "journal.jsonl");
   const controlPath = join(stateDir, "control.fifo");
   let runInstanceId;
-  mkdirSync(stateDir, { recursive: true });
   function readJson(path, fallback) {
     if (!existsSync(path)) return fallback;
     try {
@@ -86,11 +86,7 @@ async function runLocker(argv = process.argv.slice(2)) {
   }
   function writeControlEndpoint(endpoint) {
     if (!runInstanceId) throw new Error("Run generation unavailable for Control endpoint");
-    writeJson(join(stateDir, "control-endpoint.json"), {
-      ...endpoint,
-      ready_at: new Date().toISOString(),
-      run_instance_id: runInstanceId,
-    });
+    writeJson(join(stateDir, "endpoint.json"), openedRunControlEndpointRecord(endpoint, runInstanceId));
   }
   function journal(event, data = {}) {
     const release = acquireFileMutationLock(journalPath);
@@ -121,14 +117,17 @@ async function runLocker(argv = process.argv.slice(2)) {
   function now() {
     return Date.now();
   }
-  function cleanExpiredLocks(locks) {
+  function selectActiveLocks(locks, onExpired) {
     const current = now();
     const kept = {};
     for (const [key, lock] of Object.entries(locks)) {
       if (Number(lock.expiresAt) > current) kept[key] = lock;
-      else journal("lock.expired", { resource: key, owner: lock.owner });
+      else onExpired?.(key, lock);
     }
     return kept;
+  }
+  function cleanExpiredLocks(locks) {
+    return selectActiveLocks(locks, (key, lock) => journal("lock.expired", { resource: key, owner: lock.owner }));
   }
   function normalizeControl(line) {
     const trimmed = line.trim();
@@ -166,8 +165,7 @@ async function runLocker(argv = process.argv.slice(2)) {
       });
   }
   function printSnapshot() {
-    const locks = cleanExpiredLocks(readJson(locksPath, {}));
-    writeJson(locksPath, locks);
+    const locks = selectActiveLocks(readJson(locksPath, {}));
     const queue = readJson(queuePath, { items: [] });
     console.log(
       JSON.stringify(
@@ -322,6 +320,7 @@ async function runLocker(argv = process.argv.slice(2)) {
     printSnapshot();
     process.exit(0);
   }
+  mkdirSync(stateDir, { recursive: true });
   const startupRun = readJson(join(stateDir, "run.json"), undefined);
   if (!startupRun || typeof startupRun.run_instance_id !== "string") {
     throw new Error("Run generation unavailable for Control service");
@@ -364,16 +363,24 @@ async function runLocker(argv = process.argv.slice(2)) {
       if (result.status !== 0)
         throw new Error(`mkfifo failed: ${result.stderr?.toString?.() ?? ""}`);
     }
-    writeControlEndpoint(endpoint);
+    const fs = await import("node:fs");
+    let published = false;
     while (true) {
-      const fs = await import("node:fs");
       const fd = fs.openSync(endpoint.path, fs.constants.O_RDWR);
+      if (!fs.fstatSync(fd).isFIFO()) {
+        fs.closeSync(fd);
+        throw new Error("Control endpoint is not a FIFO");
+      }
       const stream = fs.createReadStream(undefined, {
         autoClose: false,
         encoding: "utf8",
         fd,
       });
       const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+      if (!published) {
+        writeControlEndpoint(endpoint);
+        published = true;
+      }
       for await (const line of rl) {
         if (handleLine(line)) {
           fs.writeSync(fd, "\n");
@@ -412,7 +419,7 @@ async function runLocker(argv = process.argv.slice(2)) {
   writeJson(queuePath, readJson(queuePath, { items: [] }));
   writeJson(locksPath, cleanExpiredLocks(readJson(locksPath, {})));
   journal("lock.started", { leaseMs, control: endpoint.type });
-  emitTrace("lock.started", "Locker ready", { leaseMs, control: endpoint.type });
+  emitTrace("lock.started", "Locker starting", { leaseMs, control: endpoint.type });
   if (endpoint.type === "named-pipe") await serveNamedPipe(endpoint);
   else await serveFifo(endpoint);
 }

@@ -19,6 +19,7 @@ import {
   constants,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -28,7 +29,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import {
   basename,
   delimiter,
@@ -66,6 +67,7 @@ let updateRunControlStatusInStateDir;
 let isAlive;
 let verifyRunProcessIdentity;
 let appendRunTraceEvent = () => {};
+let openedRunControlEndpointRecord;
 async function loadActorAdapter() {
   ({
     appendRunControlInStateDir,
@@ -77,6 +79,7 @@ async function loadActorAdapter() {
   ({ isAlive, verifyRunProcessIdentity } =
     await importRuntimeModule("runs-process"));
   ({ appendRunTraceEvent } = await importRuntimeModule("runs-trace"));
+  ({ openedRunControlEndpointRecord } = await importRuntimeModule("runs-control-delivery"));
 }
 
 const AUDIO_EXTENSIONS = new Set([
@@ -880,11 +883,30 @@ function writePlaybackEndpoint(ctx, path) {
   });
 }
 
+// Unix socket addresses are bounded: 104 bytes on macOS and 108 on Linux, including NUL.
+const UNIX_SOCKET_PATH_MAX_BYTES = 103;
+
+/** Bind beside the state when the address fits, otherwise in a new private short directory. */
+function reserveUnixSocket(stateDir, name) {
+  const direct = join(stateDir, name);
+  const fits = (path) => Buffer.byteLength(path, "utf8") <= UNIX_SOCKET_PATH_MAX_BYTES;
+  if (fits(direct)) {
+    rmSync(direct, { force: true });
+    return { path: direct, remove: () => rmSync(direct, { force: true }) };
+  }
+  const base = fits(join(tmpdir(), "pa-XXXXXX", name)) ? tmpdir() : "/tmp";
+  const directory = mkdtempSync(join(base, "pa-"));
+  return {
+    path: join(directory, name),
+    remove: () => rmSync(directory, { recursive: true, force: true }),
+  };
+}
+
 async function startPlaybackProtocolServer(ctx) {
-  const path = process.platform === "win32"
-    ? `\\\\.\\pipe\\pi-music-player-${ctx.serviceInstanceId}`
-    : join(ctx.stateDir, "playback.sock");
-  if (process.platform !== "win32") rmSync(path, { force: true });
+  const unixSocket = process.platform === "win32"
+    ? undefined
+    : reserveUnixSocket(ctx.stateDir, "playback.sock");
+  const path = unixSocket?.path ?? `\\\\.\\pipe\\pi-music-player-${ctx.serviceInstanceId}`;
   const server = createServer((socket) => {
     let content = "";
     let handled = false;
@@ -934,16 +956,17 @@ async function startPlaybackProtocolServer(ctx) {
   return () => {
     server.close();
     rmSync(join(ctx.stateDir, "playback-endpoint.json"), { force: true });
-    if (process.platform !== "win32") rmSync(path, { force: true });
+    unixSocket?.remove();
   };
 }
 
 async function startControlServer(ctx, wakeControlLoop) {
   if (!ctx.runInstanceId) return undefined;
-  const path = process.platform === "win32"
-    ? `\\\\.\\pipe\\pi-actors-music-${String(process.env.run_id ?? process.pid).replaceAll(/[^A-Za-z0-9_-]/g, "-")}`
-    : join(ctx.stateDir, "control.sock");
-  if (process.platform !== "win32") rmSync(path, { force: true });
+  const unixSocket = process.platform === "win32"
+    ? undefined
+    : reserveUnixSocket(ctx.stateDir, "control.sock");
+  const path = unixSocket?.path ??
+    `\\\\.\\pipe\\pi-actors-music-${String(process.env.run_id ?? process.pid).replaceAll(/[^A-Za-z0-9_-]/g, "-")}`;
   const server = createServer((socket) => {
     let content = "";
     socket.setEncoding("utf8");
@@ -969,19 +992,15 @@ async function startControlServer(ctx, wakeControlLoop) {
     server.once("error", rejectReady);
     server.listen(path, () => {
       server.off("error", rejectReady);
-      writeJsonFile(join(ctx.stateDir, "control-endpoint.json"), {
-        path,
-        ready_at: new Date().toISOString(),
-        run_instance_id: ctx.runInstanceId,
-        type: "named-pipe",
-      });
+      writeJsonFile(join(ctx.stateDir, "endpoint.json"),
+        openedRunControlEndpointRecord({ path, type: "named-pipe" }, ctx.runInstanceId));
       resolveReady();
     });
   });
   return () => {
     server.close();
-    rmSync(join(ctx.stateDir, "control-endpoint.json"), { force: true });
-    if (process.platform !== "win32") rmSync(path, { force: true });
+    rmSync(join(ctx.stateDir, "endpoint.json"), { force: true });
+    unixSocket?.remove();
   };
 }
 
@@ -1174,6 +1193,7 @@ async function playMain(args) {
   const loop = parseBool(loopArg);
   const volume = normalizeVolume(volumeArg);
   const player = selectPlayer(playerArg);
+  // The singleton keeps its Run directory across executions, so the checkpoint lives there.
   const playbackFile = join(stateDir, "playback.json");
   const checkpointLoad = readPlaybackCheckpoint(playbackFile);
   const checkpoint = checkpointLoad.checkpoint;
@@ -1338,7 +1358,7 @@ function projectCurrentProgress(status, nowMs = Date.now()) {
 async function actorControlAvailability(stateDir) {
   const run = readJsonFile(join(stateDir, "run.json"), {});
   const result = readJsonFile(join(stateDir, "result.json"), {});
-  const endpoint = readJsonFile(join(stateDir, "control-endpoint.json"), {});
+  const endpoint = readJsonFile(join(stateDir, "endpoint.json"), {});
   const playerStatus = readJsonFile(join(stateDir, "player.json"), {});
   const runInstanceId = typeof run.run_instance_id === "string"
     ? run.run_instance_id

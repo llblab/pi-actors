@@ -6,8 +6,6 @@
 import "./test-environment.mjs";
 
 import assert from "node:assert/strict";
-import childProcess from "node:child_process";
-import os from "node:os";
 import { EventEmitter } from "node:events";
 import fs, { type FSWatcher } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -38,296 +36,156 @@ function attentionView(text: string): { metadata: any; body?: string } {
 
 import {
   collectRunCompletionBatchMembers,
-  countRunningSubagents,
-  countRunningSubagentsByRun,
+  createDirectRunAttentionState,
   createRunStateWatcher,
   createRunTerminalReconciliationLoop,
   createRunUiObservationState,
-  detectRunAttentionEvents,
   detectRunTransitions,
   deliverRunAttentionNotifications,
-  executeRunRetirements,
-  findRunRetirementCandidates,
-  primeRunAttentionState,
-  pruneRunObservationState,
+  observeDirectRunAttention,
   pruneRunUiObservationState,
-  readRunUiSnapshot,
-  readRunDeliverySnapshot,
-  readRunUiAndDeliverySnapshots,
-  retryRunAttentionEvent,
+  readDirectRunDeliverySnapshot,
   formatRunAttentionMessage,
   formatRunSteerMessage,
-  formatRunTransitionMessage,
-  getRunAttentionNotificationType,
-  getRunTransitionNotificationType,
+  hasRunCompletionBatchMembers,
   isRunSteerAttentionEvent,
-  renderRunStatus,
-  renderSubagentStatus,
-  shouldNotifyRunAttentionEvent,
-  shouldNotifyRunTransition,
-  shouldSendRunAttentionFollowUp,
-  summarizeRuns,
+  type RunAttentionEvent,
 } from "../lib/observability.ts";
 import { readProcessIdentity } from "../lib/runs-process.ts";
-import { claimRunStateDirectory } from "../lib/runs-ownership.ts";
-import { getRunStatus } from "../lib/async-runs.ts";
+import { claimRunStateDirectory } from "./fixtures/run-directory.ts";
+import { directRunSessionPaths } from "../lib/paths.ts";
+import { getRunStatus, teardownDirectSessionRuns } from "../lib/async-runs.ts";
 import * as Limits from "../lib/limits.ts";
 import { appendRunTraceEvent } from "../lib/runs-trace.ts";
-import { admitRunCompletionBatch, formatRunCompletionBatchMessage, readRunDeliveryJournal, markRunCompletionBatchQueued, markRunCompletionBatchPresented } from "../lib/run-delivery.ts";
+import { RUN_OUTCOME_PROTOCOL } from "../lib/runs-outcomes.ts";
+import { getRunSteerDeliveryId } from "../lib/run-delivery.ts";
 
-test("Default Windows inventories query unique PIDs in bounded chunks and never share with nested, later or direct reads", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-windows-inventory-"));
+test("Status, flat completion and teardown never open pre-Trace sidecars", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-interruption-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const exists = fs.existsSync;
-  const hooks = [t.mock.method(os, "platform", () => "win32"), t.mock.method(process, "kill", () => true),
-    t.mock.method(fs, "existsSync", (path: fs.PathLike) => String(path) === "/proc" ? false : exists(path))];
-  let calls: number[][] = []; let reenter: (() => void) | undefined; let failure: string | undefined;
-  const native = t.mock.method(childProcess, "spawnSync", (_file: string, args: string[]) => {
-    const pids = [...args[3].matchAll(/ProcessId = ([0-9]+)/g)].map(match => Number(match[1]));
-    assert.ok(pids.length > 0 && pids.length <= 64); calls.push(pids);
-    const nested = reenter; reenter = undefined; nested?.();
-    const rows = pids.map(ProcessId => ({ ProcessId, CreationDate: "birth", ExecutablePath: null, CommandLine: "node inventory" }));
-    if (args[3].includes("-InputObject")) {
-      if (failure === "duplicate") return { status: 0, stdout: JSON.stringify([...rows, rows[0]]) };
-      if (failure === "foreign") return { status: 0, stdout: JSON.stringify([{ ...rows[0], ProcessId: 99999 }]) };
-      if (failure === "failed") return { status: 1, stdout: "" };
-      if (failure === "throw") throw new Error("CIM unavailable");
+  const owner = "owner", { directory } = directRunSessionPaths(root, owner)!;
+  const legacyFiles = new Map<string, string>();
+  for (const [run, phase] of [["a-events-only", undefined], ["b-trace-kill", "run.kill"], ["c-trace-cancel", "run.cancel"]] as const) {
+    const stateDir = claimRunStateDirectory(join(directory, run), run);
+    await writeFile(join(stateDir, "run.json"), JSON.stringify({ run, state_dir: stateDir, ownerId: owner, delivery_owner_id: owner,
+      run_instance_id: run, pid: 0, createdAt: "2001-01-01T00:00:00.000Z" }));
+    const oldEvent = phase === "run.kill" ? "run.cancel" : "run.kill";
+    for (const [name, content] of [["events.jsonl", JSON.stringify({ event: oldEvent })], ["outbox.jsonl", JSON.stringify({ kind: "checkpoint.note", attention: "notify", summary: "old body" })]]) {
+      const file = join(stateDir, name), bytes = `${content}\n`;
+      await writeFile(file, bytes); legacyFiles.set(file, bytes);
     }
-    return { status: 0, stdout: JSON.stringify(args[3].includes("-InputObject") ? rows : rows[0]) };
-  });
-  syncBuiltinESMExports();
-  try {
-    for (const count of [0, 1, 64, 65]) {
-      const inventory = join(root, `count-${count}`); fs.mkdirSync(inventory);
-      const directories: string[] = [];
-      for (let i = 0; i < count; i++) {
-        const run = `run-${i}`; const stateDir = claimRunStateDirectory(join(inventory, run), run); directories.push(stateDir);
-        fs.writeFileSync(join(stateDir, "run.json"), JSON.stringify({ run, run_instance_id: `generation-${i}`, ownerId: "owner",
-          state_dir: stateDir, pid: 10000 + i, process_identity: { platform: "win32", start_time: "birth", command: "node inventory" } }));
-      }
-      calls = [];
-      assert.equal(summarizeRuns(inventory).running, count);
-      assert.deepEqual(calls.map(chunk => chunk.length), count === 0 ? [] : count <= 64 ? [count] : [64, 1]);
-      if (count !== 1) continue;
-      const duplicate = claimRunStateDirectory(join(inventory, "duplicate"), "duplicate");
-      fs.writeFileSync(join(duplicate, "run.json"), JSON.stringify({ ...JSON.parse(fs.readFileSync(join(directories[0], "run.json"), "utf8")),
-        run: "duplicate", run_instance_id: "other-generation", state_dir: duplicate,
-        process_identity: { platform: "win32", start_time: "different-birth", command: "node inventory" } }));
-      calls = []; const paired = summarizeRuns(inventory);
-      assert.equal(paired.running, 1); assert.equal(paired.exited, 1); assert.deepEqual(calls, [[10000]]);
-      for (failure of ["duplicate", "foreign", "failed", "throw"]) {
-        calls = []; const fallback = summarizeRuns(inventory);
-        assert.equal(fallback.running, 1); assert.equal(fallback.exited, 1);
-        assert.deepEqual(calls, [[10000], [10000], [10000]], "One failed chunk and one independently fresh scalar read per original row");
-      }
-      failure = undefined; calls = [];
-      reenter = () => assert.equal(summarizeRuns(inventory).total, 2);
-      assert.equal(summarizeRuns(inventory).total, 2); assert.deepEqual(calls, [[10000], [10000]]);
-      summarizeRuns(inventory); assert.equal(calls.length, 3, "A second invocation must query again");
-      assert.equal(getRunStatus(directories[0]).process_identity_status, "valid");
-      assert.equal(calls.length, 4, "Direct status cannot consume an inventory result");
-    }
-  } finally { native.mock.restore(); for (const hook of hooks) hook.mock.restore(); syncBuiltinESMExports(); }
-});
-
-test("Unavailable procfs descendant accounting performs no Run scans or identity probes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-no-proc-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  let scans = 0;
-  const exists = fs.existsSync, readdir = fs.readdirSync;
-  const existsHook = t.mock.method(fs, "existsSync", (path: fs.PathLike) =>
-    String(path) === "/proc" ? false : exists(path));
-  const scanHook = t.mock.method(fs, "readdirSync", (...args: any[]) => {
-    if (String(args[0]) === root) scans++;
-    return Reflect.apply(readdir, fs, args);
-  });
-  const probeHook = t.mock.method(process, "kill", () => assert.fail("Unexpected identity probe without procfs"));
-  syncBuiltinESMExports();
-  try {
-    assert.deepEqual(countRunningSubagentsByRun(root), new Map());
-    assert.equal(countRunningSubagents(root, "owner"), 0);
-    assert.equal(scans, 0);
-  } finally {
-    existsHook.mock.restore(); scanHook.mock.restore(); probeHook.mock.restore(); syncBuiltinESMExports();
+    if (phase) appendRunTraceEvent(stateDir, { kind: phase });
   }
-});
-
-test("UI and delivery share one pre-callback observation with independent owners/state and no later reuse", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-shared-observation-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  await writeRun(root, "parent", "running", [], 0, "root-owner");
-  await writeRun(root, "child", "running", [], 0, "child-owner");
-  await writeRun(root, "foreign", "running", [], 0, "foreign-owner");
-  const childMeta = join(root, "child", "run.json");
-  await writeFile(childMeta, JSON.stringify({ ...JSON.parse(await readFile(childMeta, "utf8")), delivery_owner_id: "root-owner" }));
-  const exists = fs.existsSync, kill = process.kill;
-  const existsHook = t.mock.method(fs, "existsSync", (path: fs.PathLike) => String(path) === "/proc" ? false : exists(path));
-  const probes = t.mock.method(process, "kill", (...args: Parameters<typeof process.kill>) => Reflect.apply(kill, process, args));
+  const opened: string[] = [];
+  const read = fs.readFileSync;
+  const selected = t.mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (legacyFiles.has(String(path))) opened.push(String(path));
+    return Reflect.apply(read, fs, [path, ...args]);
+  });
   syncBuiltinESMExports();
   try {
-    const baselineUi = readRunUiSnapshot(createRunUiObservationState(), "root-owner", { stateRoot: root });
-    const baselineDelivery = readRunDeliverySnapshot(createRunUiObservationState(), "root-owner", root);
-    assert.equal(probes.mock.callCount(), 6, "Two standalone readers independently probe all three Runs");
-    probes.mock.resetCalls();
-    const uiState = createRunUiObservationState(), deliveryState = createRunUiObservationState();
-    const pair = readRunUiAndDeliverySnapshots(uiState, deliveryState, "root-owner", root);
-    assert.equal(probes.mock.callCount(), 3, "Exactly one fresh probe per discovered Run in the shared pass");
-    assert.deepEqual(pair.ui, baselineUi); assert.deepEqual(pair.delivery, baselineDelivery);
-    assert.deepEqual(pair.ui.summary.runs.map(run => run.run), ["parent"]);
-    assert.deepEqual(new Set(pair.delivery.summary.runs.map(run => run.run)), new Set(["parent", "child"]));
-    assert.notEqual(uiState.observed, deliveryState.observed); assert.equal(uiState.observed.size, 1); assert.equal(deliveryState.observed.size, 2);
-    const parentMeta = join(root, "parent", "run.json");
-    await writeFile(parentMeta, JSON.stringify({ ...JSON.parse(await readFile(parentMeta, "utf8")), ownerId: "replacement-owner" }));
-    probes.mock.resetCalls();
-    const next = readRunUiAndDeliverySnapshots(uiState, deliveryState, "root-owner", root);
-    assert.equal(probes.mock.callCount(), 3, "The next invocation observes again, never reusing native facts");
-    assert.equal(next.ui.summary.total, 0); assert.deepEqual(next.delivery.summary.runs.map(run => run.run), ["child"]);
-  } finally { existsHook.mock.restore(); probes.mock.restore(); syncBuiltinESMExports(); }
+    const result = readDirectRunDeliverySnapshot(createRunUiObservationState(), root, owner, () => true);
+    assert.ok(result);
+    assert.deepEqual(opened, [], "Flat selection must not open old sidecars");
+    assert.deepEqual(result.snapshot.transitions.map(({ run, to }) => [run, to]).sort(), [
+      ["a-events-only", "exited"], ["b-trace-kill", "killed"], ["c-trace-cancel", "cancelled"],
+    ]);
+    const shutdown = teardownDirectSessionRuns(root, owner, () => true);
+    assert.equal(shutdown.attempted, 0); assert.equal(shutdown.discoveryFailed, 0);
+    assert.deepEqual(opened, [], "Flat shutdown must not open old sidecars either");
+    for (const [run, status] of [["a-events-only", "exited"], ["b-trace-kill", "killed"], ["c-trace-cancel", "cancelled"]] as const) {
+      assert.equal(getRunStatus(join(directory, run)).status, status);
+    }
+    assert.deepEqual(opened, [], "Scalar status uses the same interruption source without fallback");
+    for (const [path, bytes] of legacyFiles) assert.equal(await readFile(path, "utf8"), bytes);
+  } finally { selected.mock.restore(); syncBuiltinESMExports(); }
 });
 
+test("Flat done and failed completion candidates require a natural result for the selected generation", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-natural-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const owner = "owner", { directory } = directRunSessionPaths(root, owner)!;
+  const completedAt = "2001-01-01T00:00:00.000Z";
+  const generation = "generation", natural = { code: 0, completedAt, run_instance_id: generation, terminal_acceptance: "natural" };
+  const files = new Map<string, string>();
+  for (const [run, result, protocol] of [
+    ["unbound", { code: 0, error: "must not be delivered" }, RUN_OUTCOME_PROTOCOL],
+    ["coercible", { ...natural, code: "7" }, RUN_OUTCOME_PROTOCOL],
+    ["no-protocol", natural, undefined],
+    ["success", natural, RUN_OUTCOME_PROTOCOL],
+    ["retired", natural, RUN_OUTCOME_PROTOCOL],
+    ["failure", { ...natural, code: 7 }, RUN_OUTCOME_PROTOCOL],
+    ["unaccepted", { ...natural, terminal_acceptance: "other" }, RUN_OUTCOME_PROTOCOL],
+  ] as const) {
+    const stateDir = claimRunStateDirectory(join(directory, run), run);
+    const path = join(stateDir, "result.json"), bytes = JSON.stringify(result);
+    await writeFile(join(stateDir, "run.json"), JSON.stringify({ run, state_dir: stateDir, ownerId: owner, delivery_owner_id: owner,
+      run_instance_id: generation, pid: 0, createdAt: completedAt, outcome_protocol: protocol,
+      ...(run === "retired" ? { retire_when: "children_terminal" } : {}) }));
+    await writeFile(path, bytes); files.set(path, bytes);
+  }
+  const reads: string[] = [], read = fs.readFileSync;
+  const selected = t.mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (files.has(String(path))) reads.push(String(path));
+    return Reflect.apply(read, fs, [path, ...args]);
+  });
+  syncBuiltinESMExports();
+  try {
+    const selected = readDirectRunDeliverySnapshot(createRunUiObservationState(), root, owner, () => true);
+    assert.ok(selected);
+    assert.deepEqual(selected.snapshot.transitions.map(({ run, to }) => [run, to]).sort(), [["failure", "failed"], ["success", "done"]]);
+    assert.ok(selected.snapshot.summary.runs.every(row => row.run !== "retired"), "Retained retirement metadata does not enter ordinary completion");
+    assert.deepEqual(reads.sort(), [...files.keys()].sort(), "Outcome and status use the same result read");
+    assert.equal(getRunStatus(join(directory, "unbound")).status, "done", "Legacy status can still display unbound results");
+    for (const [path, bytes] of files) assert.equal(await readFile(path, "utf8"), bytes);
+  } finally { selected.mock.restore(); syncBuiltinESMExports(); }
+});
+
+const flatOwner = "session-a";
+/** Admitted flat slot over fixture data; no producer, runner birth or native settlement is claimed. */
 async function writeRun(
   root: string,
   run: string,
-  status: "running" | "done" | "failed" | "exited" | "cancelled" | "killed",
-  failures: unknown[] = [],
-  activeSubagents = 0,
-  ownerId?: string,
-  retireWhen?: string,
-  launchSource?: "spawn" | "tool",
-  recipeFile?: string,
-  tool?: string,
-  notificationPolicy?: "normal" | "silent",
-): Promise<void> {
-  const dir = join(root, run);
-  await mkdir(dir, { recursive: true });
-  await writeFile(
-    join(dir, "run.json"),
-    JSON.stringify({
-      createdAt: "2026-01-01T00:00:00.000Z",
-      cwd: process.cwd(),
-      run,
-      run_instance_id: `generation-${run}`,
-      ...(ownerId ? { ownerId } : {}),
-      ...(retireWhen ? { retire_when: retireWhen } : {}),
-      ...(launchSource ? { launch_source: launchSource } : {}),
-      ...(recipeFile ? { recipe_file: recipeFile } : {}),
-      ...(tool ? { tool } : {}),
-      ...(notificationPolicy ? { notification_policy: notificationPolicy } : {}),
-      pid: status === "running" ? process.pid : 999999999,
-      ...(status === "running"
-        ? { process_identity: readProcessIdentity(process.pid) }
-        : {}),
-      state_dir: dir,
-    }),
-  );
-  await writeFile(
-    join(dir, "progress.json"),
-    JSON.stringify({
-      activeSubagents,
-      completed: status === "running" ? 0 : 1,
-      failures,
-      updatedAt: `2026-01-01T00:00:0${run.length}.000Z`,
-    }),
-  );
-  if (status === "done")
-    await writeFile(join(dir, "result.json"), JSON.stringify({ code: 0 }));
-  if (status === "failed")
-    await writeFile(join(dir, "result.json"), JSON.stringify({ code: 1 }));
-  if (status === "cancelled")
-    await writeFile(
-      join(dir, "events.jsonl"),
-      JSON.stringify({ event: "run.cancel" }),
-    );
-  if (status === "killed")
-    await writeFile(
-      join(dir, "events.jsonl"),
-      JSON.stringify({ event: "run.kill" }),
-    );
+  status: "running" | "done" | "failed" | "cancelled" | "killed",
+  owner = flatOwner,
+  extra: Record<string, unknown> = {},
+): Promise<string> {
+  const dir = claimRunStateDirectory(join(directRunSessionPaths(root, owner)!.directory, run), run);
+  const completedAt = "2026-01-01T00:00:08.000Z";
+  await writeFile(join(dir, "run.json"), JSON.stringify({
+    createdAt: "2026-01-01T00:00:00.000Z", cwd: process.cwd(), run, run_instance_id: `generation-${run}`,
+    ownerId: owner, delivery_owner_id: owner, state_dir: dir, outcome_protocol: RUN_OUTCOME_PROTOCOL,
+    pid: status === "running" ? process.pid : 999999999,
+    ...(status === "running" ? { process_identity: readProcessIdentity(process.pid) } : {}), ...extra,
+  }));
+  await writeFile(join(dir, "steps.json"), JSON.stringify({ status, completed: status === "running" ? 0 : 1, failures: [], updated_at: completedAt }));
+  if (status === "done" || status === "failed") await writeFile(join(dir, "result.json"), JSON.stringify({
+    code: status === "done" ? 0 : 1, completedAt, terminal_acceptance: "natural", run_instance_id: `generation-${run}`,
+  }));
+  if (status === "cancelled" || status === "killed") {
+    appendRunTraceEvent(dir, { kind: status === "killed" ? "run.kill" : "run.cancel" });
+  }
+  return dir;
 }
 
-test("Run observability summarizes state root", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-"));
-  try {
-    await writeRun(root, "running", "running");
-    await writeRun(root, "done", "done");
-    await writeRun(root, "failed", "failed");
-    await writeRun(root, "cancelled", "cancelled");
-    await writeRun(root, "killed", "killed");
-    const summary = summarizeRuns(root);
-    assert.equal(summary.total, 5);
-    assert.equal(summary.running, 1);
-    assert.equal(summary.done, 1);
-    assert.equal(summary.failed, 1);
-    assert.equal(summary.cancelled, 1);
-    assert.equal(summary.killed, 1);
-    assert.equal(summary.runningSubagents, 1);
-    assert.equal(renderRunStatus(summary), "▶");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+function flatSnapshot(root: string, owner = flatOwner) {
+  const selected = readDirectRunDeliverySnapshot(createRunUiObservationState(), root, owner, () => true);
+  assert.ok(selected);
+  return selected.snapshot;
+}
 
-test("Run observability discovers nested child async runs", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-nested-"));
-  try {
-    await writeRun(root, "supervisor", "running", [], 0, undefined, "children_terminal");
-    const childDir = join(root, "supervisor", "child");
-    await mkdir(childDir, { recursive: true });
-    await writeFile(
-      join(childDir, "run.json"),
-      JSON.stringify({
-        createdAt: "2026-01-01T00:00:00.000Z",
-        cwd: process.cwd(),
-        pid: 999999999,
-        run: "child",
-        state_dir: childDir,
-      }),
-    );
-    await writeFile(
-      join(childDir, "progress.json"),
-      JSON.stringify({ activeSubagents: 0, completed: 1, failures: [], updatedAt: "2026-01-01T00:00:09.000Z" }),
-    );
-    await writeFile(join(childDir, "result.json"), JSON.stringify({ code: 0 }));
-    const summary = summarizeRuns(root);
-    assert.deepEqual(summary.runs.map((run) => run.run), ["child", "supervisor"]);
-    assert.deepEqual(findRunRetirementCandidates(summary), [
-      {
-        activeSubagents: 0,
-        childRuns: 1,
-        descendantSubagents: 0,
-        run: "supervisor",
-        stateDir: join(root, "supervisor"),
-        terminalChildRuns: 1,
-      },
-    ]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Run observability filters summaries by coordinator owner", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-"));
-  try {
-    await writeRun(root, "alpha", "running", [], 3, "session-a");
-    await writeRun(root, "beta", "running", [], 2, "session-b");
-    await writeRun(root, "global", "running", [], 4);
-    const summaryA = summarizeRuns(root, "session-a");
-    const summaryB = summarizeRuns(root, "session-b");
-    assert.deepEqual(
-      summaryA.runs.map((run) => run.run),
-      ["alpha"],
-    );
-    assert.equal(summaryA.runningSubagents, 3);
-    assert.deepEqual(
-      summaryB.runs.map((run) => run.run),
-      ["beta"],
-    );
-    assert.equal(summaryB.runningSubagents, 2);
-    assert.equal(summarizeRuns(root).total, 3);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+/** Primed flat attention over one session; each call returns only what the observer offers now. */
+async function flatAttention(root: string, owner = flatOwner) {
+  await mkdir(directRunSessionPaths(root, owner)!.directory, { recursive: true });
+  const state = createDirectRunAttentionState();
+  observeDirectRunAttention(state, root, owner, () => true);
+  const observe = (kind: "ordinary" | "steer") => {
+    const events: RunAttentionEvent[] = [];
+    observeDirectRunAttention(state, root, owner, () => true, { [kind]: (event: RunAttentionEvent) => { events.push(event); } });
+    return events;
+  };
+  return { state, ordinary: () => observe("ordinary"), steers: () => observe("steer") };
+}
 
 test("AX steer capture preserves opaque checkpoint values and whole reference coverage under its existing byte cap", () => {
   const event = Object.freeze({ attention: "steer" as const, id: "ax-checkpoint", kind: "checkpoint.blocked", level: "warning" as const,
@@ -335,8 +193,8 @@ test("AX steer capture preserves opaque checkpoint values and whole reference co
   const before = JSON.stringify(event), text = formatRunSteerMessage(event);
   assert.equal(attentionView(text).metadata.run, "unit"); assert.equal(attentionView(text).metadata.checkpoint, event.summary);
   assert.equal(attentionView(text).body, event.body);
-  assert.equal(attentionView(text).metadata.body_upstream, "[omitted: unknown]"); assert.equal(JSON.stringify(event), before);
-  assert.deepEqual(Object.keys(attentionView(text).metadata), ["run", "checkpoint", "body_basis", "body_upstream"]); assert.ok(text.includes(" · kept"));
+  assert.equal(JSON.stringify(event), before);
+  assert.deepEqual(Object.keys(attentionView(text).metadata), ["run", "checkpoint"]); assert.ok(text.includes(" · kept"));
   assert.equal(formatRunSteerMessage.length, 1);
   const unusual = ["/owned/parent/../target", "/owned/dir/with `tick`\nname", "relative path.log"];
   const literal = formatRunSteerMessage({ ...event, body: undefined, data: { run_files: unusual } });
@@ -362,12 +220,6 @@ test("AX steer capture preserves opaque checkpoint values and whole reference co
   assert.throws(() => formatRunSteerMessage({ ...base, summary: summary + "x" }), /checkpoint text exceeds/);
   assert.throws(() => formatRunSteerMessage({ ...base, summary, data: { run_files: ["/owned/a"] } }), /reference coverage exceed/);
   assert.throws(() => formatRunSteerMessage({ ...base, summary: "lost\ud800" }), /Unicode\/byte delivery limits/);
-  const clipped = [4, 4000].map(length => formatRunSteerMessage({ ...base, body: "a".repeat(499) + "🌍" + "H".repeat(length) }));
-  assert.equal(clipped[0], clipped[1]); assert.equal(attentionView(clipped[0]).body, "a".repeat(499) + "…"); assert.equal(attentionView(clipped[0]).metadata.body_omission, "[omitted: unknown]");
-  assert.equal(Buffer.from(clipped[0]).toString("utf8"), clipped[0]); assert.doesNotMatch(clipped[0], /\[omitted: \d+ chars\]/u);
-  const badBody = formatRunSteerMessage({ ...base, body: "q".repeat(499) + "\ud800tail" });
-  assert.equal(attentionView(badBody).body, undefined); assert.equal(attentionView(badBody).metadata.body_reason, "malformed_legacy_preview"); assert.doesNotMatch(badBody, /\ud800|\ufffd/);
-  const structured = formatRunSteerMessage({ ...base, body: { note: "short" } }); assert.ok(structured.includes('{"note":"short"}'));
 });
 
 test("Attention YAML preserves scalar/body boundaries, selection faults and urgent pre-reference refusal", () => {
@@ -375,24 +227,38 @@ test("Attention YAML preserves scalar/body boundaries, selection faults and urge
     run: "run:null", stateDir: "/owned", summary: '\uFEFF?\r\n---\nnext: authored', ts: "2026-01-01T00:00:00.000Z" };
   for (const body of ['\uFEFF---\r\nnext:\n  tool: inspect\n```yaml\r\n', '  leading\r\n\r\n---\n  tail  ']) {
     const text = formatRunSteerMessage({ ...base, body });
-    assert.deepEqual(attentionView(text), { metadata: { run: "null", checkpoint: base.summary,
-      body_basis: "Legacy record; original completeness/privacy unproven.", body_upstream: "[omitted: unknown]" }, body });
+    assert.deepEqual(attentionView(text), { metadata: { run: "null", checkpoint: base.summary }, body });
     assert.ok(text.endsWith("\n---\n" + body));
+  }
+  const special = "\u007f\u0080\u0085\u009f\u2028\u2029\ufffe\uffff";
+  const summary = "\uFEFF" + String.fromCharCode(...Array.from({ length: 32 }, (_, i) => i)) + special + " \r\n\t\n";
+  const paths = ["off", "012345", "1:30", "2026-11-20", "<<", "~", "?", "/owned/" + special + "\r\n"];
+  const bodyText = "  \uFEFF\r\n---\nnext: authored" + special + "\r\n";
+  for (const format of [formatRunAttentionMessage, formatRunSteerMessage]) {
+    const text = format({ ...base, run: "run:On", summary, body: bodyText,
+      data: { artifacts: { off: paths[0], no: paths[1] }, run_files: [...paths, "ninth"] } });
+    const end = text.indexOf("\n---\n", 4);
+    assert.equal(text.slice(0, 4), "---\n"); assert.ok(end > 4);
+    const header = text.slice(4, end);
+    assert.equal(text.slice(end + 5), bodyText);
+    assert.doesNotMatch(header, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\ufffe\uffff]/u);
+    for (const options of [{ version: "1.2", schema: "core" }, { version: "1.1", schema: "yaml-1.1" },
+      { version: "1.2", schema: "core", customTags: ["timestamp"] }, { version: "1.2", schema: "core", merge: true }] satisfies NonNullable<Parameters<typeof parseDocument>[1]>[]) {
+      const strict = { ...options, uniqueKeys: true };
+      const doc = parseDocument(header, strict);
+      assert.deepEqual(doc.errors, []); assert.deepEqual(doc.warnings, []);
+      assert.deepEqual(doc.toJS({ maxAliasCount: 0 }), { run: "On", checkpoint: summary,
+        artifacts: { shown: 2, omitted: 0, total: 2, paths: paths.slice(0, 2) },
+        run_files: { shown: 8, omitted: 1, total: 9, paths } });
+      const duplicate = parseDocument(header.replace("run_files:\n", "run_files:\n  total: 0\n"), strict);
+      assert.ok(duplicate.errors.some(error => error.code === "DUPLICATE_KEY"));
+    }
   }
   let reads = 0;
   const data = Object.defineProperty({}, "run_files", { get() { reads++; throw Error("reference read"); } });
   for (const summary of ["bad\ud800", '"'.repeat(17000)]) {
     assert.throws(() => formatRunSteerMessage({ ...base, summary, data }), /checkpoint text exceeds/);
     assert.equal(reads, 0);
-  }
-  const fault = { original: "stringify fault" };
-  for (const format of [formatRunAttentionMessage, formatRunSteerMessage]) {
-    assert.throws(() => format({ ...base, body: { toJSON() { throw fault; } }, data }), error => error === fault);
-    assert.throws(() => format({ ...base, body: { toJSON() { return undefined; } }, data }), TypeError);
-    assert.equal(reads, 0);
-    let observations = 0;
-    const event = Object.defineProperty({ ...base }, "body", { get() { observations++; return "body"; } });
-    assert.equal(attentionView(format(event)).body, "body"); assert.equal(observations, 4);
   }
   // A nearly full body-bearing header must still reserve both later omission groups.
   const body = "x".repeat(500), files = ["/" + "z".repeat(16000)];
@@ -419,9 +285,11 @@ test("New steer formatting preserves full references, slot counts and essential 
   assert.deepEqual(attentionView(malformed).metadata.run_files, { shown: 1, omitted: 1, total: 2, paths: ["/owned/safe"] });
   assert.equal(Buffer.from(malformed).toString("utf8"), malformed);
   assert.doesNotMatch(malformed, /\ufffd|\ud800/);
-  const remaining = 16 * 1024 - Buffer.byteLength(formatRunSteerMessage({ ...event, summary: "" }));
-  const summary = "🌍".repeat(Math.floor(remaining / 4)) + "x".repeat(remaining % 4);
-  assert.equal(Buffer.byteLength(formatRunSteerMessage({ ...event, summary })), 16 * 1024);
+  const remaining = 16 * 1024 - Buffer.byteLength(formatRunSteerMessage({ ...event, summary: "" })) - "\\u0085".length;
+  const summary = "\u0085" + "🌍".repeat(Math.floor(remaining / 4)) + "x".repeat(remaining % 4);
+  const exact = formatRunSteerMessage({ ...event, summary });
+  assert.equal(Buffer.byteLength(exact), 16 * 1024);
+  assert.equal(attentionView(exact).metadata.checkpoint, summary);
   assert.throws(() => formatRunSteerMessage({ ...event, summary: summary + "x" }), /checkpoint text exceeds/);
   assert.throws(() => formatRunSteerMessage({ ...event, summary, data: { run_files: ["/owned/a"] } }), /reference coverage exceed/);
   assert.throws(() => formatRunSteerMessage({ ...event, summary: "lost\ud800" }), /Unicode\/byte delivery limits/);
@@ -434,8 +302,8 @@ test("AX ordinary attention preserves opaque content and slot coverage without a
   const before = JSON.stringify(event), text = formatRunAttentionMessage(Object.freeze(event));
   assert.equal(attentionView(text).metadata.run, "unit"); assert.equal(attentionView(text).metadata.checkpoint, event.summary);
   assert.equal(attentionView(text).body, event.body);
-  assert.equal(attentionView(text).metadata.body_upstream, "[omitted: unknown]"); assert.equal(JSON.stringify(event), before);
-  assert.deepEqual(Object.keys(attentionView(text).metadata), ["run", "checkpoint", "body_basis", "body_upstream"]);
+  assert.equal(JSON.stringify(event), before);
+  assert.deepEqual(Object.keys(attentionView(text).metadata), ["run", "checkpoint"]);
   assert.equal(text, formatRunSteerMessage({ ...event, attention: "steer" }));
   assert.equal(formatRunAttentionMessage.length, 1);
   const simple = { ...event, run: "unit", summary: "Notice", body: undefined };
@@ -455,19 +323,15 @@ test("AX ordinary attention preserves opaque content and slot coverage without a
   const longPath = "/owned/" + "directory/".repeat(7000) + "report.json";
   const unbounded = formatRunAttentionMessage({ ...simple, data: { run_files: [longPath] } });
   assert.ok(Buffer.byteLength(unbounded) > 49152); assert.ok(unbounded.includes(JSON.stringify(longPath)));
-  assert.equal(formatRunAttentionMessage({ ...simple, kind: "command.done", body: "ignored", data: { run_files: [longPath] } }), formatRunAttentionMessage(simple));
-  const previews = [4, 4000].map(length => formatRunAttentionMessage({ ...simple, body: "a".repeat(499) + "🌍" + "H".repeat(length) }));
-  assert.equal(previews[0], previews[1]); assert.equal(attentionView(previews[0]).body, "a".repeat(499) + "…"); assert.equal(attentionView(previews[0]).metadata.body_omission, "[omitted: unknown]");
-  assert.equal(Buffer.from(previews[0]).toString("utf8"), previews[0]); assert.doesNotMatch(previews[0], /\[omitted: \d+ chars\]/u);
-  const malformed = formatRunAttentionMessage({ ...simple, body: "q".repeat(499) + "\ud800tail" });
-  assert.equal(attentionView(malformed).metadata.body, "unavailable"); assert.equal(attentionView(malformed).metadata.body_reason, "malformed_legacy_preview"); assert.doesNotMatch(malformed, /\ud800|\ufffd/);
-  const structured = formatRunAttentionMessage({ ...simple, body: { note: "```literal```" } });
-  assert.ok(structured.includes('{"note":"```literal```"}'));
-  assert.equal(attentionView(structured).body, '{"note":"```literal```"}'); assert.equal(formatRunAttentionMessage({ ...simple, body: "  \r\n" }), formatRunAttentionMessage(simple));
+  assert.equal(formatRunAttentionMessage({ ...simple, kind: "command.done", data: { run_files: [longPath] } }), formatRunAttentionMessage(simple));
   const events = [{ ...simple, id: "notify" }, { ...simple, id: "followup", attention: "followup" as const }, { ...simple, id: "command", kind: "command.done", attention: "followup" as const }];
   const notices: Array<{ text: string; level: string }> = [], followups: Array<{ content: string; customType: string; display: boolean; details: unknown }> = [], order: string[] = [];
-  deliverRunAttentionNotifications(events, { notify: (value, level) => { notices.push({ text: value, level }); order.push("notify"); }, sendFollowUp: message => { followups.push(message); order.push("followup"); } });
-  assert.deepEqual(order, ["notify", "notify", "followup"]); assert.deepEqual(notices.map(item => item.level), ["warning", "warning"]);
+  deliverRunAttentionNotifications(events, {
+    notify: (value, level) => { notices.push({ text: value, level }); order.push("notify"); },
+    sendFollowUp: message => { followups.push(message); order.push("followup"); },
+  }, () => { order.push("current"); return true; });
+  assert.deepEqual(order, ["current", "notify", "current", "notify", "current", "followup"]);
+  assert.deepEqual(notices.map(item => item.level), ["warning", "warning"]);
   assert.deepEqual(notices.map(item => item.text), events.slice(0, 2).map(item => formatRunAttentionMessage(item)));
   assert.equal(followups.length, 1); assert.equal(followups[0].customType, "pi-actors-run-trace"); assert.equal(followups[0].display, false);
   assert.equal(followups[0].content, notices[1].text); assert.equal(followups[0].details, events[1]);
@@ -481,8 +345,8 @@ test("AX ordinary attention preserves opaque content and slot coverage without a
 test("Canonical notify and followup share exact reference coverage without changing sink routing", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-attention-paths-"));
   try {
-    await writeRun(root, "attention", "running", [], 0, "session-a");
-    const stateDir = join(root, "attention");
+    const attention = await flatAttention(root);
+    const stateDir = await writeRun(root, "attention", "running");
     const ordinary = Array.from({ length: 11 }, (_, index) => "/owned/file-" + index + ".log");
     const unusual = ["/owned/parent/../target", "/owned/dir/with `tick`\nname", "relative path.log", "/owned/\ud800", ...ordinary];
     const ids = [
@@ -491,9 +355,7 @@ test("Canonical notify and followup share exact reference coverage without chang
       appendRunTraceEvent(stateDir, { attention: "followup", kind: "checkpoint.question", summary: "Question", level: "info",
         data: { artifacts: Object.fromEntries([...unusual, unusual[0], ""].map((path, index) => [String(index), path])) } }).id,
     ];
-    const seen = new Map<string, Set<string>>(); const previous = new Map<string, number>();
-    const snapshot = summarizeRuns(root, "session-a");
-    const events = detectRunAttentionEvents(previous, snapshot, seen);
+    const events = attention.ordinary();
     assert.deepEqual(events.map(event => event.id), ids);
     const notifications: Array<{ text: string; level: string }> = [];
     const followups: Array<{ content: string; customType: string; display: boolean; details: unknown }> = [];
@@ -515,22 +377,41 @@ test("Canonical notify and followup share exact reference coverage without chang
     const committedText = followups[0].content;
     events[1].data = { run_files: ["/changed/later"] };
     assert.equal(followups[0].content, committedText);
-    assert.deepEqual(detectRunAttentionEvents(previous, snapshot, seen), []);
+    assert.deepEqual(attention.ordinary(), []);
+
+    const malformed = "prefix\ud800tail";
+    const bad = (["notify", "followup"] as const).map(attention => appendRunTraceEvent(stateDir, {
+      attention, kind: "checkpoint.note", summary: malformed, data: { run_files: [ordinary[0]] },
+    }));
+    const journal = await readFile(join(stateDir, "trace.jsonl"));
+    const selected = attention.ordinary();
+    assert.deepEqual(selected.map(event => [event.id, event.summary]), bad.map(event => [event.id, malformed]));
+    deliverRunAttentionNotifications(selected, { notify: (text, level) => notifications.push({ text, level }), sendFollowUp: message => followups.push(message) });
+    assert.equal(notifications.length, 4);
+    assert.equal(followups.length, 2);
+    for (const { text } of notifications.slice(2)) {
+      assert.doesNotMatch(text, /prefix|tail|\\ud800|\ufffd/u);
+      assert.deepEqual(attentionView(text), { metadata: { run: "attention", checkpoint: "[unavailable]",
+        checkpoint_reason: "malformed_selected_text", run_files: { shown: 1, omitted: 0, total: 1, paths: [ordinary[0]] } } });
+    }
+    assert.equal(followups[1].content, notifications[3].text);
+    assert.equal(followups[1].display, false);
+    assert.equal(followups[1].details, selected[1]);
+    assert.deepEqual(attention.ordinary(), []);
+    assert.deepEqual(await readFile(join(stateDir, "trace.jsonl")), journal);
   } finally { await rm(root, { force: true, recursive: true }); }
 });
 
 test("Run observability detects script-authored Trace attention", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-"));
   try {
-    await writeRun(root, "music", "running", [], 0, "session-a");
+    const attention = await flatAttention(root);
+    const stateDir = await writeRun(root, "music", "running");
     await writeFile(
-      join(root, "music", "trace.jsonl"),
-      `${JSON.stringify({ id: "trace-1", kind: "player.track", summary: "Now playing: track.flac", attention: "followup", level: "info", data: { index: 3, question: "Continue playback?", artifacts: { report: join(root, "music", "report.md") }, run_files: [join(root, "music", "stdout.log")] }, ts: "2026-01-01T00:00:00.000Z" })}\n`,
+      join(stateDir, "trace.jsonl"),
+      `${JSON.stringify({ id: "trace-1", kind: "player.track", summary: "Now playing: track.flac", attention: "followup", level: "info", data: { index: 3, question: "Continue playback?", artifacts: { report: join(stateDir, "report.md") }, run_files: [join(stateDir, "stdout.txt")] }, ts: "2026-01-01T00:00:00.000Z" })}\n`,
     );
-    const summary = summarizeRuns(root, "session-a");
-    const previous = new Map<string, number>();
-    const seen = new Map<string, Set<string>>();
-    const events = detectRunAttentionEvents(previous, summary, seen);
+    const events = attention.ordinary();
     assert.equal(events.length, 1);
     assert.equal(events[0].kind, "player.track");
     assert.equal(events[0].summary, "Now playing: track.flac");
@@ -538,22 +419,17 @@ test("Run observability detects script-authored Trace attention", async () => {
     assert.equal(events[0].metadata, undefined);
     assert.deepEqual(attentionView(formatRunAttentionMessage(events[0])), { metadata: {
       run: "music", checkpoint: "Now playing: track.flac",
-      artifacts: { shown: 1, omitted: 0, total: 1, paths: [join(root, "music", "report.md")] },
-      run_files: { shown: 1, omitted: 0, total: 1, paths: [join(root, "music", "stdout.log")] },
+      artifacts: { shown: 1, omitted: 0, total: 1, paths: [join(stateDir, "report.md")] },
+      run_files: { shown: 1, omitted: 0, total: 1, paths: [join(stateDir, "stdout.txt")] },
     } });
-    assert.equal(getRunAttentionNotificationType(events[0]), "info");
-    assert.equal(shouldNotifyRunAttentionEvent(events[0]), true);
-    assert.equal(shouldSendRunAttentionFollowUp(events[0]), true);
-    const delivered: Array<{ customType: string }> = [];
+    const levels: string[] = [], delivered: string[] = [];
     deliverRunAttentionNotifications(events, {
-      notify: () => {},
-      sendFollowUp: (message) => delivered.push(message),
+      notify: (_text, level) => levels.push(level),
+      sendFollowUp: (message) => delivered.push(message.customType),
     });
-    assert.deepEqual(
-      delivered.map((message) => message.customType),
-      ["pi-actors-run-trace"],
-    );
-    assert.deepEqual(detectRunAttentionEvents(previous, summary, seen), []);
+    assert.deepEqual(levels, ["info"]);
+    assert.deepEqual(delivered, ["pi-actors-run-trace"]);
+    assert.deepEqual(attention.ordinary(), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -561,37 +437,17 @@ test("Run observability detects script-authored Trace attention", async () => {
 
 test("Run observability keeps canonical attention exactly-once across replacement", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-replace-"));
-  const stateDir = join(root, "music");
   try {
-    await writeRun(root, "music", "running", [], 0, "session-a");
-    const first = appendRunTraceEvent(stateDir, {
-      attention: "notify",
-      kind: "player.first",
-    });
-    const summary = summarizeRuns(root, "session-a");
-    const legacy = new Map<string, number>();
-    const seen = new Map<string, Set<string>>();
-    assert.deepEqual(
-      detectRunAttentionEvents(legacy, summary, seen).map(({ id }) => id),
-      [first.id],
-    );
-    assert.deepEqual(detectRunAttentionEvents(legacy, summary, seen), []);
-    const second = {
-      id: "replacement-second",
-      kind: "player.second",
-      ts: "2026-01-01T00:00:01.000Z",
-      attention: "followup",
-    };
-    await writeFile(
-      join(stateDir, "trace.jsonl"),
-      `${JSON.stringify(second)}\n`,
-    );
-    assert.deepEqual(
-      detectRunAttentionEvents(legacy, summary, seen).map(({ id }) => id),
-      [second.id],
-    );
-    assert.equal(seen.get(stateDir)?.has(first.id), false);
-    assert.deepEqual(detectRunAttentionEvents(legacy, summary, seen), []);
+    const attention = await flatAttention(root);
+    const stateDir = await writeRun(root, "music", "running");
+    const first = appendRunTraceEvent(stateDir, { attention: "notify", kind: "player.first" });
+    assert.deepEqual(attention.ordinary().map(({ id }) => id), [first.id]);
+    assert.deepEqual(attention.ordinary(), []);
+    const second = { id: "replacement-second", kind: "player.second", ts: "2026-01-01T00:00:01.000Z", attention: "followup" };
+    await writeFile(join(stateDir, "trace.jsonl"), `${JSON.stringify(second)}\n`);
+    assert.deepEqual(attention.ordinary().map(({ id }) => id), [second.id]);
+    assert.equal(attention.state.seen.get(stateDir)?.ids.has(first.id), false);
+    assert.deepEqual(attention.ordinary(), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -599,9 +455,9 @@ test("Run observability keeps canonical attention exactly-once across replacemen
 
 test("Run observability delivers multiple unseen retained attention in physical order", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-multiple-"));
-  const stateDir = join(root, "music");
   try {
-    await writeRun(root, "music", "running", [], 0, "session-a");
+    const attention = await flatAttention(root);
+    const stateDir = await writeRun(root, "music", "running");
     await writeFile(
       join(stateDir, "trace.jsonl"),
       [
@@ -610,11 +466,7 @@ test("Run observability delivers multiple unseen retained attention in physical 
         { id: "second", kind: "player.second", ts: "2026-01-01T00:00:01.000Z", attention: "followup" },
       ].map((value) => JSON.stringify(value)).join("\n") + "\n",
     );
-    const events = detectRunAttentionEvents(
-      new Map(),
-      summarizeRuns(root, "session-a"),
-      new Map(),
-    );
+    const events = attention.ordinary();
     assert.deepEqual(events.map(({ id }) => id), ["first", "second"]);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -623,26 +475,14 @@ test("Run observability delivers multiple unseen retained attention in physical 
 
 test("Run observability primes retained attention without startup replay", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-prime-"));
-  const stateDir = join(root, "music");
   try {
-    await writeRun(root, "music", "running", [], 0, "session-a");
-    const historical = appendRunTraceEvent(stateDir, {
-      attention: "followup",
-      kind: "player.historical",
-    });
-    const state = createRunUiObservationState();
-    primeRunAttentionState(state, "session-a", root);
-    assert.deepEqual(readRunUiSnapshot(state, "session-a", { stateRoot: root }).attentionEvents, []);
-    const current = appendRunTraceEvent(stateDir, {
-      attention: "notify",
-      kind: "player.current",
-    });
-    assert.deepEqual(
-      readRunUiSnapshot(state, "session-a", { stateRoot: root })
-        .attentionEvents.map(({ id }) => id),
-      [current.id],
-    );
-    assert.deepEqual(state.attentionEventIds.get(stateDir), new Set([historical.id, current.id]));
+    const stateDir = await writeRun(root, "music", "running");
+    const historical = appendRunTraceEvent(stateDir, { attention: "followup", kind: "player.historical" });
+    const attention = await flatAttention(root);
+    assert.deepEqual(attention.ordinary(), []);
+    const current = appendRunTraceEvent(stateDir, { attention: "notify", kind: "player.current" });
+    assert.deepEqual(attention.ordinary().map(({ id }) => id), [current.id]);
+    assert.deepEqual(attention.state.seen.get(stateDir)?.ids, new Set([historical.id, current.id]));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -650,11 +490,9 @@ test("Run observability primes retained attention without startup replay", async
 
 test("Run observability delivers retained attention once across repeated compaction", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-compaction-"));
-  const stateDir = join(root, "music");
   try {
-    await writeRun(root, "music", "running", [], 0, "session-a");
-    const state = createRunUiObservationState();
-    primeRunAttentionState(state, "session-a", root);
+    const stateDir = await writeRun(root, "music", "running");
+    const observer = await flatAttention(root);
     const delivered: string[] = [];
     for (let cycle = 0; cycle < 2; cycle += 1) {
       for (let index = 0; index < Limits.TRACE_JOURNAL_MAX_EVENTS - 2; index += 1)
@@ -662,103 +500,73 @@ test("Run observability delivers retained attention once across repeated compact
       const attention = appendRunTraceEvent(stateDir, {
         attention: cycle ? "followup" : "notify", kind: `player.cycle_${cycle}`,
       });
-      const first = readRunUiSnapshot(state, "session-a", { stateRoot: root });
-      delivered.push(...first.attentionEvents.map(({ id }) => id));
-      assert.equal(first.attentionEvents.filter(({ id }) => id === attention.id).length, 1);
+      const first = observer.ordinary();
+      delivered.push(...first.map(({ id }) => id));
+      assert.equal(first.filter(({ id }) => id === attention.id).length, 1);
       appendRunTraceEvent(stateDir, { kind: "player.compact", data: { cycle } });
-      assert.deepEqual(readRunUiSnapshot(state, "session-a", { stateRoot: root }).attentionEvents, []);
-      assert.ok((state.attentionEventIds.get(stateDir)?.size ?? 0) <= 1);
+      assert.deepEqual(observer.ordinary(), []);
+      assert.ok((observer.state.seen.get(stateDir)?.ids.size ?? 0) <= 1);
     }
     const finalAttention = appendRunTraceEvent(stateDir, {
       attention: "notify", kind: "player.final",
     });
-    delivered.push(...readRunUiSnapshot(state, "session-a", { stateRoot: root })
-      .attentionEvents.map(({ id }) => id));
+    delivered.push(...observer.ordinary().map(({ id }) => id));
     assert.equal(new Set(delivered).size, 3);
     assert.equal(delivered.at(-1), finalAttention.id);
-    assert.deepEqual(readRunUiSnapshot(state, "session-a", { stateRoot: root }).attentionEvents, []);
+    assert.deepEqual(observer.ordinary(), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("Legacy body clipping discloses unknown privacy-safe counts without exposing raw tail lengths", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-legacy-body-"));
+test("Run observability never opens an outbox sidecar or replays it when canonical Trace is absent", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-outbox-inert-"));
   try {
-    await writeRun(root, "legacy", "running", [], 0, "session-a");
-    const stateDir = join(root, "legacy");
-    await assert.rejects(readFile(join(stateDir, "trace.jsonl")), { code: "ENOENT" });
-    const cases = [
-      { body: "🌍".repeat(250), expected: "🌍".repeat(250), extra: {} },
-      ...[4, 4000].map(length => ({ body: "a".repeat(499) + "🌍" + "H".repeat(length),
-        expected: "a".repeat(499) + "…", extra: { body_omission: "[omitted: unknown]" } })),
-      { body: "q".repeat(499) + "\ud800tail", expected: undefined, extra: { body: "unavailable", body_reason: "malformed_legacy_preview", body_omission: "[omitted: unknown]" } },
-      { body: { note: "short" }, expected: '{"note":"short"}', extra: {} },
-    ];
-    await writeFile(join(stateDir, "outbox.jsonl"), cases.map((value, index) => JSON.stringify({
-      id: "legacy-" + index, event: "checkpoint.legacy", summary: "Legacy checkpoint",
-      delivery: "followup", body: value.body, metadata: { redacted: true },
-    })).join("\n") + "\n");
-    const events = detectRunAttentionEvents(new Map(), summarizeRuns(root, "session-a"));
-    assert.equal(events.length, cases.length);
-    for (const [index, event] of events.entries()) {
-      const rendered = formatRunAttentionMessage(event);
-      const view = attentionView(rendered);
-      assert.equal(view.body, cases[index].expected);
-      assert.deepEqual(view.metadata, { run: "legacy", checkpoint: "Legacy checkpoint", ...cases[index].extra,
-        body_basis: "Legacy record; original completeness/privacy unproven.", body_upstream: "[omitted: unknown]" });
-      assert.equal(Buffer.from(rendered).toString("utf8"), rendered);
-      assert.equal(formatRunSteerMessage({ ...event, attention: "steer" }), rendered);
-    }
-    assert.equal(formatRunAttentionMessage(events[1]), formatRunAttentionMessage(events[2]));
-    await assert.rejects(readFile(join(stateDir, "trace.jsonl")), { code: "ENOENT" });
-  } finally { await rm(root, { force: true, recursive: true }); }
+    const attention = await flatAttention(root);
+    const stateDir = await writeRun(root, "music", "running");
+    const file = join(stateDir, "outbox.jsonl");
+    const bytes = '{"id":"event-1","event":"player.track","summary":"Now playing","delivery":"followup"}\n';
+    await writeFile(file, bytes);
+    const read = fs.readFileSync, open = fs.openSync;
+    const accesses: string[] = [];
+    const readMock = t.mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+      if (path === file) accesses.push("readFileSync");
+      return Reflect.apply(read, fs, [path, ...args]);
+    });
+    const openMock = t.mock.method(fs, "openSync", (path: fs.PathLike, ...args: unknown[]) => {
+      if (path === file) accesses.push("openSync");
+      return Reflect.apply(open, fs, [path, ...args]);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(attention.ordinary(), []);
+      const event = appendRunTraceEvent(stateDir, { kind: "player.track", attention: "followup" });
+      assert.deepEqual(attention.ordinary().map(({ id }) => id), [event.id]);
+      assert.deepEqual(attention.ordinary(), []);
+    } finally { readMock.mock.restore(); openMock.mock.restore(); syncBuiltinESMExports(); }
+    assert.deepEqual(accesses, []);
+    assert.equal(await readFile(file, "utf8"), bytes);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("Run observability suppresses duplicate legacy attention after line counter reset", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-dedupe-"));
+test("Run observability skips malformed canonical Trace lines without losing admitted attention", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-corrupt-trace-"));
   try {
-    await writeRun(root, "music", "running", [], 0, "session-a");
-    await writeFile(
-      join(root, "music", "outbox.jsonl"),
-      `${JSON.stringify({ id: "event-1", event: "player.track", summary: "Now playing", delivery: "followup" })}\n`,
-    );
-    const summary = summarizeRuns(root, "session-a");
-    const previous = new Map<string, number>();
-    const seen = new Map<string, Set<string>>();
-    assert.equal(detectRunAttentionEvents(previous, summary, seen).length, 1);
-    previous.clear();
-    assert.equal(detectRunAttentionEvents(previous, summary, seen).length, 0);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Run observability skips malformed legacy attention records", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-corrupt-outbox-"));
-  try {
-    await writeRun(root, "music", "running", [], 0, "session-a");
-    await writeFile(
-      join(root, "music", "outbox.jsonl"),
-      `{bad json\n${JSON.stringify({ id: "event-1", event: "player.track", summary: "Now playing", delivery: "followup" })}\n`,
-    );
-    const summary = summarizeRuns(root, "session-a");
-    const previous = new Map<string, number>();
-    const events = detectRunAttentionEvents(previous, summary);
-    assert.equal(events.length, 1);
-    assert.equal(events[0].id, "event-1");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+    const attention = await flatAttention(root);
+    const stateDir = await writeRun(root, "music", "running");
+    const trace = join(stateDir, "trace.jsonl");
+    const valid = appendRunTraceEvent(stateDir, { kind: "player.track", attention: "followup" });
+    // Controlled malformed evidence; do not exercise the canonical writer with an invalid event.
+    await writeFile(trace, "{bad json\n" + await readFile(trace, "utf8"));
+    assert.deepEqual(attention.ordinary().map(({ id }) => id), [valid.id]);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("Run observability bounds seen attention ids to the retained canonical set", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-bounded-seen-"));
-  const stateDir = join(root, "music");
   try {
-    await writeRun(root, "music", "running", [], 0, "session-a");
-    const legacy = new Map<string, number>();
-    const seen = new Map<string, Set<string>>();
+    const attention = await flatAttention(root);
+    const stateDir = await writeRun(root, "music", "running");
     for (let index = 0; index < 20; index += 1) {
       const record = {
         id: `event-${index}`,
@@ -767,15 +575,8 @@ test("Run observability bounds seen attention ids to the retained canonical set"
         attention: "notify",
       };
       await writeFile(join(stateDir, "trace.jsonl"), `${JSON.stringify(record)}\n`);
-      assert.equal(
-        detectRunAttentionEvents(
-          legacy,
-          summarizeRuns(root, "session-a"),
-          seen,
-        ).length,
-        1,
-      );
-      assert.deepEqual(seen.get(stateDir), new Set([record.id]));
+      assert.equal(attention.ordinary().length, 1);
+      assert.deepEqual(attention.state.seen.get(stateDir)?.ids, new Set([record.id]));
     }
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -809,23 +610,15 @@ test("Run observability detects terminal transitions", () => {
       to: "done",
     },
   ]);
-  assert.equal(
-    formatRunTransitionMessage(transitions[0]),
-    "Run: `review`\nStatus: `done`\nBase: `artifacts`\nArtifacts: `report.md`",
-  );
+  assert.equal(hasRunCompletionBatchMembers(transitions), false, "Detected status alone does not identify a packet member");
   assert.equal(previous.get("review"), "done");
 });
 
 test("Run observability projects sorted exact completion generations", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-completion-members-"));
-  const stateDir = join(root, "review");
   try {
-    await writeRun(root, "review", "done", [], 0, "session-a");
-    await writeFile(
-      join(stateDir, "result.json"),
-      JSON.stringify({ code: 0, completed_at: "2026-01-01T00:00:08.000Z" }),
-    );
-    const summary = summarizeRuns(root, "session-a");
+    const stateDir = await writeRun(root, "review", "done");
+    const { summary } = flatSnapshot(root);
     assert.equal(summary.runs[0]?.runInstanceId, "generation-review");
     const members = collectRunCompletionBatchMembers(
       detectRunTransitions(new Map([[stateDir, "running" as const]]), summary),
@@ -876,82 +669,12 @@ test("Run observability projects sorted exact completion generations", async () 
   }
 });
 
-test("Run completion delivery waits for the terminal root and retains tree lineage", () => {
-  const rootRun = {
-    run: "root",
-    runInstanceId: "generation-root",
-    stateDir: "/runs/root",
-    status: "running" as const,
-  };
-  const childTransition = {
-    deliveryParent: {
-      run: "root",
-      run_instance_id: "generation-root",
-      state_dir: "/runs/root",
-    },
-    from: "running" as const,
-    run: "child",
-    runInstanceId: "generation-child",
-    stateDir: "/runs/child",
-    terminalAt: "2026-01-01T00:00:01.000Z",
-    to: "done" as const,
-  };
-  assert.deepEqual(
-    collectRunCompletionBatchMembers([childTransition], [rootRun]),
-    [],
-  );
-  const terminalRoot = { ...rootRun, status: "done" as const };
-  const runningSibling = {
-    deliveryParent: childTransition.deliveryParent,
-    run: "sibling",
-    runInstanceId: "generation-sibling",
-    stateDir: "/runs/sibling",
-    status: "running" as const,
-  };
-  const rootTransition = {
-    from: "running" as const,
-    run: "root",
-    runInstanceId: "generation-root",
-    stateDir: "/runs/root",
-    terminalAt: "2026-01-01T00:00:02.000Z",
-    to: "done" as const,
-  };
-  assert.deepEqual(
-    collectRunCompletionBatchMembers(
-      [childTransition, rootTransition],
-      [terminalRoot, runningSibling],
-    ),
-    [],
-  );
-  assert.deepEqual(
-    collectRunCompletionBatchMembers(
-      [childTransition, rootTransition],
-      [terminalRoot, {
-        deliveryParent: childTransition.deliveryParent,
-        run: "child",
-        runInstanceId: "generation-child",
-        stateDir: "/runs/child",
-        status: "done",
-      }],
-    ).map((member) => ({
-      parent: member.parent_run,
-      run: member.run,
-    })),
-    [
-      { parent: undefined, run: "root" },
-      { parent: "root", run: "child" },
-    ],
-  );
-});
-
 test("Terminal reconciliation is independent of retained Trace history", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-terminal-trace-"));
-  const stateDir = join(root, "review");
   try {
-    await writeRun(root, "review", "done", [], 0, "session-a");
+    const stateDir = await writeRun(root, "review", "done");
     await writeFile(join(stateDir, "trace.jsonl"), "{compacted away}\n");
-    const transitions = detectRunTransitions(new Map([[stateDir, "running" as const]]),
-      summarizeRuns(root, "session-a"));
+    const { transitions } = flatSnapshot(root);
     assert.equal(transitions.length, 1);
     assert.equal(transitions[0]?.to, "done");
   } finally {
@@ -959,145 +682,52 @@ test("Terminal reconciliation is independent of retained Trace history", async (
   }
 });
 
-test("Run observability bounds terminal artifact references", () => {
-  const message = formatRunTransitionMessage({
-    artifacts: {
-      one: "/reports/one.md",
-      two: "/reports/two.md",
-      three: "/reports/three.md",
-      four: "/reports/four.md",
-      five: "/reports/five.md",
-    },
-    from: "running",
-    run: "review",
-    to: "done",
-  });
-  assert.match(
-    message,
-    /Base: `\/reports`\nArtifacts: `one\.md`, `two\.md`, `three\.md`, `four\.md` \(\+1 more\)/,
-  );
-  assert.doesNotMatch(message, /five\.md/);
+const completionIdentity = { stateDir: join(tmpdir(), "fixture-review"), runInstanceId: "review-generation", terminalAt: "2026-01-01T00:00:00.000Z" };
+
+test("Run observability bounds terminal artifact references and counts the rest", () => {
+  const paths = Object.fromEntries(Array.from({ length: 19 }, (_, index) => [`report-${index}`, `/reports/${index}.md`]));
+  const [member] = collectRunCompletionBatchMembers([{ ...completionIdentity, from: "running", run: "review", to: "done", artifacts: paths }]);
+  assert.deepEqual(member.artifacts, Object.fromEntries(Object.entries(paths).slice(0, 16)));
+  assert.equal(member.artifacts_omitted, 3);
 });
 
-test("Legacy completion admission cannot recover upstream counts or privacy from tracked excerpt format", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-legacy-completion-basis-"));
-  // Data-only legacy snapshots, not real runners/native closure or admitted privacy projections.
-  try {
-    for (const kind of ["ascii", "utf8"] as const) {
-      const run = kind === "ascii" ? "legacy" : "review";
-      await writeRun(root, run, "done", [], 0, "legacy-owner");
-      const stateDir = join(root, run), path = join(stateDir, "stdout.log");
-      const prefix = kind === "ascii" ? "FIXTURE_PRIVATE_PREFIX=" + "a".repeat(9000) : "界".repeat(3000);
-      const observed = [];
-      for (const tailLength of [4, 4000]) {
-        await writeFile(path, prefix + "T".repeat(tailLength));
-        const snapshot = summarizeRuns(root, "legacy-owner");
-        const transition = detectRunTransitions(new Map([[stateDir, "running" as const]]), snapshot).find(item => item.run === run)!;
-        assert.ok(transition); assert.equal(transition.semanticResult?.synthesized, true);
-        assert.equal(transition.semanticResult?.summary, "Run completed.");
-        const members = collectRunCompletionBatchMembers([transition], snapshot.runs);
-        assert.equal(members.length, 1); assert.equal(members[0].summary, "Run completed.");
-        assert.equal(Object.hasOwn(members[0], "chars_omitted"), false); assert.equal(Object.hasOwn(members[0], "privacy_context"), false);
-        observed.push(members[0]);
-      }
-      assert.deepEqual(observed[0], observed[1], "Different original tail lengths collapse before packet admission");
-      const body = observed[0].output!; assert.ok(body);
-      if (kind === "ascii") {
-        assert.equal(body.length, 4000); assert.ok(body.endsWith("…")); assert.ok(body.startsWith("FIXTURE_PRIVATE_PREFIX="));
-        // An authored literal ellipsis is observationally identical; its presence is not a loss/length flag.
-        await writeFile(path, body);
-        const snapshot = summarizeRuns(root, "legacy-owner");
-        const transition = detectRunTransitions(new Map([[stateDir, "running" as const]]), snapshot).find(item => item.run === run)!;
-        assert.deepEqual(collectRunCompletionBatchMembers([transition], snapshot.runs)[0], observed[0]);
-      } else {
-        assert.equal(body, "界".repeat(2730) + "\uFFFD", "Existing8192byte decode may end mid-codepoint before4000UTF16 clipping");
-        assert.ok(body.length < 4000); assert.equal(body.endsWith("…"), false);
-      }
-      const packet = admitRunCompletionBatch({ members: [observed[0]], ownerId: "packet-" + kind, tempDir: root });
-      assert.equal(packet.presentation_format, "ax_records"); assert.equal(packet.excerpt_format, undefined);
-      const rendered = formatRunCompletionBatchMessage(packet);
-      assert.ok(rendered.includes(body)); assert.equal(rendered.includes("characters omitted"), false, "Tracked primary/diagnostic version does not claim legacy coverage");
-      assert.equal(packet.members[0].output, body);
-      await rm(path); // Captured render/phase reload has no permission or need to reread this source.
-      for (const phase of [markRunCompletionBatchQueued, markRunCompletionBatchPresented]) {
-        phase({ batchId: packet.batch_id, ownerId: "packet-" + kind, tempDir: root });
-        const saved = readRunDeliveryJournal(root, "packet-" + kind).completion_batch!;
-        assert.equal(formatRunCompletionBatchMessage(saved), rendered); assert.equal(saved.members[0].output, body);
-      }
-    }
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
-
-test("Successful reviews project bounded semantic output without transport metadata", async () => {
+test("Successful reviews never promote runner stdout and keep transport metadata out of members", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-semantic-review-"));
-  const stateDir = join(root, "review");
   try {
-    await writeRun(root, "review", "done", [], 0, "session-a");
-    const meta = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
-    await writeFile(
-      join(stateDir, "run.json"),
-      JSON.stringify({
-        ...meta,
-        launch_correlation: {
-          correlation_id: "task-42",
-          tool_call_id: "call-17",
-        },
-        transport_context: {
-          transport: "telegram",
-          chat_id: 123456,
-          thread_id: 77,
-        },
-      }),
-    );
-    await writeFile(
-      join(stateDir, "stdout.log"),
-      `ACTOR_REVIEW_RESULT\nStatus: complete\nFinding: ${"x".repeat(6_000)}\n`,
-    );
-    const previous = new Map([[stateDir, "running" as const]]);
-    const [transition] = detectRunTransitions(
-      previous,
-      summarizeRuns(root, "session-a"),
-    );
+    const stateDir = await writeRun(root, "review", "done", flatOwner, {
+      launch_correlation: { correlation_id: "task-42", tool_call_id: "call-17" },
+      transport_context: { transport: "telegram", chat_id: 123456, thread_id: 77 },
+    });
+    await writeFile(join(stateDir, "stdout.txt"), `ACTOR_REVIEW_RESULT\nStatus: complete\nFinding: ${"x".repeat(6_000)}\n`);
+    const { transitions: [transition] } = flatSnapshot(root);
+    assert.ok(transition);
     assert.equal(transition.semanticResult?.type, "run.done");
     assert.equal(transition.semanticResult?.synthesized, true);
     assert.equal(transition.semanticResult?.correlationId, "task-42");
-    assert.match(transition.semanticResult?.body ?? "", /^Status: complete/);
-    assert.equal((transition.semanticResult?.body?.length ?? 0) <= 4_000, true);
+    assert.equal(transition.semanticResult?.body, undefined);
     const [member] = collectRunCompletionBatchMembers([transition]);
     assert.equal(member.summary, "Run completed.");
-    assert.match(member.output ?? "", /^Status: complete\nFinding: x+/);
-    assert.equal((member.output?.length ?? 0) <= 4_000, true);
-    assert.doesNotMatch(JSON.stringify(member), /chat_id|thread_id|task-42|call-17/);
-    assert.equal(transition.semanticResult?.correlationId, "task-42");
-    assert.match(transition.semanticResult?.body ?? "", /^Status: complete/);
-    assert.deepEqual(transition.semanticResult?.metadata.transport_context, {
-      transport: "telegram",
-      chat_id: 123456,
-      thread_id: 77,
-    });
+    assert.equal(member.output, undefined);
+    assert.doesNotMatch(JSON.stringify(member), /chat_id|thread_id|task-42|call-17|Status: complete/);
+    assert.deepEqual(transition.semanticResult?.metadata.transport_context, { transport: "telegram", chat_id: 123456, thread_id: 77 });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("Failed runs retain terminal errors outside follow-up context", async () => {
+test("Failed runs keep recorded terminal errors separate from the completion summary", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-semantic-failed-"));
-  const stateDir = join(root, "review");
   try {
-    await writeRun(root, "review", "failed", [], 0, "session-a");
-    await writeFile(
-      join(stateDir, "result.json"),
-      JSON.stringify({ code: 65, error: "accepted review output missing" }),
-    );
-    const [transition] = detectRunTransitions(
-      new Map([[stateDir, "running" as const]]),
-      summarizeRuns(root, "session-a"),
-    );
+    const stateDir = await writeRun(root, "review", "failed");
+    await writeFile(join(stateDir, "result.json"), JSON.stringify({ code: 65, error: "accepted review output missing",
+      completedAt: "2026-01-01T00:00:08.000Z", terminal_acceptance: "natural", run_instance_id: "generation-review" }));
+    const { transitions: [transition] } = flatSnapshot(root);
+    assert.ok(transition);
     assert.equal(transition.semanticResult?.type, "run.failed");
     assert.equal(transition.semanticResult?.body, "accepted review output missing");
-    const content = formatRunTransitionMessage(transition);
-    assert.match(content, /Run: `review`\nStatus: `failed`/);
-    assert.doesNotMatch(content, /accepted review output missing/);
+    const [member] = collectRunCompletionBatchMembers([transition]);
+    assert.deepEqual([member.run, member.status, member.summary, member.output],
+      ["review", "failed", "Run failed.", "accepted review output missing"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1124,8 +754,9 @@ test("Silent background runs emit no terminal transition", () => {
   assert.equal(previous.get("draft-sleep"), "done");
 });
 
-test("Run observability keeps model policy out of terminal follow-up context", () => {
-  const message = formatRunTransitionMessage({
+test("Run observability keeps model policy out of terminal completion members", () => {
+  const [member] = collectRunCompletionBatchMembers([{
+    ...completionIdentity,
     from: "running",
     modelPolicy: {
       model: { source: "inherited", value: "provider/model" },
@@ -1133,8 +764,9 @@ test("Run observability keeps model policy out of terminal follow-up context", (
     },
     run: "review",
     to: "done",
-  });
-  assert.doesNotMatch(message, /Policy:|provider\/model|high/);
+  }]);
+  assert.equal(member.run, "review");
+  assert.doesNotMatch(JSON.stringify({ ...member, state_dir: undefined }), /modelPolicy|model_policy|provider\/model|high/);
 });
 
 test("Run observability keys transitions by state directory", () => {
@@ -1173,56 +805,33 @@ test("Run observability keys transitions by state directory", () => {
 });
 
 test("Run observability suppresses terminal follow-up after handled stop messages", () => {
-  const transition = {
-    from: "running" as const,
-    run: "music",
-    terminalHandled: true,
-    to: "done" as const,
-  };
-  assert.equal(shouldNotifyRunTransition(transition), false);
+  const transition = { ...completionIdentity, from: "running" as const, run: "music", to: "done" as const };
+  assert.equal(hasRunCompletionBatchMembers([transition]), true);
+  assert.equal(hasRunCompletionBatchMembers([{ ...transition, terminalHandled: true }]), false);
 });
 
 test("Run observability replays explicit steer after startup until durable admission", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-steer-observe-"));
   try {
-    await writeRun(root, "review", "running", [], 0, "session-a");
-    const stateDir = join(root, "review");
-    appendRunTraceEvent(stateDir, {
-      attention: "steer",
-      kind: "checkpoint.blocked",
-      level: "warning",
-      summary: "Approval required",
+    const stateDir = await writeRun(root, "review", "running");
+    const appended = appendRunTraceEvent(stateDir, {
+      attention: "steer", kind: "checkpoint.blocked", level: "warning", summary: "Approval required",
     });
-    const state = createRunUiObservationState();
-    primeRunAttentionState(state, "session-a", root);
-    const first = readRunUiSnapshot(state, "session-a", { stateRoot: root });
-    assert.equal(first.attentionEvents.length, 1);
-    assert.equal(first.attentionEvents[0]?.attention, "steer");
-    assert.equal(first.attentionEvents[0]?.runInstanceId, "generation-review");
-    assert.equal(isRunSteerAttentionEvent(first.attentionEvents[0]!), true);
-    assert.deepEqual(
-      readRunUiSnapshot(state, "session-a", { stateRoot: root }).attentionEvents,
-      [],
-    );
-    retryRunAttentionEvent(state, first.attentionEvents[0]!);
-    assert.equal(
-      readRunUiSnapshot(state, "session-a", { stateRoot: root }).attentionEvents.length,
-      1,
-    );
+    const attention = await flatAttention(root);
+    assert.deepEqual(attention.ordinary(), [], "Urgent checkpoints are never ordinary hints");
+    const [first, ...rest] = attention.steers();
+    assert.ok(first); assert.deepEqual(rest, []);
+    assert.equal(first.attention, "steer");
+    assert.equal(first.runInstanceId, "generation-review");
+    assert.equal(isRunSteerAttentionEvent(first), true);
+    assert.deepEqual(attention.steers().map(({ id }) => id), [appended.id], "The owner journal, not seen memory, retires a steer");
     appendRunTraceEvent(stateDir, {
-      data: {
-        event_id: first.attentionEvents[0]!.id,
-        run_instance_id: "generation-review",
-        steer_id: "steer-a",
-      },
+      data: { event_id: appended.id, run_instance_id: "generation-review",
+        steer_id: getRunSteerDeliveryId({ stateDir, runInstanceId: "generation-review", eventId: appended.id }) },
       kind: "delivery.steer_presented",
     });
-    const recovered = createRunUiObservationState();
-    primeRunAttentionState(recovered, "session-a", root);
-    assert.deepEqual(
-      readRunUiSnapshot(recovered, "session-a", { stateRoot: root }).attentionEvents,
-      [],
-    );
+    assert.deepEqual(attention.steers(), []);
+    assert.deepEqual((await flatAttention(root)).steers(), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1231,18 +840,14 @@ test("Run observability replays explicit steer after startup until durable admis
 test("Run observability keeps command completion steer out of user projection", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-"));
   try {
-    await writeRun(root, "review", "running", [], 0, "session-a");
+    const attention = await flatAttention(root);
+    const stateDir = await writeRun(root, "review", "running");
     await writeFile(
-      join(root, "review", "trace.jsonl"),
-      `${JSON.stringify({ id: "command-done", kind: "command.done", summary: "Command pi completed with code 0", attention: "steer", level: "info", data: { artifacts: { report: join(root, "review", "report.md") }, run_files: [join(root, "review", "stdout.log")] }, ts: new Date().toISOString() })}\n`,
+      join(stateDir, "trace.jsonl"),
+      `${JSON.stringify({ id: "command-done", kind: "command.done", summary: "Command pi completed with code 0", attention: "steer", level: "info", data: { artifacts: { report: join(stateDir, "report.md") }, run_files: [join(stateDir, "stdout.txt")] }, ts: new Date().toISOString() })}\n`,
     );
-    assert.deepEqual(
-      detectRunAttentionEvents(
-        new Map<string, number>(),
-        summarizeRuns(root, "session-a"),
-      ),
-      [],
-    );
+    assert.deepEqual(attention.steers(), []);
+    assert.deepEqual(attention.ordinary(), []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1284,39 +889,32 @@ test("Periodic terminal reconciliation discovers without projecting", async () =
   const root = await mkdtemp(join(tmpdir(), "pi-actors-terminal-periodic-"));
   let loop: ReturnType<typeof createRunTerminalReconciliationLoop> | undefined;
   const degradedWatcher = createRunStateWatcher({
-    stateRoot: root,
-    onChange: () => assert.fail("watch callback should remain unused"),
-    watchPath: () => {
-      throw new Error("watch unavailable");
-    },
+    direct: { root, ownerId: flatOwner, isCurrent: () => true, onChange: () => assert.fail("watch callback should remain unused") },
+    watchPath: () => { throw new Error("watch unavailable"); },
   });
   try {
-    await writeRun(root, "review", "done", [], 0, "session-a");
-    await writeRun(root, "audit", "done", [], 0, "session-a");
-    await writeRun(root, "foreign", "done", [], 0, "session-b");
+    await writeRun(root, "review", "done");
+    await writeRun(root, "audit", "done");
+    await writeRun(root, "foreign", "done", "session-b");
     const state = createRunUiObservationState();
     let discovered: string[] = [];
     loop = createRunTerminalReconciliationLoop({
       intervalMs: 10,
       reconcile: () => {
-        const snapshot = readRunUiSnapshot(state, "session-a", { stateRoot: root });
-        discovered = snapshot.transitions.map((transition) => transition.run);
-        pruneRunUiObservationState(state, snapshot);
+        const selected = readDirectRunDeliverySnapshot(state, root, flatOwner, () => true);
+        assert.ok(selected);
+        discovered = selected.snapshot.transitions.map((transition) => transition.run);
+        pruneRunUiObservationState(state, selected.snapshot);
       },
       refreshWatcher: () => degradedWatcher.refresh(),
     });
     loop.start();
-    const deadline = Date.now() + 500;
+    const deadline = Date.now() + 2_000;
     while (Date.now() < deadline && discovered.length < 2) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.deepEqual(discovered.sort(), ["audit", "review"]);
-    assert.equal(
-      degradedWatcher
-        .getDiagnostics()
-        .some((diagnostic) => diagnostic.code === "attach_failed"),
-      true,
-    );
+    assert.equal(degradedWatcher.getDiagnostics().some((diagnostic) => diagnostic.code === "attach_failed"), true);
   } finally {
     loop?.close();
     degradedWatcher.close();
@@ -1327,22 +925,14 @@ test("Periodic terminal reconciliation discovers without projecting", async () =
 test("Periodic reconciliation recovers missed retained attention events", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-attention-reconcile-"));
   try {
-    await writeRun(root, "review", "running", [], 0, "session-a");
-    const state = createRunUiObservationState();
-    primeRunAttentionState(state, "session-a", root);
-    const event = appendRunTraceEvent(join(root, "review"), {
-      attention: "notify",
-      kind: "checkpoint.ready",
-    });
+    const stateDir = await writeRun(root, "review", "running");
+    const attention = await flatAttention(root);
+    const event = appendRunTraceEvent(stateDir, { attention: "notify", kind: "checkpoint.ready" });
     const notified: string[] = [];
-    const reconcileAttention = () => {
-      const snapshot = readRunUiSnapshot(state, "session-a", { stateRoot: root });
-      deliverRunAttentionNotifications(snapshot.attentionEvents, {
-        notify: (message) => { notified.push(message); },
-        sendFollowUp: () => {},
-      });
-      pruneRunUiObservationState(state, snapshot);
-    };
+    const reconcileAttention = () => deliverRunAttentionNotifications(attention.ordinary(), {
+      notify: (message) => { notified.push(message); },
+      sendFollowUp: () => {},
+    });
     reconcileAttention();
     assert.equal(notified.length, 1);
     assert.match(notified[0], new RegExp(event.kind));
@@ -1353,151 +943,161 @@ test("Periodic reconciliation recovers missed retained attention events", async 
   }
 });
 
-test("AX watcher diagnostics preserve literal paths, raw signatures, bounded identities and existing recovery meaning", () => {
-  const root = "/virtual/with```ticks\nroot", runDir = root + "/run", message = "## Attach\r\n\r\n- next: source text · kept";
+test("AX watcher diagnostics preserve literal paths, raw signatures, bounded identities and existing recovery meaning", async () => {
+  const base = await mkdtemp(join(tmpdir(), "pi-actors-watcher-diagnostics-"));
+  const root = process.platform === "win32" ? base : join(base, "with```ticks\nroot");
+  const message = "## Attach\r\n\r\n- next: source text · kept";
   class FakeWatcher extends EventEmitter { close(): void {} }
-  let attempts = 0, reads = 0, runWatcher: FakeWatcher | undefined;
-  const error = new Error(); Object.defineProperty(error, "message", { get: () => { reads++; return message; } });
-  const watcher = createRunStateWatcher({ exists: () => true, listDirectories: () => [runDir], onChange: () => {}, stateRoot: root,
-    watchPath: path => { if (path === root && ++attempts <= 2) throw error; const value = new FakeWatcher(); if (path === runDir) runWatcher = value; return value as FSWatcher; } });
   try {
-    watcher.refresh(); const [first] = watcher.getDiagnostics(); assert.ok(first);
-    assert.equal(first.message, noticeDocument({ watcher: "attach_failed", scope: "root", path: root,
-      diagnostic: message, recovery: "terminal reconciliation remains active and watcher rearm will retry" }));
-    assert.equal(first.path, root); assert.equal(first.code, "attach_failed"); assert.equal(first.scope, "root"); assert.equal(first.id, 1);
-    assert.equal(Number.isNaN(Date.parse(first.ts)), false); assert.equal(reads, 1);
-    watcher.refresh(); assert.equal(reads, 2); assert.deepEqual(watcher.getDiagnostics(), [first], "Same raw signature does not mint another id or timestamp");
-    watcher.refresh(); const rearmed = watcher.getDiagnostics().at(-1)!;
-    assert.equal(rearmed.id, 2); assert.equal(rearmed.code, "rearmed"); assert.ok(rearmed.message.endsWith('recovery: "terminal watch acceleration restored"'));
-    assert.equal(watcher.getDiagnostics()[0].message, first.message, "Captured diagnostic text is not regenerated on read");
-    for (let index = 0; index < 40; index++) { assert.ok(runWatcher); runWatcher.emit("error", new Error("fault-" + index)); watcher.refresh(); }
-    const suffix = watcher.getDiagnostics(); assert.equal(suffix.length, 32); assert.ok(suffix[0].id > 1);
-    assert.deepEqual(suffix.map(item => item.id), [...suffix.map(item => item.id)].sort((a, b) => a - b));
-    for (const item of suffix) { assert.equal(item.path, runDir); assert.equal(item.scope, "run"); assert.ok(item.message.includes("path: " + JSON.stringify(runDir))); }
-  } finally { watcher.close(); }
-  const primitive = createRunStateWatcher({ exists: () => true, listDirectories: () => [], onChange: () => {}, stateRoot: root,
-    watchPath: () => { throw Symbol("NOT_A_NEW_DIAGNOSTIC_SOURCE"); } });
-  try { primitive.refresh(); assert.doesNotMatch(primitive.getDiagnostics()[0].message, /diagnostic:|NOT_A_NEW_DIAGNOSTIC_SOURCE/); } finally { primitive.close(); }
-  for (const diagnostic of ["long · ".repeat(12000), "\ud800"]) {
-    let selectedReads = 0;
-    const error = new Error(); Object.defineProperty(error, "message", { get() { selectedReads++; return diagnostic; } });
-    const large = createRunStateWatcher({ exists: () => true, listDirectories: () => [], onChange: () => {}, stateRoot: root,
-      watchPath: () => { throw error; } });
+    await mkdir(root, { recursive: true });
+    const session = directRunSessionPaths(root, flatOwner)!.directory;
+    const runDir = await writeRun(root, "run-0", "running");
+    const direct = { root, ownerId: flatOwner, isCurrent: () => true, onChange: () => {} };
+    let attempts = 0, reads = 0, runWatcher: FakeWatcher | undefined;
+    const error = new Error(); Object.defineProperty(error, "message", { get: () => { reads++; return message; } });
+    const watcher = createRunStateWatcher({ direct, watchPath: path => {
+      if (path === session && ++attempts <= 2) throw error;
+      const value = new FakeWatcher(); if (path === runDir) runWatcher = value; return value as FSWatcher;
+    } });
     try {
-      large.refresh(); assert.equal(selectedReads, 1);
-      const notice = large.getDiagnostics()[0].message, doc = parseDocument(notice); assert.deepEqual(doc.errors, []);
-      const value = doc.toJS(); assert.equal(value.path, root);
-      if (diagnostic.isWellFormed()) {
-        assert.equal(value.diagnostic, diagnostic); assert.ok(Buffer.byteLength(notice) > 49152);
-      } else {
-        assert.equal(value.diagnostic, "[unavailable]"); assert.equal(value.diagnostic_omission.reason, "malformed_selected_text");
-      }
-    } finally { large.close(); }
-  }
-});
-
-test("Run-state watcher records degradation and bounded rearm diagnostics", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-watcher-diagnostics-"));
-  const stateDir = join(root, "review");
-  class FakeWatcher extends EventEmitter {
-    close(): void {}
-  }
-  let rootAttempts = 0;
-  let runWatcher: FakeWatcher | undefined;
-  const watcher = createRunStateWatcher({
-    stateRoot: root,
-    onChange: () => {},
-    watchPath: (path) => {
-      if (path === root && rootAttempts++ === 0)
-        throw new Error("root attach failed");
-      const next = new FakeWatcher();
-      if (path === stateDir) runWatcher = next;
-      return next as FSWatcher;
-    },
-  });
-  try {
-    await mkdir(stateDir, { recursive: true });
-    watcher.refresh();
-    watcher.refresh();
-    assert.ok(runWatcher);
-    const initialDiagnostics = watcher.getDiagnostics();
-    assert.equal(
-      initialDiagnostics.some(
-        (item) => item.scope === "root" && item.code === "attach_failed",
-      ),
-      true,
-    );
-    assert.equal(
-      initialDiagnostics.some(
-        (item) => item.scope === "root" && item.code === "rearmed",
-      ),
-      true,
-    );
-    for (let index = 0; index < 20; index += 1) {
-      runWatcher?.emit("error", new Error(`watch failed ${index}`));
-      watcher.refresh();
+      watcher.refresh(); const [first] = watcher.getDiagnostics(); assert.ok(first);
+      assert.equal(first.message, noticeDocument({ watcher: "attach_failed", scope: "root", path: session,
+        diagnostic: message, recovery: "terminal reconciliation remains active and watcher rearm will retry" }));
+      assert.equal(first.path, session); assert.equal(first.code, "attach_failed"); assert.equal(first.scope, "root"); assert.equal(first.id, 1);
+      assert.equal(Number.isNaN(Date.parse(first.ts)), false); assert.equal(reads, 1);
+      watcher.refresh(); assert.equal(reads, 2); assert.deepEqual(watcher.getDiagnostics(), [first], "Same raw signature does not mint another id or timestamp");
+      watcher.refresh(); const rearmed = watcher.getDiagnostics().at(-1)!;
+      assert.equal(rearmed.id, 2); assert.equal(rearmed.code, "rearmed"); assert.ok(rearmed.message.endsWith('recovery: "terminal watch acceleration restored"'));
+      assert.equal(watcher.getDiagnostics()[0].message, first.message, "Captured diagnostic text is not regenerated on read");
+      for (let index = 0; index < 40; index++) { assert.ok(runWatcher); runWatcher.emit("error", new Error("fault-" + index)); watcher.refresh(); }
+      const suffix = watcher.getDiagnostics(); assert.equal(suffix.length, 32); assert.ok(suffix[0].id > 1);
+      assert.deepEqual(suffix.map(item => item.id), [...suffix.map(item => item.id)].sort((a, b) => a - b));
+      for (const item of suffix) { assert.equal(item.path, runDir); assert.equal(item.scope, "run"); assert.ok(item.message.includes("path: " + JSON.stringify(runDir))); }
+    } finally { watcher.close(); }
+    const primitive = createRunStateWatcher({ direct, watchPath: () => { throw Symbol("NOT_A_NEW_DIAGNOSTIC_SOURCE"); } });
+    try { primitive.refresh(); assert.doesNotMatch(primitive.getDiagnostics()[0].message, /diagnostic:|NOT_A_NEW_DIAGNOSTIC_SOURCE/); } finally { primitive.close(); }
+    for (const diagnostic of ["long · ".repeat(12000), "\ud800"]) {
+      let selectedReads = 0;
+      const error = new Error(); Object.defineProperty(error, "message", { get() { selectedReads++; return diagnostic; } });
+      const large = createRunStateWatcher({ direct, watchPath: path => {
+        if (path === session) throw error; return new FakeWatcher() as FSWatcher; } });
+      try {
+        large.refresh(); assert.equal(selectedReads, 1);
+        const notice = large.getDiagnostics()[0].message, doc = parseDocument(notice); assert.deepEqual(doc.errors, []);
+        const value = doc.toJS(); assert.equal(value.path, session);
+        if (diagnostic.isWellFormed()) {
+          assert.equal(value.diagnostic, diagnostic); assert.ok(Buffer.byteLength(notice) > 49152);
+        } else {
+          assert.equal(value.diagnostic, "[unavailable]"); assert.equal(value.diagnostic_omission.reason, "malformed_selected_text");
+        }
+      } finally { large.close(); }
     }
-    const diagnostics = watcher.getDiagnostics();
-    assert.equal(diagnostics.length <= 32, true);
-    assert.equal(diagnostics.some((item) => item.code === "removed"), true);
-    assert.equal(diagnostics.some((item) => item.code === "rearmed"), true);
-    assert.equal(
-      diagnostics.some((item) => item.message.includes("watch failed")),
-      true,
-    );
-  } finally {
-    watcher.close();
-    await rm(root, { recursive: true, force: true });
-  }
+  } finally { await rm(base, { recursive: true, force: true }); }
 });
 
-test("Run-state watcher observes Runs inside session namespaces, not the name ledger or retired containers", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-watcher-sessions-"));
-  class FakeWatcher extends EventEmitter { close(): void {} }
-  const watched = new Set<string>();
-  const session = join(root, "session-a"), run = join(session, "review-0"), later = join(session, "review-1");
-  const watcher = createRunStateWatcher({ stateRoot: root, onChange: () => {},
-    watchPath: (path) => { watched.add(path); return new FakeWatcher() as FSWatcher; } });
-  try {
-    await mkdir(run, { recursive: true }); await writeFile(join(run, "run.json"), "{}");
-    await mkdir(join(session, "archived", "old-0"), { recursive: true });
-    await mkdir(join(root, "names"), { recursive: true });
-    await mkdir(join(root, "archived", "retired"), { recursive: true });
-    const legacy = join(root, "legacy-flat"); await mkdir(join(legacy, "evidence"), { recursive: true }); await writeFile(join(legacy, "run.json"), "{}");
-    watcher.refresh();
-    for (const path of [root, session, run, legacy]) assert.equal(watched.has(path), true, `${path} must be watched`);
-    for (const path of [join(root, "names"), join(root, "archived"), join(root, "archived", "retired"), join(session, "archived"), join(legacy, "evidence")])
-      assert.equal(watched.has(path), false, `${path} holds no live Run`);
-    await mkdir(later); watcher.refresh();
-    assert.equal(watched.has(later), true, "A Run created after the first refresh is watched on the next refresh");
-    assert.deepEqual(watcher.getDiagnostics(), []);
-  } finally {
-    watcher.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Run-state watcher removes deleted run directories without degradation warnings", () => {
-  const root = "/virtual/runs";
-  const stateDir = `${root}/completed`;
+test("Flat watcher attaches only admitted slots and revokes changed registrations without rebinding the session", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-flat-watcher-"));
+  const ownerId = "flat-watch-owner", session = directRunSessionPaths(root, ownerId)!.directory;
+  const sibling = directRunSessionPaths(root, `${ownerId}-other`)!.directory;
   class FakeWatcher extends EventEmitter {
-    close(): void {}
+    closes = 0;
+    readonly path: string;
+    readonly wake: () => void;
+    constructor(path: string, wake: () => void) { super(); this.path = path; this.wake = wake; }
+    close() { this.closes++; }
   }
-  let runPresent = true;
+  let scope = false, replaceDuringAttach: string | undefined;
+  const registrations: FakeWatcher[] = [], wakes: (() => boolean)[] = [];
+  const watcher = createRunStateWatcher({ direct: { root, ownerId,
+      isCurrent: () => scope, onChange: current => wakes.push(current) },
+    watchPath(path, wake) {
+      const handle = new FakeWatcher(path, wake);
+      registrations.push(handle);
+      if (path === replaceDuringAttach) {
+        const meta = join(path, "run.json"), bytes = fs.readFileSync(meta);
+        fs.renameSync(meta, join(path, "old-run.json"));
+        fs.writeFileSync(meta, bytes);
+      }
+      return handle as unknown as FSWatcher;
+    } });
+  const seed = async (base: string, run: string, owner = ownerId, extra = {}) => {
+    const dir = claimRunStateDirectory(join(base, run), run);
+    await writeFile(join(dir, "run.json"), JSON.stringify({ run, state_dir: dir, run_instance_id: `generation-${run}`,
+      ownerId: owner, delivery_owner_id: owner, ...extra }));
+    return dir;
+  };
+  const attached = () => registrations.filter(handle => !handle.closes);
+  try {
+    const run = await seed(session, "owned"), meta = join(run, "run.json");
+    await seed(session, "foreign", "different");
+    await seed(session, "singleton", ownerId, { singleton: true });
+    await seed(sibling, "elsewhere");
+    await mkdir(join(session, ".inventories"));
+    await mkdir(join(session, "unpublished"));
+    watcher.refresh();
+    assert.equal(registrations.length, 0);
+    scope = true;
+    watcher.refresh();
+    assert.deepEqual(attached().map(handle => handle.path), [session, run]);
+    const [rootHandle, old] = attached() as [FakeWatcher, FakeWatcher];
+    old.wake();
+    assert.equal(wakes.length, 1); assert.equal(wakes[0]!(), true);
+    await writeFile(meta, JSON.stringify({ ...JSON.parse(await readFile(meta, "utf8")), run_instance_id: "replacement" }));
+    old.wake(); assert.equal(wakes.length, 1); assert.equal(wakes[0]!(), false);
+    watcher.refresh();
+    assert.equal(old.closes, 1);
+    old.emit("error", new Error("late"));
+    assert.deepEqual(watcher.getDiagnostics(), []);
+    attached().find(handle => handle.path === run)!.emit("error", new Error("current"));
+    watcher.refresh();
+    assert.deepEqual(watcher.getDiagnostics().map(item => item.code), ["error", "removed", "rearmed"]);
+
+    const later = await seed(session, "later");
+    replaceDuringAttach = later;
+    watcher.refresh();
+    const provisional = registrations.at(-1)!;
+    assert.equal(provisional.path, later); assert.equal(provisional.closes, 1);
+    provisional.wake(); assert.equal(wakes.length, 1);
+    provisional.emit("error", new Error("late provisional"));
+    assert.equal(watcher.getDiagnostics().length, 3);
+    replaceDuringAttach = undefined;
+    watcher.refresh();
+    assert.ok(attached().some(handle => handle.path === later));
+    const held = `${session}-held`;
+    await fs.promises.rename(session, held);
+    await mkdir(session);
+    rootHandle.wake();
+    assert.equal(wakes.length, 1); assert.equal(attached().length, 0);
+    const attempts = registrations.length;
+    await rm(session, { recursive: true }); await fs.promises.rename(held, session);
+    watcher.refresh();
+    assert.equal(registrations.length, attempts, "a replacement cannot be rebound by a retired watcher");
+    assert.ok(registrations.every(handle => handle.closes === 1));
+  } finally { watcher.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("Run-state watcher removes deleted run directories without degradation warnings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-watcher-removed-"));
+  class FakeWatcher extends EventEmitter {
+    closes = 0;
+    close(): void { this.closes++; }
+  }
+  const handles = new Map<string, FakeWatcher>();
   const watcher = createRunStateWatcher({
-    exists: (path) => path === root || (path === stateDir && runPresent),
-    listDirectories: () => (runPresent ? [stateDir] : []),
-    onChange: () => {},
-    stateRoot: root,
-    watchPath: () => new FakeWatcher() as FSWatcher,
+    direct: { root, ownerId: flatOwner, isCurrent: () => true, onChange: () => {} },
+    watchPath: (path) => { const handle = new FakeWatcher(); handles.set(path, handle); return handle as unknown as FSWatcher; },
   });
   try {
+    const stateDir = await writeRun(root, "completed", "done");
     watcher.refresh();
-    runPresent = false;
+    assert.equal(handles.get(stateDir)?.closes, 0);
+    await rm(stateDir, { recursive: true });
     watcher.refresh();
+    assert.equal(handles.get(stateDir)?.closes, 1);
     assert.deepEqual(watcher.getDiagnostics(), []);
   } finally {
     watcher.close();
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -1517,410 +1117,34 @@ test("Run observability reports cancelled terminal transitions clearly", () => {
   assert.deepEqual(transitions, [
     { from: "running", run: "music", to: "cancelled" },
   ]);
-  assert.equal(
-    formatRunTransitionMessage(transitions[0]),
-    "Run: `music`\nStatus: `cancelled`",
-  );
-  assert.equal(getRunTransitionNotificationType(transitions[0]), "info");
-  assert.equal(shouldNotifyRunTransition(transitions[0]), false);
+  assert.equal(hasRunCompletionBatchMembers([{ ...transitions[0], ...completionIdentity }]), false);
 });
 
 test("Run observability suppresses duplicate handled terminal transitions", () => {
-  const failed = {
-    from: "running" as const,
-    run: "review",
-    to: "failed" as const,
-  };
-  const killed = {
-    from: "running" as const,
-    run: "review",
-    to: "killed" as const,
-  };
-  const done = { from: "running" as const, run: "review", to: "done" as const };
-  const cancelled = {
-    from: "running" as const,
-    run: "review",
-    to: "cancelled" as const,
-  };
-  assert.equal(getRunTransitionNotificationType(failed), "error");
-  assert.equal(getRunTransitionNotificationType(killed), "warning");
-  assert.equal(getRunTransitionNotificationType(done), "info");
-  assert.equal(shouldNotifyRunTransition(failed), true);
-  assert.equal(shouldNotifyRunTransition(cancelled), false);
-  assert.equal(shouldNotifyRunTransition(done), true);
-  assert.equal(shouldNotifyRunTransition(failed), true);
-  assert.equal(shouldNotifyRunTransition(killed), true);
+  for (const to of ["failed", "killed", "done", "exited", "cancelled"] as const) {
+    const transition = { ...completionIdentity, from: "running" as const, run: "review", to };
+    assert.equal(hasRunCompletionBatchMembers([transition]), to !== "cancelled", to);
+    assert.equal(hasRunCompletionBatchMembers([{ ...transition, terminalHandled: true }]), false, to);
+  }
 });
 
-test("Run observability prunes stale entries but retains terminal attention dedupe", () => {
+test("Run observability prunes stale entries and re-arms terminal ones", () => {
   const statuses = new Map([
     ["/tmp/done", "done" as const],
     ["/tmp/missing", "running" as const],
     ["/tmp/live", "running" as const],
+    ["pathless", "done" as const],
   ]);
-  const lineCounts = new Map([
-    ["/tmp/done", 3],
-    ["/tmp/missing", 4],
-    ["/tmp/live", 5],
-  ]);
-  const seenEventIds = new Map([
-    ["/tmp/done", new Set(["done-event"])],
-    ["/tmp/missing", new Set(["missing-event"])],
-    ["/tmp/live", new Set(["live-event"])],
-  ]);
-  pruneRunObservationState(
-    statuses,
-    lineCounts,
-    {
-      cancelled: 0,
-      done: 1,
-      exited: 0,
-      failed: 0,
-      killed: 0,
-      running: 1,
-      runningSubagents: 1,
-      runs: [
-        { run: "done-run", stateDir: "/tmp/done", status: "done" },
-        { run: "live-run", stateDir: "/tmp/live", status: "running" },
-      ],
-      total: 2,
-    },
-    ["/tmp/done"],
-    seenEventIds,
-  );
+  pruneRunUiObservationState({ observed: statuses }, {
+    summary: { runs: [
+      { run: "done-run", stateDir: "/tmp/done", status: "done" },
+      { run: "live-run", stateDir: "/tmp/live", status: "running" },
+      { run: "pathless", status: "done" },
+    ] },
+    transitions: [
+      { from: "running", to: "done", run: "done-run", stateDir: "/tmp/done" },
+      { from: "running", to: "done", run: "pathless" },
+    ],
+  });
   assert.deepEqual([...statuses.keys()], ["/tmp/live"]);
-  assert.deepEqual([...lineCounts.keys()], ["/tmp/done", "/tmp/live"]);
-  assert.deepEqual([...seenEventIds.keys()], ["/tmp/done", "/tmp/live"]);
-});
-
-test("Run observability renders animated subagent triangles", () => {
-  assert.equal(renderSubagentStatus(0), undefined);
-  assert.equal(renderSubagentStatus(1, 0), "▶");
-  assert.equal(renderSubagentStatus(1, 1), "▷");
-  assert.equal(renderSubagentStatus(3, 0), "▶ ▷ ▷");
-  assert.equal(renderSubagentStatus(3, 1), "▷ ▶ ▷");
-  assert.equal(renderSubagentStatus(3, 2), "▷ ▷ ▶");
-  assert.equal(renderSubagentStatus(3, 3), "▶ ▷ ▷");
-});
-
-test("Run observability counts active parallel branches", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-"));
-  try {
-    await writeRun(root, "alpha", "running", [], 3);
-    await writeRun(root, "beta", "running", [], 2);
-    await writeRun(root, "done", "done", [], 9);
-    const summary = summarizeRuns(root);
-    assert.equal(summary.running, 2);
-    assert.equal(summary.runningSubagents, 5);
-    assert.equal(renderRunStatus(summary, 1), "▷ ▶ ▷ ▷ ▷");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Run observability caches proc descendant scans", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-"));
-  try {
-    await writeRun(root, "alpha", "running", [], 0);
-    assert.equal(countRunningSubagents(root), countRunningSubagents(root));
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Run observability keeps at least one triangle per running async run", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-"));
-  try {
-    await writeRun(root, "alpha", "running", [], 0);
-    await writeRun(root, "beta", "running", [], 2);
-    await writeRun(root, "gamma", "running", [], 0);
-    const summary = summarizeRuns(root);
-    assert.equal(summary.running, 3);
-    assert.equal(summary.runningSubagents, 4);
-    assert.equal(renderRunStatus(summary, 1), "▷ ▶ ▷ ▷");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Run observability finds opt-in retirement candidates", async () => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-observe-"));
-  try {
-    await writeRun(root, "coordinator", "running", [], 0, undefined, "children_terminal");
-    await writeRun(root, "busy", "running", [], 2, undefined, "children_terminal");
-    await writeRun(root, "service", "running", [], 0);
-    await writeRun(root, "done", "done", [], 0, undefined, "children_terminal");
-    const candidates = findRunRetirementCandidates(summarizeRuns(root));
-    assert.deepEqual(candidates.map((item) => item.run), ["coordinator"]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Run observability blocks retirement candidates with descendant subagents", () => {
-  const candidates = findRunRetirementCandidates({
-    cancelled: 0,
-    done: 0,
-    exited: 0,
-    failed: 0,
-    killed: 0,
-    running: 2,
-    runningSubagents: 2,
-    runs: [
-      {
-        activeSubagents: 0,
-        descendantSubagents: 1,
-        retireWhen: "children_terminal",
-        run: "supervisor-busy",
-        stateDir: "/tmp/supervisor-busy",
-        status: "running",
-      },
-      {
-        activeSubagents: 0,
-        descendantSubagents: 0,
-        retireWhen: "children_terminal",
-        run: "supervisor-idle",
-        stateDir: "/tmp/supervisor-idle",
-        status: "running",
-      },
-    ],
-    total: 2,
-  });
-  assert.deepEqual(candidates, [
-    {
-      activeSubagents: 0,
-      childRuns: 0,
-      descendantSubagents: 0,
-      run: "supervisor-idle",
-      stateDir: "/tmp/supervisor-idle",
-      terminalChildRuns: 0,
-    },
-  ]);
-});
-
-test("Run observability skips already handled retirement stops", () => {
-  const candidates = findRunRetirementCandidates({
-    cancelled: 0,
-    done: 0,
-    exited: 0,
-    failed: 0,
-    killed: 0,
-    running: 1,
-    runningSubagents: 1,
-    runs: [
-      {
-        activeSubagents: 0,
-        retireWhen: "children_terminal",
-        run: "supervisor",
-        stateDir: "/tmp/supervisor",
-        status: "running",
-        terminalHandled: true,
-      },
-    ],
-    total: 1,
-  });
-  assert.deepEqual(candidates, []);
-});
-
-test("AX retirement notices preserve stop cancel skip failure and notifier-effect boundaries without closure claims", async () => {
-  const run = "run:supervisor", stateDir = "/virtual/retirement";
-  const summary = { cancelled: 0, done: 0, exited: 0, failed: 0, killed: 0, running: 1, runningSubagents: 1, total: 1,
-    runs: [{ activeSubagents: 0, retireWhen: "children_terminal", run, stateDir, status: "running" as const }] };
-  for (const mode of ["stop", "cancel", "skip", "failed", "silent_skip", "notify_stop", "notify_cancel"] as const) {
-    const cause = new Error("Original cause"); let primaryReads = 0, secondaryReads = 0, noticeReads = 0;
-    const primary = new Error("", { cause }), secondary = new Error("", { cause }), noticeFailure = new Error("", { cause });
-    Object.defineProperty(primary, "message", { get: () => "## Stop\r\n- next: authored · kept " + ++primaryReads });
-    Object.defineProperty(secondary, "message", { get: () => "Cancel failed " + ++secondaryReads });
-    Object.defineProperty(noticeFailure, "message", { get: () => "Notice failed " + ++noticeReads });
-    const calls: string[] = [], notices: Array<{ message: string; level: string }> = [], attempted = new Set<string>();
-    const options = { attempted, sendStop: async () => { calls.push("stop"); if (mode !== "stop" && mode !== "notify_stop") throw primary; },
-      cancelRun: () => { calls.push("cancel"); if (mode === "failed") throw secondary; return { cancelled: mode !== "skip" && mode !== "silent_skip" }; },
-      ...(mode === "silent_skip" ? {} : { notify: (message: string, level: "info" | "warning" | "error") => {
-        notices.push({ message, level }); if ((mode === "notify_stop" || mode === "notify_cancel") && notices.length === 1) throw noticeFailure;
-      } }) };
-    const results = await executeRunRetirements(summary, options);
-    const action = mode === "stop" ? "stop" : mode === "failed" || mode === "notify_cancel" ? "failed" : mode === "skip" || mode === "silent_skip" ? "skip" : "cancel";
-    assert.deepEqual(results, [{ action, run, stateDir, ...(action === "skip" ? { error: "## Stop\r\n- next: authored · kept " + (mode === "silent_skip" ? 1 : 2) }
-      : mode === "failed" ? { error: "Cancel failed 1" } : mode === "notify_cancel" ? { error: "Notice failed 1" } : {}) }]);
-    assert.deepEqual(calls, mode === "stop" ? ["stop"] : ["stop", "cancel"]);
-    assert.equal(primaryReads, mode === "skip" ? 2 : mode === "silent_skip" ? 1 : 0);
-    assert.equal(secondaryReads, mode === "failed" ? 1 : 0); assert.equal(noticeReads, mode === "notify_cancel" ? 1 : 0);
-    assert.equal(primary.cause, cause); assert.equal(secondary.cause, cause); assert.equal(noticeFailure.cause, cause);
-    for (const notice of notices) {
-      assert.ok(notice.message.startsWith('run: "supervisor"\nretirement: "'));
-      assert.ok(notice.message.endsWith('closure: "unconfirmed"')); assert.doesNotMatch(notice.message, /^next:|run: run:|graceful stop failed/mu);
-    }
-    if (mode === "stop") assert.equal(notices[0].message, noticeDocument({ run: "supervisor", retirement: "stop",
-      result: "request returned", reason: "child runs reached terminal state", closure: "unconfirmed" }));
-    if (mode === "cancel" || mode === "notify_stop") { assert.equal(notices.at(-1)!.level, "warning"); assert.ok(notices.at(-1)!.message.includes('result: "cancellation reported"\nreason: "stop path failed"')); }
-    if (mode === "skip") assert.ok(notices[0].message.includes("diagnostic: " + JSON.stringify("## Stop\r\n- next: authored · kept 1")));
-    if (mode === "failed" || mode === "notify_cancel") assert.equal(notices.at(-1)!.level, "error");
-    const count = notices.length; assert.deepEqual(await executeRunRetirements(summary, options), [{ action: "skip", run, stateDir }]);
-    assert.equal(notices.length, count); assert.equal(calls.length, mode === "stop" ? 1 : 2);
-  }
-});
-
-test("Run observability executes retirement through graceful stop once", async () => {
-  const attempted = new Set<string>();
-  const calls: string[] = [];
-  const notifications: string[] = [];
-  const summary = {
-    cancelled: 0,
-    done: 1,
-    exited: 0,
-    failed: 0,
-    killed: 0,
-    running: 1,
-    runningSubagents: 1,
-    runs: [
-      {
-        activeSubagents: 0,
-        retireWhen: "children_terminal",
-        run: "supervisor",
-        stateDir: "/tmp/supervisor",
-        status: "running" as const,
-      },
-      {
-        run: "child-done",
-        stateDir: "/tmp/supervisor/child-done",
-        status: "done" as const,
-      },
-    ],
-    total: 2,
-  };
-  const first = await executeRunRetirements(summary, {
-    attempted,
-    cancelRun: () => ({ cancelled: true }),
-    notify: (message, level) => notifications.push(`${level}:${message}`),
-    sendStop: async (candidate) => calls.push(candidate.run),
-  });
-  const second = await executeRunRetirements(summary, {
-    attempted,
-    cancelRun: () => ({ cancelled: true }),
-    sendStop: async (candidate) => calls.push(candidate.run),
-  });
-  assert.deepEqual(first, [{ action: "stop", run: "supervisor", stateDir: "/tmp/supervisor" }]);
-  assert.deepEqual(second, [{ action: "skip", run: "supervisor", stateDir: "/tmp/supervisor" }]);
-  assert.deepEqual(calls, ["supervisor"]);
-  assert.match(notifications[0], /^info:run: "supervisor"\nretirement: "stop"\nresult: "request returned"/);
-});
-
-test("Run observability falls back to cancellation when graceful retirement stop fails", async () => {
-  const results = await executeRunRetirements(
-    {
-      cancelled: 0,
-      done: 0,
-      exited: 0,
-      failed: 0,
-      killed: 0,
-      running: 1,
-      runningSubagents: 1,
-      runs: [
-        {
-          activeSubagents: 0,
-          retireWhen: "children_terminal",
-          run: "supervisor",
-          stateDir: "/tmp/supervisor",
-          status: "running" as const,
-        },
-      ],
-      total: 1,
-    },
-    {
-      cancelRun: () => ({ cancelled: true }),
-      sendStop: async () => {
-        throw new Error("no endpoint");
-      },
-    },
-  );
-  assert.deepEqual(results, [{ action: "cancel", run: "supervisor", stateDir: "/tmp/supervisor" }]);
-});
-
-test("Run observability blocks retirement candidates with running child async runs", () => {
-  const candidates = findRunRetirementCandidates({
-    cancelled: 0,
-    done: 1,
-    exited: 0,
-    failed: 0,
-    killed: 0,
-    running: 2,
-    runningSubagents: 2,
-    runs: [
-      {
-        activeSubagents: 0,
-        retireWhen: "children_terminal",
-        run: "supervisor",
-        stateDir: "/tmp/supervisor",
-        status: "running",
-      },
-      {
-        run: "child-running",
-        stateDir: "/tmp/supervisor/child-running",
-        status: "running",
-      },
-      {
-        run: "child-done",
-        stateDir: "/tmp/supervisor/child-done",
-        status: "done",
-      },
-    ],
-    total: 3,
-  });
-  assert.deepEqual(candidates, []);
-  const ready = findRunRetirementCandidates({
-    cancelled: 0,
-    done: 2,
-    exited: 0,
-    failed: 0,
-    killed: 0,
-    running: 1,
-    runningSubagents: 1,
-    runs: [
-      {
-        activeSubagents: 0,
-        retireWhen: "children_terminal",
-        run: "supervisor",
-        stateDir: "/tmp/supervisor",
-        status: "running",
-      },
-      {
-        run: "child-done-a",
-        stateDir: "/tmp/supervisor/child-done-a",
-        status: "done",
-      },
-      {
-        run: "child-done-b",
-        stateDir: "/tmp/supervisor/child-done-b",
-        status: "failed",
-      },
-    ],
-    total: 3,
-  });
-  assert.deepEqual(ready, [
-    {
-      activeSubagents: 0,
-      childRuns: 2,
-      descendantSubagents: 0,
-      run: "supervisor",
-      stateDir: "/tmp/supervisor",
-      terminalChildRuns: 2,
-    },
-  ]);
-});
-
-test("Run observability hides status when no runs are running", () => {
-  assert.equal(
-    renderRunStatus({
-      cancelled: 0,
-      done: 3,
-      exited: 1,
-      failed: 0,
-      killed: 0,
-      running: 0,
-      runningSubagents: 0,
-      runs: [],
-      total: 4,
-    }),
-    undefined,
-  );
 });

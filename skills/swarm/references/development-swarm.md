@@ -54,7 +54,7 @@ Handoff destination:
 
 A useful task card names the smallest scope that can independently reach a validation boundary. It does not ask a participant to "help with" a broad project area. Participants must restate scope before editing and record discovered out-of-scope work rather than performing it.
 
-`swarm/development-tasking` can generate and critique one card when the goal, allowed scope, avoided scope, checks, model, and tools are already known.
+Give `swarm/development-tasking` the goal, allowed scope, avoided scope and checks to generate and critique one card. Pass a tool policy if needed. Apply the [reasoning allocation rules](../SKILL.md#reasoning-allocation) for overrides; naming a model is not a prerequisite.
 
 ## Write ownership
 

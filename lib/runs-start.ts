@@ -4,18 +4,11 @@
  * preparation before a new runner process is spawned.
  */
 
-import { readdirSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 
-import {
-  acquireFileMutationLock,
-  mutationLockPath,
-  type FileMutationLockOptions,
-} from "./file-state.ts";
-import { assertNoRetainedDescendantLaunchScope } from "./runs-descendant-launches.ts";
-import { assertNoRetainedNativeLaunchScope } from "./runs-native-launches.ts";
-import { isRunStopResultCapture, readRunStopClaim, RUN_RETAINED_SOURCE_FILES, RUN_STOP_CLAIM_FILE } from "./runs-outcomes.ts";
-import { RUN_STATE_OWNERSHIP_FILE } from "./runs-ownership.ts";
+import { acquireFileMutationLock, type FileMutationLockOptions } from "./file-state.ts";
+import { isRunStepFile } from "./runs-artifacts.ts";
 import {
   isAlive,
   verifyRunProcessIdentity,
@@ -24,19 +17,6 @@ import {
 
 type RunJsonReader = (path: string) => Record<string, unknown> | undefined;
 
-function assertNoPendingStop(stateDir: string, meta: Record<string, unknown>): void {
-  const stop = readRunStopClaim(stateDir, meta);
-  if (stop.state === "pending" || stop.state === "invalid") {
-    throw new Error("Run stop is pending or unproven; confirm the complete owned scope before restarting.");
-  }
-}
-
-function assertNoUnresolvedCapture(result: Record<string, unknown> | undefined): void {
-  if (isRunStopResultCapture(result)) {
-    throw new Error("Run stop result capture is not confirmed terminal evidence.");
-  }
-}
-
 export function readActiveOwnedRunState(
   stateDir: string,
   readJson: RunJsonReader,
@@ -44,9 +24,7 @@ export function readActiveOwnedRunState(
 ): Record<string, unknown> | undefined {
   const meta = readJson(join(stateDir, "run.json"));
   if (!meta) return undefined;
-  assertNoPendingStop(stateDir, meta);
   const result = readJson(join(stateDir, "result.json"));
-  assertNoUnresolvedCapture(result);
   if (typeof result?.completedAt === "string") return undefined;
   const pid = Number(meta.pid || 0);
   if (!pid || !isAlive(pid)) return undefined;
@@ -72,8 +50,6 @@ export function assertNoActiveRunState(
   readJson: RunJsonReader,
   runnerPath: string,
 ): void {
-  assertNoRetainedDescendantLaunchScope(stateDir);
-  assertNoRetainedNativeLaunchScope(stateDir);
   const meta = readActiveOwnedRunState(stateDir, readJson, runnerPath);
   if (meta) {
     throw new Error(
@@ -82,26 +58,15 @@ export function assertNoActiveRunState(
   }
 }
 
-/** Prepare-only metadata must neither replace an earlier Run nor erase unrelated retained evidence. */
-export function assertFreshRunPreparationState(stateDir: string): void {
-  assertNoRetainedDescendantLaunchScope(stateDir);
-  let entries: string[];
-  try { entries = readdirSync(stateDir); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-  const lock = basename(mutationLockPath(join(stateDir, ".lifecycle")));
-  if (entries.some((name) => name !== RUN_STATE_OWNERSHIP_FILE && name !== lock && !name.startsWith(`${lock}.`))) {
-    throw new Error("Run descendant preparation requires fresh state without published Run metadata or retained evidence.");
-  }
+export function runLifecycleLockTarget(stateDir: string): string {
+  return join(stateDir, ".lifecycle");
 }
 
 export function acquireStateStartLock(
   stateDir: string,
   options: FileMutationLockOptions = {},
 ): () => void {
-  return acquireFileMutationLock(join(stateDir, ".lifecycle"), options);
+  return acquireFileMutationLock(runLifecycleLockTarget(stateDir), options);
 }
 
 export function prepareStateDirForStart(
@@ -109,11 +74,7 @@ export function prepareStateDirForStart(
   readJson: RunJsonReader,
   _runnerPath: string,
 ): void {
-  assertNoRetainedDescendantLaunchScope(stateDir);
-  assertNoRetainedNativeLaunchScope(stateDir);
   const existing = readJson(join(stateDir, "run.json"));
-  assertNoPendingStop(stateDir, existing ?? {});
-  assertNoUnresolvedCapture(readJson(join(stateDir, "result.json")));
   const existingPid = Number(existing?.pid || 0);
   if (existingPid && isAlive(existingPid)) {
     const identity = verifyRunProcessIdentity(
@@ -137,20 +98,16 @@ export function prepareStateDirForStart(
     }
   }
   for (const file of [
-    "control-endpoint.json",
+    "endpoint.json",
     "controls.jsonl",
-    "events.jsonl",
-    "execution.json",
-    "progress.json",
+    "steps.json",
     "result.json",
-    RUN_STOP_CLAIM_FILE,
-    "stderr.log",
-    "stdout.log",
-    "terminal-delivery-failure.json",
+    "stderr.txt",
+    "stdout.txt",
     "terminal-handled.json",
     "trace.jsonl",
-    // Retained sources carry a fixed name per execution; the previous generation's copies lose their binding with its result.
-    ...RUN_RETAINED_SOURCE_FILES,
+    // Step captures and prompts belong to the previous generation's steps file.
+    ...(existsSync(stateDir) ? readdirSync(stateDir).filter(name => isRunStepFile(name)) : []),
   ]) {
     rmSync(join(stateDir, file), { force: true });
   }

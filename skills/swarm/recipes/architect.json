@@ -22,7 +22,8 @@
       "failure modes"
     ],
     "constraints": "Prefer small composable pieces, explicit contracts, and no broad workflow DSL.",
-    "tools": ""
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": [
     {
@@ -36,7 +37,6 @@
           "lens": "{lenses[index]}",
           "instructions": "Propose one architecture direction and one smallest next slice within constraints: {constraints}",
           "model": "{model}",
-          "thinking": "medium",
           "tools": "{tools}"
         }
       }

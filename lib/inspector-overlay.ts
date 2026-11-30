@@ -4,11 +4,7 @@
  * Owns manual kernel navigation; evidence parsing and lifecycle mutation stay in ports.
  */
 
-import { readFileSync, statSync } from "node:fs";
-import * as path from "node:path";
-
 import { getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
-import { Document, isScalar, visit } from "yaml";
 import {
   matchesKey,
   Markdown,
@@ -20,16 +16,10 @@ import {
 
 import * as ActorInspector from "./inspector.ts";
 import * as ControlProjection from "./control-projection.ts";
-import * as RunsControls from "./runs-controls.ts";
-import * as RunControlDelivery from "./runs-control-delivery.ts";
-import * as RunsTrace from "./runs-trace.ts";
-import * as Limits from "./limits.ts";
-import { computeRunControlCapacity, runControlStatusTimestamp } from "./run-evidence-policy.ts";
-import * as RuntimeTriage from "./runtime-triage.ts";
-import { normalizeRecipeControl } from "./recipe-control.ts";
+import { formatSelectedYamlMetadata } from "./tools-response.ts";
 import * as TraceProjection from "./trace-projection.ts";
 
-export type ActorInspectorTab = "recipe" | "trace" | "control";
+export type ActorInspectorTab = "recipe" | "trace" | "status";
 
 type InspectorFocus = "runs" | "tabs" | "document" | "list" | "detail" | "select";
 type SelectorMode = "run" | "source";
@@ -44,16 +34,15 @@ export interface ActorInspectorActionResult {
   message: string;
 }
 
-export interface ActorInspectorOverlayOptions {
+export type ActorInspectorOverlayOptions = {
+  direct: ActorInspector.DirectActorInspectorAccess;
   done: () => void;
-  killRun?: (run: string, runInstanceId: string) => ActorInspectorActionResult;
-  ownerId: string;
-  readRuns?: typeof ActorInspector.readActorInspectorRuns;
-  readTrace?: typeof TraceProjection.projectRunTrace;
-  stateRoot: string;
   theme: Theme;
   tui: TUI;
-}
+};
+
+type RunRow = Readonly<ActorInspector.ActorInspectorRunItem>;
+type DirectSelection = { list: ActorInspector.DirectActorInspectorList; run: RunRow };
 
 // Per-render provenance, not parsed from authored text or retained as source metadata.
 interface InspectorDocumentLine {
@@ -63,10 +52,16 @@ interface InspectorDocumentLine {
 
 type AgentDetailSegment = { kind: "metadata"; value: unknown } | { kind: "body"; text: string };
 
+const malformedSelectedText = Object.freeze({ value_state: "unavailable", reason: "malformed_selected_text" });
+function inspectorRowText(text: string): string {
+  return text.isWellFormed() ? text : "[unavailable: malformed text]";
+}
+
 interface ControlObservation {
   run: string;
   generation?: string;
   document: Record<string, unknown>;
+  progress?: ReturnType<ActorInspector.DirectActorInspectorList["readProgress"]>;
   rows: Array<{ id: string; value: ControlProjection.ProjectedRunControl; age: number; reason?: string }>;
 }
 
@@ -74,9 +69,10 @@ interface KillConfirmation {
   run: string;
   runInstanceId: string;
   status: string;
+  confirm(): ActorInspectorActionResult;
 }
 
-const TABS: ActorInspectorTab[] = ["recipe", "trace", "control"];
+const TABS: ActorInspectorTab[] = ["recipe", "trace", "status"];
 const TRACE_SOURCES: TraceProjection.TraceSourceFilter[] = [
   "all",
   "lifecycle",
@@ -89,11 +85,7 @@ const TRACE_SOURCES: TraceProjection.TraceSourceFilter[] = [
 
 export class ActorInspectorOverlay {
   private readonly done: () => void;
-  private readonly killRun?: (run: string, runInstanceId: string) => ActorInspectorActionResult;
-  private readonly ownerId: string;
-  private readonly readRuns: typeof ActorInspector.readActorInspectorRuns;
-  private readonly readTrace: typeof TraceProjection.projectRunTrace;
-  private readonly stateRoot: string;
+  private readonly direct: ActorInspector.DirectActorInspectorAccess;
   private readonly theme: Theme;
   private readonly tui: TUI;
   private readonly refreshTimer: NodeJS.Timeout;
@@ -112,30 +104,24 @@ export class ActorInspectorOverlay {
   private killDialogScroll = 0;
   private killDialogPageRows = 1;
   private rowIndex = 0;
-  private runCache?: ActorInspector.ActorInspectorRunItem[];
+  private directList?: ActorInspector.DirectActorInspectorList;
+  private renderedDirectRun?: DirectSelection;
   private selectedTraceId?: string;
   private controlCache?: ControlObservation;
+  private directControlRun?: DirectSelection;
   private controlSelection?: { run: string; generation?: string; id: string };
   private runIndex = 0;
   private selectorIndex = 0;
   private selectorMode?: SelectorMode;
   private tabIndex = 0;
-  private traceCache?: {
-    run: string;
-    runInstanceId?: string;
-    items: TraceProjection.TraceItem[];
-    journalSummary?: ReturnType<typeof RunsTrace.summarizeRunTraceJournal>;
-  };
+  private traceCache?: DirectSelection & { view: ReturnType<ActorInspector.DirectActorInspectorList["readTrace"]> };
   private traceDetail?: TraceProjection.TraceItem;
+  private directTraceDetail?: { selection: DirectSelection; detail: unknown };
   private traceSourceIndex = 0;
 
   constructor(options: ActorInspectorOverlayOptions) {
     this.done = options.done;
-    this.killRun = options.killRun;
-    this.ownerId = options.ownerId;
-    this.readRuns = options.readRuns ?? ActorInspector.readActorInspectorRuns;
-    this.readTrace = options.readTrace ?? TraceProjection.projectRunTrace;
-    this.stateRoot = options.stateRoot;
+    this.direct = options.direct;
     this.theme = options.theme;
     this.tui = options.tui;
     this.refreshTimer = setInterval(() => {
@@ -150,8 +136,9 @@ export class ActorInspectorOverlay {
   }
 
   invalidate(): void {
-    this.runCache = undefined;
-    this.traceCache = undefined;
+    this.directList = undefined;
+    // A focused flat Trace cursor must not resolve a replacement row after refresh.
+    if (this.tab !== "trace" || (this.focus !== "list" && this.focus !== "detail")) this.traceCache = undefined;
     this.controlCache = undefined;
   }
 
@@ -184,7 +171,7 @@ export class ActorInspectorOverlay {
       this.tui.requestRender();
       return;
     }
-    if (this.tab === "control" && (this.focus === "list" || this.focus === "detail")) {
+    if (this.tab === "status" && (this.focus === "list" || this.focus === "detail")) {
       this.handleControlInput(data, runs[this.runIndex]);
       this.tui.requestRender();
       return;
@@ -196,6 +183,7 @@ export class ActorInspectorOverlay {
       } else if (this.focus === "detail") {
         this.selectedTraceId = this.traceDetail?.id;
         this.traceDetail = undefined;
+        this.directTraceDetail = undefined;
         this.detailScroll = 0;
         this.focus = "list";
       } else if (this.focus === "document" || this.focus === "list") {
@@ -218,7 +206,7 @@ export class ActorInspectorOverlay {
       return;
     }
     if (this.focus === "document") {
-      if (this.tab === "control" && matchesKey(data, "return")) this.openControlList(runs[this.runIndex]);
+      if (this.tab === "status" && matchesKey(data, "return")) this.openControlList(runs[this.runIndex]);
       else if (matchesKey(data, "left")) this.focus = "tabs";
       else if (matchesKey(data, "up") && this.documentScroll === 0) this.focus = "tabs";
       else this.handleScrollableInput(data, "document");
@@ -250,7 +238,7 @@ export class ActorInspectorOverlay {
         }
       } else if (matchesKey(data, "return")) {
         if (this.tab === "trace") this.openSourceSelector(runs[this.runIndex]);
-        else if (this.tab === "control") this.openControlList(runs[this.runIndex]);
+        else if (this.tab === "status") this.openControlList(runs[this.runIndex]);
         else this.focus = "document";
       }
     } else if (this.focus === "list") {
@@ -277,6 +265,18 @@ export class ActorInspectorOverlay {
         const item = items[this.rowIndex];
         if (item) {
           this.traceDetail = item;
+          const selected = this.traceCache;
+          if (selected) {
+            const view = selected.view;
+            let detail = item.detail;
+            if (item.source === "agent" && item.kind === "agent.turn") {
+              const reading = view?.readAgentDetail(item);
+              detail = reading?.state === "available" ? reading.detail : { detail_state: "unavailable", reason: reading?.reason ?? "selection_unavailable" };
+            } else if (item.source === "process" && (item.id === "process:stdout" || item.id === "process:stderr")) {
+              detail = { observation: item.detail, preview: view?.readStreamPreview(item) ?? { state: "unavailable" } };
+            }
+            this.directTraceDetail = { selection: selected, detail };
+          }
           this.detailScroll = 0;
           this.focus = "detail";
         }
@@ -292,7 +292,9 @@ export class ActorInspectorOverlay {
   render(width: number): string[] {
     const safeWidth = Math.max(24, width);
     const modal = !!(this.killConfirmation || this.feedback);
-    if (!modal || !this.inspectorFrame) this.inspectorFrame = { width: safeWidth, lines: this.renderInspector(safeWidth) };
+    if (!modal || !this.inspectorFrame || !this.direct.isCurrent()) {
+      this.inspectorFrame = { width: safeWidth, lines: this.renderInspector(safeWidth) };
+    }
     const lines = this.modalUnderlay(safeWidth);
     if (this.killConfirmation) this.compositePopup(lines, this.renderKillDialog(safeWidth - 2, lines.length), safeWidth);
     else if (this.feedback) this.compositePopup(lines, this.renderFeedbackPopup(safeWidth, lines.length), safeWidth);
@@ -304,9 +306,10 @@ export class ActorInspectorOverlay {
     const runs = this.runs();
     this.runIndex = Math.min(this.runIndex, Math.max(0, runs.length - 1));
     const run = runs[this.runIndex];
+    this.renderedDirectRun = run && this.directSelection(run);
     const lines = [this.border("╭", " Actor Inspector ", "╮", innerWidth)];
     lines.push(this.row(this.renderRunControl(run, runs.length - this.runIndex - 1, innerWidth), innerWidth));
-    lines.push(this.row(this.renderTabs(run), innerWidth));
+    lines.push(this.row(this.renderTabs(run, innerWidth), innerWidth));
     lines.push(this.border("├", "", "┤", innerWidth));
 
     this.contentSelectedRows.clear();
@@ -347,10 +350,18 @@ export class ActorInspectorOverlay {
     return TABS[this.tabIndex]!;
   }
 
-  private runs(): ActorInspector.ActorInspectorRunItem[] {
-    if (this.runCache) return this.runCache;
-    this.runCache = this.readRuns(this.stateRoot, this.ownerId);
-    return this.runCache;
+  private runs(): readonly RunRow[] {
+    if (!this.direct.isCurrent()) return [];
+    return (this.directList ??= this.direct.observeList()).items;
+  }
+
+  private directSelection(run: RunRow): DirectSelection | undefined {
+    const list = this.directList;
+    return list?.has(run) ? { list, run } : undefined;
+  }
+
+  private stillSelected(selection: DirectSelection, run: RunRow): boolean {
+    return selection.run.run === run.run && selection.run.runInstanceId === run.runInstanceId && selection.list.has(selection.run);
   }
 
   private contentViewportRows(): number {
@@ -359,15 +370,17 @@ export class ActorInspectorOverlay {
     return Math.max(4, Math.min(24, overlayRows - 5));
   }
 
-  private resetContentPosition(): void {
+  private resetContentPosition(keepTrace = false): void {
     this.documentScroll = 0;
     this.detailScroll = 0;
     this.rowIndex = 0;
     this.selectedTraceId = undefined;
     this.traceDetail = undefined;
+    this.directTraceDetail = undefined;
+    if (!keepTrace) this.traceCache = undefined;
   }
 
-  private cycleRun(runs: ActorInspector.ActorInspectorRunItem[], direction: -1 | 1): void {
+  private cycleRun(runs: readonly RunRow[], direction: -1 | 1): void {
     if (runs.length === 0) return;
     this.runIndex = (this.runIndex + direction + runs.length) % runs.length;
     this.resetContentPosition();
@@ -385,6 +398,7 @@ export class ActorInspectorOverlay {
     } else if (matchesKey(data, "left") && target === "detail") {
       this.selectedTraceId = this.traceDetail?.id;
       this.traceDetail = undefined;
+      this.directTraceDetail = undefined;
       this.detailScroll = 0;
       this.focus = "list";
     }
@@ -392,7 +406,7 @@ export class ActorInspectorOverlay {
 
   private handleSelectorInput(
     data: string,
-    runs: ActorInspector.ActorInspectorRunItem[],
+    runs: readonly RunRow[],
   ): void {
     const run = runs[this.runIndex];
     const options = this.selectorMode === "run"
@@ -412,8 +426,8 @@ export class ActorInspectorOverlay {
         this.traceSourceIndex = this.selectorIndex;
         this.focus = "tabs";
       }
+      this.resetContentPosition(this.selectorMode === "source");
       this.selectorMode = undefined;
-      this.resetContentPosition();
     }
   }
 
@@ -427,23 +441,19 @@ export class ActorInspectorOverlay {
   private cycleTraceSource(run?: ActorInspector.ActorInspectorRunItem): void {
     const sources = this.traceSources(run);
     this.traceSourceIndex = (this.traceSourceIndex + 1) % sources.length;
-    this.resetContentPosition();
+    this.resetContentPosition(true);
   }
 
   private requestKill(run?: ActorInspector.ActorInspectorRunItem): void {
     this.feedback = undefined;
     this.feedbackFromAction = false;
     this.feedbackScroll = 0;
-    if (this.focus !== "runs") {
-      this.feedback = { ok: false, message: "Focus Run before using Kill." };
+    if (this.focus !== "runs" && !(this.tab === "status" && (this.focus === "tabs" || this.focus === "document"))) {
+      this.feedback = { ok: false, message: "Focus Run or Status overview before using Kill." };
       return;
     }
     if (!run) {
       this.feedback = { ok: false, message: "Kill unavailable: no owned run." };
-      return;
-    }
-    if (!this.killRun) {
-      this.feedback = { ok: false, message: "Kill unavailable in this Inspector." };
       return;
     }
     if (run.status !== "running") {
@@ -454,11 +464,13 @@ export class ActorInspectorOverlay {
       this.feedback = { ok: false, message: "Kill unavailable: run generation unavailable." };
       return;
     }
-    this.killConfirmation = {
-      run: run.run,
-      runInstanceId: run.runInstanceId,
-      status: run.status,
-    };
+    const shown = this.renderedDirectRun;
+    const confirmation = shown && this.stillSelected(shown, run) ? shown.list.prepareKill(shown.run) : undefined;
+    if (!confirmation) {
+      this.feedback = { ok: false, message: "Kill unavailable: run selection changed." };
+      return;
+    }
+    this.killConfirmation = confirmation;
     this.killDialogChoice = "cancel";
     this.killDialogScroll = 0;
   }
@@ -490,10 +502,10 @@ export class ActorInspectorOverlay {
     const confirmation = this.killConfirmation;
     this.killConfirmation = undefined;
     this.killDialogChoice = "cancel";
-    if (!confirmation || !this.killRun) return;
+    if (!confirmation) return;
     this.feedbackFromAction = true;
     try {
-      const result = this.killRun(confirmation.run, confirmation.runInstanceId);
+      const result = confirmation.confirm();
       this.feedback = result.ok ? undefined : result;
       if (result.ok) this.invalidate();
     } catch (error) {
@@ -561,43 +573,51 @@ export class ActorInspectorOverlay {
     return active ? this.theme.bg("selectedBg", bounded) : bounded;
   }
 
-  private renderTabs(run?: ActorInspector.ActorInspectorRunItem): string {
+  private renderTabs(run: RunRow | undefined, width: number): string {
     const source = this.tab === "trace" ? this.traceSource(run) : "all";
-    return TABS.map((tab, index) => {
-      const base = `${tab[0]!.toUpperCase()}${tab.slice(1)}`;
-      const label = tab === "trace" && source !== "all" ? `${base}: ${source}` : base;
-      const selected = index === this.tabIndex;
-      const bracketed = selected && this.focus !== "runs";
-      if (!selected) {
-        const display = bracketed ? `[ ${label} ]` : `  ${label}  `;
-        return this.theme.fg("muted", ` ${display} `);
-      }
-      const coloredLabel = tab === "trace" && source !== "all"
+    const bases = TABS.map(tab => `${tab[0]!.toUpperCase()}${tab.slice(1)}`);
+    const labels = bases.map((base, index) => TABS[index] === "trace" && source !== "all" ? `${base}: ${source}` : base);
+    const labelWidth = labels.join(" ").length;
+    const compact = labelWidth + 6 * labels.length > width;
+    // Keep every tab legible before spending narrow columns on the selected source.
+    const shown = compact && labelWidth + 2 > width ? bases : labels;
+    const padding = compact ? "" : "   ";
+    return shown.map((label, index) => {
+      if (index !== this.tabIndex) return this.theme.fg("muted", `${padding}${label}${padding}`);
+      const base = bases[index]!;
+      const coloredLabel = label !== base
         ? `${this.theme.fg("accent", `${base}:`)} ${this.theme.fg("text", source)}`
         : this.theme.fg("accent", label);
-      const colored = bracketed
-        ? ` ${this.theme.fg("accent", "[ ")}${coloredLabel}${this.theme.fg("accent", " ]")} `
-        : `   ${coloredLabel}   `;
-      const active = this.focus === "tabs"
-        || (this.focus === "select" && this.selectorMode === "source");
+      const colored = this.focus === "runs" ? `${padding}${coloredLabel}${padding}`
+        : compact ? `${this.theme.fg("accent", "[")}${coloredLabel}${this.theme.fg("accent", "]")}`
+        : ` ${this.theme.fg("accent", "[ ")}${coloredLabel}${this.theme.fg("accent", " ]")} `;
+      const active = this.focus === "tabs" || (this.focus === "select" && this.selectorMode === "source");
       return active ? this.theme.bg("selectedBg", colored) : colored;
     }).join(" ");
+  }
+
+  private canShowStatusKill(run?: RunRow): boolean {
+    return this.tab === "status" && run?.status === "running" && Boolean(run.runInstanceId) &&
+      this.renderedDirectRun?.run === run;
   }
 
   private renderContent(
     run: ActorInspector.ActorInspectorRunItem | undefined,
     width: number,
   ): string[] {
-    if (!run) return [this.theme.fg("muted", " No owned actor runs")];
-    if (this.tab === "control" && (this.focus === "list" || this.focus === "detail")) return this.renderControlContent(run, width);
-    if (this.focus === "detail") return this.renderTraceDetail(width);
+    if (!run) return [this.theme.fg("muted", !this.direct.isCurrent() ? " Inspector session unavailable" : " No owned actor runs")];
+    if (this.tab === "status" && (this.focus === "list" || this.focus === "detail")) return this.renderControlContent(run, width);
+    if (this.focus === "detail") return this.renderTraceDetail(run, width);
     if (this.tab === "trace") return this.renderTraceList(run, width);
     const selectedRun = run.run;
-    const stateDir = this.runStateDir(selectedRun);
-    const value = this.tab === "recipe"
-      ? ActorInspector.readActorInspectorRecipe(stateDir)
-      : this.controlDocument(run, stateDir);
+    const value = this.tab === "status" ? this.statusOverview(run)
+      : this.directList?.readRecipe(run) ?? { recipe: "unavailable" };
     const body = this.documentProjection(value, width);
+    if (this.canShowStatusKill(run)) {
+      const lastStripe = body.stripes.at(-1) ?? 0;
+      body.lines.push("", this.keyHints(["k", "Kill…"]));
+      body.stripes.push(lastStripe, lastStripe + 1);
+    }
     const identity = this.documentProjection({ selected_run_id: selectedRun }, width);
     const projection = {
       lines: [...identity.lines, ...body.lines],
@@ -764,12 +784,14 @@ export class ActorInspectorOverlay {
 
   private renderTraceList(run: ActorInspector.ActorInspectorRunItem, width: number): string[] {
     const items = this.traceItems(run);
-    const summary = this.traceCache!.journalSummary ??= RunsTrace.summarizeRunTraceJournal(
-      RunsTrace.readRunTraceJournal(this.runStateDir(run.run)));
-    const banner = summary.history_complete ? [] : [this.theme.fg("warning",
+    const selected = this.traceCache;
+    const journal = selected && this.stillSelected(selected, run) ? selected.view?.journal : undefined;
+    const summary = journal?.state === "observed" ? journal.summary : undefined;
+    const banner = !summary ? journal?.state === "absent" ? [] : [this.theme.fg("warning", " Trace unavailable")]
+      : summary.history_complete ? [] : [this.theme.fg("warning",
       width < visibleWidth(" ! Trace history incomplete:") ? " ! Trace incomplete…" : this.traceTableLine(
         ` ! Trace history incomplete: ${summary.compacted ? `${summary.compactions_total} compaction(s), ` : ""}${summary.dropped_event_count_exact ? summary.dropped_events : "unknown"} dropped event(s), ${summary.dropped_bytes} bytes`, width))];
-    if (items.length === 0) return [...banner, this.theme.fg("muted", " No Trace evidence")];
+    if (items.length === 0) return [...banner, this.theme.fg("muted", selected?.view ? " No Trace evidence" : " No admitted Trace rows")];
     if (this.selectedTraceId) {
       const selectedIndex = items.findIndex((item) => item.id === this.selectedTraceId);
       if (selectedIndex >= 0) this.rowIndex = selectedIndex;
@@ -806,7 +828,7 @@ export class ActorInspectorOverlay {
         : "  ";
       const chronology = item[TraceProjection.TRACE_ITEM_CHRONOLOGY];
       const sequence = chronology?.state === "available" ? chronology.ordinal : "?";
-      const row = `${prefix}${this.theme.fg("text", `#${sequence}`)} ${attention}${this.theme.fg("muted", item.source)}/${this.theme.fg(item.level === "error" ? "error" : "accent", item.kind)}  ${this.theme.fg("text", item.summary)}`;
+      const row = `${prefix}${this.theme.fg("text", `#${sequence}`)} ${attention}${this.theme.fg("muted", item.source)}/${this.theme.fg(item.level === "error" ? "error" : "accent", item.kind)}  ${this.theme.fg("text", inspectorRowText(item.summary))}`;
       const preview = this.traceTableLine(row, width);
       return this.focus === "list" && index === this.rowIndex
         ? this.theme.fg("accent", preview)
@@ -814,12 +836,16 @@ export class ActorInspectorOverlay {
     })];
   }
 
-  private renderTraceDetail(width: number): string[] {
-    if (!this.traceDetail) return [this.theme.fg("warning", " Trace row is no longer available")];
+  private renderTraceDetail(run: RunRow, width: number): string[] {
+    const selected = this.directTraceDetail;
+    if (!this.traceDetail || !selected || !this.stillSelected(selected.selection, run)) {
+      return [this.theme.fg("warning", " Trace row is no longer available")];
+    }
     const sequence = this.traceDetail[TraceProjection.TRACE_ITEM_SEQUENCE];
     const value = {
       ...(sequence !== undefined ? { projection_sequence: sequence } : {}),
       ...this.traceDetail,
+      detail: selected.detail,
       chronology: this.traceDetail[TraceProjection.TRACE_ITEM_CHRONOLOGY] ?? { state: "unavailable", reason: "metadata_unavailable" },
     };
     const projection = this.traceDetail.source === "agent" && this.traceDetail.kind === "agent.turn"
@@ -841,8 +867,10 @@ export class ActorInspectorOverlay {
     const bodies: Array<{ field: Array<string | number>; text: string }> = [];
     // Only typed SessionEvidenceTurn slots are bodies. Never inspect authored text for framing.
     const select = (item: unknown, field: Array<string | number>): unknown => {
-      if (typeof item === "string") { bodies.push({ field, text: item }); return extractedBody; }
-      return item;
+      if (typeof item !== "string") return item;
+      if (!item.isWellFormed()) return malformedSelectedText;
+      bodies.push({ field, text: item });
+      return extractedBody;
     };
     const record = value as Record<string, unknown>;
     const detail = record.detail;
@@ -864,8 +892,9 @@ export class ActorInspectorOverlay {
             if (!Array.isArray(result)) return [name, result];
             return [name, result.map((block, blockIndex) => {
               if (!block || typeof block !== "object" || block.type !== "text" || typeof block.text !== "string") return block;
-              select(block.text, [...field, blockIndex, "text"]);
-              return Object.fromEntries(Object.entries(block).filter(([slot]) => slot !== "text"));
+              const selected = select(block.text, [...field, blockIndex, "text"]);
+              return Object.fromEntries(Object.entries(block).flatMap(entry => entry[0] !== "text" ? [entry]
+                : selected === extractedBody ? [] : [["text", selected]]));
             })];
           }).filter(([, item]) => item !== extractedBody));
         })];
@@ -882,6 +911,7 @@ export class ActorInspectorOverlay {
     const copy = (item: unknown): unknown => {
       // UI-only value state: keep an own undefined slot visible, distinct from null or literal text.
       if (item === undefined) return { value_state: "undefined" };
+      if (typeof item === "string") return item.isWellFormed() ? item : malformedSelectedText;
       if (typeof item === "function") throw new TypeError("Inspector metadata must be selected own data");
       if (!item || typeof item !== "object") return item;
       if (Array.isArray(item)) return Array.from({ length: item.length }, (_, index) => {
@@ -895,14 +925,11 @@ export class ActorInspectorOverlay {
         if (!Object.hasOwn(descriptor, "value")) throw new TypeError("Inspector metadata must be selected own data");
         result[key] = copy(descriptor.value);
       }
-      return result;
+      // A substituted key could collide with a real key or be mistaken for a usable reference.
+      return Object.keys(result).some(key => !key.isWellFormed())
+        ? { value_state: "unavailable", reason: "malformed_selected_key" } : result;
     };
-    const document = new Document(copy(value), { version: "1.2", schema: "core", aliasDuplicateObjects: false });
-    visit(document, { Pair(_key, pair) {
-      if (isScalar(pair.key) && typeof pair.key.value === "string" && pair.key.value.includes("\uFEFF")) pair.key.type = "QUOTE_DOUBLE";
-    } });
-    return document.toString({ collectionStyle: "block", indent: 2, lineWidth: 0, directives: false,
-      defaultStringType: "PLAIN", doubleQuotedAsJSON: true });
+    return formatSelectedYamlMetadata(copy(value), "PLAIN");
   }
 
   private agentDetailProjection(value: unknown, width: number): { lines: string[]; stripes: number[] } {
@@ -924,7 +951,9 @@ export class ActorInspectorOverlay {
         append(new Markdown(segment.text, 0, 0, markdownTheme, { color: text => this.theme.fg("text", text) }).render(width), detailStripe);
       } else if (index === 0) {
         // Serialize root entries separately to retain root-field stripe provenance without parsing YAML rows.
-        Object.entries(segment.value as object).forEach(([key, item], stripe) => metadata({ [key]: item }, stripe));
+        const entries = Object.entries(segment.value as object);
+        if (entries.some(([key]) => !key.isWellFormed())) metadata(segment.value, 0);
+        else entries.forEach(([key, item], stripe) => metadata({ [key]: item }, stripe));
       } else {
         if (segments[index + 1]?.kind === "body") append([this.theme.fg("muted", "---")], detailStripe);
         metadata(segment.value, detailStripe);
@@ -934,85 +963,38 @@ export class ActorInspectorOverlay {
     return { lines, stripes };
   }
 
-  private controlDocument(
-    run: ActorInspector.ActorInspectorRunItem,
-    stateDir: string,
-  ): Record<string, unknown> {
-    return this.controlObservation(run, stateDir).document;
-  }
-
-  /** Every evidence read for a listed Run resolves inside the owner's session namespace. */
-  private runStateDir(run: string): string {
-    return ActorInspector.actorInspectorRunStateDir(this.stateRoot, this.ownerId, run);
-  }
-
-  private controlObservation(run: ActorInspector.ActorInspectorRunItem, stateDir = this.runStateDir(run.run)): ControlObservation {
+  private controlObservation(run: RunRow): ControlObservation {
+    const selected = this.focus === "list" || this.focus === "detail" ? this.directControlRun : this.directSelection(run);
+    if (!selected || !this.stillSelected(selected, run)) return this.directControlObservation(run);
     if (this.controlCache?.run === run.run && this.controlCache.generation === run.runInstanceId) return this.controlCache;
-    const meta = this.readRunMeta(stateDir);
-    const bound = Boolean(meta && !Array.isArray(meta) && run.runInstanceId && meta.run === run.run
-      && meta.run_instance_id === run.runInstanceId && meta.ownerId === this.ownerId);
-    const diagnostics: Array<{ reason: string; line?: number }> = [];
-    let actions: string[] = [];
-    if (!bound) diagnostics.push({ reason: "metadata_binding_unavailable" });
-    else {
-      try { actions = normalizeRecipeControl(meta.control) ?? []; }
-      catch { diagnostics.push({ reason: "invalid_action_declarations" }); }
-    }
-    const endpoint = bound ? RunControlDelivery.readRunControlEndpoint(stateDir, run.runInstanceId!) : undefined;
-    const journal = bound ? RunsControls.readRunControlJournalFromStateDir(stateDir) : { records: [], diagnostics: [] };
-    diagnostics.push(...journal.diagnostics.map(item => item.line === undefined
-      ? { reason: "unreadable_control_journal" } : { reason: "invalid_control_json", line: item.line }));
-    const now = Date.now();
-    const ids = new Map<string, number>();
-    for (const value of journal.records) {
-      if (value && typeof value === "object" && typeof (value as Record<string, unknown>).id === "string") {
-        const id = (value as Record<string, unknown>).id as string;
-        ids.set(id, (ids.get(id) ?? 0) + 1);
-      }
-    }
-    const accepted: Array<{ id: string; value: ControlProjection.ProjectedRunControl; age: number; reason?: string; parsedIndex: number }> = [];
-    for (const [parsedIndex, value] of journal.records.entries()) {
-      const classification = RuntimeTriage.classifyRuntimeControl(run, value, now);
-      if (classification.diagnostic) { diagnostics.push({ reason: classification.diagnostic.reason }); continue; }
-      const record = value as RunsControls.RunControlRecord;
-      if (record.run_instance_id !== run.runInstanceId) { diagnostics.push({ reason: "foreign_generation" }); continue; }
-      if (ids.get(record.id) !== 1) { diagnostics.push({ reason: "duplicate_control_id" }); continue; }
-      if (["queued_at", "delivered_at", "claimed_at", "handled_at", "failed_at"].some(field => {
-        const timestamp = (record as unknown as Record<string, unknown>)[field];
-        return (field === "queued_at" || timestamp !== undefined) && (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp)));
-      })) {
-        diagnostics.push({ reason: "invalid_record_timestamp" }); continue;
-      }
-      accepted.push({ id: record.id, value: ControlProjection.projectRunControl(record), parsedIndex,
-        age: Math.max(0, now - Date.parse(runControlStatusTimestamp(record as unknown as Record<string, unknown>, record.status) as string)),
-        reason: classification.stale?.reason });
-    }
-    const capacity = computeRunControlCapacity(journal.records);
-    const partial = diagnostics.length > 0;
-    const rows = accepted.filter(row => row.parsedIndex >= journal.records.length - 20).reverse();
-    const readiness = partial ? "data_unavailable" : run.status !== "running" ? "not_ready"
-      : !actions.length ? "unsupported" : capacity.backpressured ? "backpressure" : endpoint ? "ready_recorded_endpoint" : "not_ready";
-    const reason = partial ? "partial_observation" : run.status !== "running" ? "run_terminal"
-      : !actions.length ? "no_declared_actor_actions" : capacity.backpressured ? "pending_limit_reached"
-        : endpoint ? "recorded_endpoint_only_not_connection_proof" : "recorded_endpoint_unavailable";
-    this.controlCache = { run: run.run, generation: run.runInstanceId, rows, document: {
-      actor_control_readiness: readiness, reason, actor_actions: actions,
-      data_state: partial ? "partial" : "available", pending: bound ? capacity.pending : null,
-      pending_limit: capacity.limit, available: partial ? null : capacity.available,
-      backpressured: bound ? capacity.backpressured : null,
-      runtime_actions: bound ? run.status === "running" ? this.killRun && run.runInstanceId ? ["kill"] : [] : ["archive", "prune"] : [],
-      runtime_actions_note: "API capabilities; only existing Run-focus Kill is interactive",
-      request_history: { shown: rows.length, retained: journal.records.length, parsed_suffix_limit: 20,
-        partial: partial || journal.records.length > 20, coverage: "recent parsed journal records; malformed-line coverage unavailable; not complete lifetime history" },
-      request_navigation: "Enter opens requests; Down scrolls overview",
-      evidence: "Saved non-atomic observation; delivered != handled; handled != Run completion; stale never expires requests",
-      status: run.status, run_instance_id: run.runInstanceId,
-      journal_bytes: (() => { try { return statSync(RunsControls.runControlsFile(stateDir)).size; } catch { return null; } })(),
-      journal_limit: Limits.RUN_CONTROL_JOURNAL_MAX_BYTES,
-      stale_pending: accepted.filter(row => row.reason).length, diagnostics,
-      endpoint, recent_controls: rows.map(row => row.value),
+    return this.controlCache = this.directControlObservation(run, selected);
+  }
+
+  private statusOverview(run: RunRow): Record<string, unknown> {
+    const observation = this.controlObservation(run);
+    const selection = this.directSelection(run);
+    if (selection && !Object.hasOwn(observation, "progress")) observation.progress = selection.list.readProgress(selection.run);
+    const { status, data_state, capacity, service_readiness, service_ready_at, ...controls } = observation.document;
+    return { status, data_state, service_readiness, ...(service_ready_at === undefined ? {} : { service_ready_at }),
+      ...(selection && observation.progress ? observation.progress
+      : { duration: { state: "unavailable" }, execution: { state: "unavailable" } }),
+      ...(capacity === undefined ? {} : { capacity }), ...controls };
+  }
+
+  private directControlObservation(run: RunRow, selected?: DirectSelection): ControlObservation {
+    const reading = selected?.list.readControl(selected.run);
+    const rows = reading?.requests.map(row => ({ ...row, id: row.value.id })) ?? [];
+    return { run: run.run, generation: run.runInstanceId, rows, document: {
+      status: run.status,
+      data_state: !reading ? "unavailable" : reading.journal.partial ? "partial" : "available",
+      ...(reading ? { actor_actions: reading.actions, endpoint: reading.endpoint, journal: reading.journal,
+        capacity: reading.capacity, stale_pending: reading.stalePending, diagnostics: reading.diagnostics } : {}),
+      service_readiness: reading?.readiness.state ?? "unavailable",
+      ...(reading?.readiness.state === "listener_open_recorded" ? { service_ready_at: reading.readiness.at } : {}),
+      request_history: { shown: rows.length, retained: reading?.journal.retained ?? null, partial: !reading || reading.journal.partial },
+      evidence: "Recorded observation only; delivery is not handling; stale requests do not expire",
+      run_instance_id: run.runInstanceId,
     } };
-    return this.controlCache;
   }
 
   private selectedControl(observation: ControlObservation) {
@@ -1024,6 +1006,7 @@ export class ActorInspectorOverlay {
   private openControlList(run?: ActorInspector.ActorInspectorRunItem): void {
     this.focus = "list";
     this.rowIndex = 0;
+    this.directControlRun = run && this.directSelection(run);
     const observation = run ? this.controlObservation(run) : undefined;
     const first = observation?.rows[0];
     this.controlSelection = first ? { run: observation!.run, generation: observation!.generation, id: first.id } : undefined;
@@ -1062,9 +1045,11 @@ export class ActorInspectorOverlay {
       this.contentStripeIndices = projection.stripes.slice(this.detailScroll, this.detailScroll + this.contentViewportRows());
       return projection.lines.slice(this.detailScroll, this.detailScroll + this.contentViewportRows());
     }
-    const coverage = observation.document.request_history as { shown: number; retained: number; partial: boolean };
-    const banner = this.traceTableLine(` Requests ${coverage.shown}/${coverage.retained} parsed; recent20${coverage.partial ? "; partial" : ""}`, width);
-    if (!observation.rows.length) return [banner, " No requests", this.traceTableLine(" Saved observation; history may be partial", width)];
+    const coverage = observation.document.request_history as { shown: number; retained: number | null; partial: boolean };
+    const banner = this.traceTableLine(coverage.retained === null ? " Requests unavailable"
+      : ` Requests ${coverage.shown}/${coverage.retained} parsed; recent20${coverage.partial ? "; partial" : ""}`, width);
+    if (!observation.rows.length) return [banner, coverage.retained === null ? " No admitted observation" : " No requests",
+      this.traceTableLine(" Saved observation; history may be partial", width)];
     const index = selected ? observation.rows.indexOf(selected) : -1;
     const count = Math.max(1, this.contentViewportRows() - 2);
     const start = Math.max(0, index - Math.floor(count / 2));
@@ -1072,23 +1057,20 @@ export class ActorInspectorOverlay {
     this.contentStripeIndices = [0, 0, ...rows.map((_row, offset) => start + offset + 1)];
     if (index >= start) this.contentSelectedRows.add(index - start + 2);
     return [banner, this.traceTableLine(index < 0 ? " Selection unavailable; arrows select a request" : " Status | action | status age | error/stale", width),
-      ...rows.map(row => this.traceTableLine(`${row === selected ? "▶" : " "} ${row.value.status} | ${row.value.action} | ${Math.floor(row.age / 1000)}s | ${row.value.error ?? row.reason ?? ""}`, width))];
+      ...rows.map(row => this.traceTableLine(`${row === selected ? "▶" : " "} ${row.value.status} | ${inspectorRowText(row.value.action)} | ${Math.floor(row.age / 1000)}s | ${inspectorRowText(row.value.error ?? row.reason ?? "")}`, width))];
   }
 
-  private allTraceItems(run?: ActorInspector.ActorInspectorRunItem): TraceProjection.TraceItem[] {
+  private allTraceItems(run?: RunRow): readonly TraceProjection.TraceItem[] {
     if (!run) return [];
-    if (
-      this.traceCache?.run === run.run &&
-      this.traceCache.runInstanceId === run.runInstanceId
-    ) {
-      return this.traceCache.items;
+    const cached = this.traceCache;
+    if (cached && (this.focus === "list" || this.focus === "detail" || cached.run === run)) {
+      return this.stillSelected(cached, run) ? cached.view?.items ?? [] : [];
     }
-    const items = this.readTrace(this.runStateDir(run.run), {
-      limit: 100,
-      source: "all",
-    });
-    this.traceCache = { run: run.run, runInstanceId: run.runInstanceId, items };
-    return items;
+    const selection = this.directSelection(run);
+    if (!selection) return [];
+    const view = selection.list.readTrace(run);
+    this.traceCache = { ...selection, view };
+    return view?.items ?? [];
   }
 
   private traceSources(run?: ActorInspector.ActorInspectorRunItem): TraceProjection.TraceSourceFilter[] {
@@ -1102,18 +1084,10 @@ export class ActorInspectorOverlay {
     return sources[this.traceSourceIndex] ?? "all";
   }
 
-  private traceItems(run?: ActorInspector.ActorInspectorRunItem): TraceProjection.TraceItem[] {
+  private traceItems(run?: RunRow): readonly TraceProjection.TraceItem[] {
     const source = this.traceSource(run);
     const items = this.allTraceItems(run);
     return source === "all" ? items : items.filter((item) => item.source === source);
-  }
-
-  private readRunMeta(stateDir: string): Record<string, unknown> {
-    try {
-      return JSON.parse(readFileSync(path.join(stateDir, "run.json"), "utf8")) as Record<string, unknown>;
-    } catch {
-      return {};
-    }
   }
 
   private documentProjection(
@@ -1124,7 +1098,7 @@ export class ActorInspectorOverlay {
     const selected = this.metadataText(value);
     const descriptors = value && typeof value === "object" && !Array.isArray(value)
       ? Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable) : [];
-    const sections = descriptors.length
+    const sections = descriptors.length && descriptors.every(([key]) => key.isWellFormed())
       ? descriptors.map(([key, descriptor]) => this.metadataText({ [key]: descriptor.value }))
       : [selected];
     const lines: string[] = [];
@@ -1174,6 +1148,10 @@ export class ActorInspectorOverlay {
     return items.map(([keys, description]) => hint(keys, description)).join(divider);
   }
 
+  private statusKillHint(): Array<[string, string]> {
+    return this.canShowStatusKill(this.renderedDirectRun?.run) ? [["k", "Kill"]] : [];
+  }
+
   private renderKeyHints(killConfirmation = false): string {
     if (killConfirmation) {
       return this.keyHints(["←→/tab", "choose"], ["enter", "pick"], ["y", "kill"], ["esc/n", "cancel"]);
@@ -1184,14 +1162,14 @@ export class ActorInspectorOverlay {
     if (this.focus === "detail") {
       return this.keyHints(["↑↓/pgup/pgdn", "scroll"], ["←/esc", "back"]);
     }
-    if (this.tab === "control" && this.focus === "document") {
-      return this.keyHints(["↑↓/pgup/pgdn", "scroll"], ["enter", "requests"], ["←/esc", "tabs"]);
+    if (this.tab === "status" && this.focus === "document") {
+      return this.keyHints(...this.statusKillHint(), ["↑↓/pgup/pgdn", "scroll"], ["enter", "requests"], ["←/esc", "tabs"]);
     }
-    if (this.tab === "control" && this.focus === "list") {
+    if (this.tab === "status" && this.focus === "list") {
       return this.keyHints(["↑↓/pgup/pgdn", "row"], ["→/enter", "YAML"], ["←/esc", "tabs"]);
     }
-    if (this.tab === "control" && this.focus === "tabs") {
-      return this.keyHints(["←→", "tabs"], ["↓", "overview"], ["enter", "requests"], ["esc", "close"]);
+    if (this.tab === "status" && this.focus === "tabs") {
+      return this.keyHints(...this.statusKillHint(), ["←→", "tabs"], ["↓", "overview"], ["enter", "requests"], ["esc", "close"]);
     }
     if (this.focus === "document") {
       return this.keyHints(["↑↓/pgup/pgdn", "scroll"], ["↑ at top", "tabs"], ["←/esc", "tabs"]);
@@ -1202,7 +1180,7 @@ export class ActorInspectorOverlay {
     if (this.focus === "runs") {
       const items: Array<[string, string]> = [["←→", "run"], ["↓", "tabs"], ["enter", "list"]];
       const run = this.runs()[this.runIndex];
-      if (this.killRun && run?.status === "running" && run.runInstanceId) items.push(["k", "kill"]);
+      if (run?.status === "running" && run.runInstanceId) items.push(["k", "kill"]);
       items.push(["esc", "close"]);
       return this.keyHints(...items);
     }

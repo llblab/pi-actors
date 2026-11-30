@@ -3,12 +3,11 @@
 | Item | Value |
 | --- | --- |
 | Status | Adopted project-wide design standard |
-| Version | r2, 2026-11-20 |
+| Version | r3, 2026-11-20 |
 | Scope | Presentation only: no new machine protocol, Recipe schema, source permission or release claim |
-| Per-surface implementation status | [Runtime Output Projection Map](./output-projection-map.md) |
 | Rollout and acceptance work | [BACKLOG.md](../BACKLOG.md) |
 
-This document is the normative presentation standard. What is already migrated, still on an earlier layout, or accepted on which host lives in the projection map and the backlog, never here, so design adoption is not mistaken for runtime delivery.
+This document is the normative presentation standard. Source and tests establish implemented behavior; the backlog tracks remaining acceptance. Design adoption is not runtime delivery.
 
 **The rule in one line:** structured inputs stay JSON; runtime-authored output metadata is block YAML; authored text stays unchanged Markdown outside that metadata.
 
@@ -43,30 +42,31 @@ Out of scope: machine JSON, canonical journals, SDK DTOs, parameter schemas, nat
 
 ## Document Envelope and YAML Syntax
 
-Framing depends only on whether the output has a separate selected text body:
+Framing depends on which parts the runtime actually selected:
 
 - **Metadata only** — bare YAML: no `---`, no code fence, no empty frontmatter. Routine tool, spawn, attachment and registration receipts usually take this form; they report invocation facts, not the Actor's eventual result.
 - **Metadata plus body** — exactly one `---` line above and below the YAML header, then the selected text at the left margin. The delimiters separate two languages; the body is neither a YAML scalar nor fenced.
+- **Body only** — emit the selected text unchanged, without an empty header, compiler delimiters or a compiler-added fence. Host invocation spacing remains separate.
 
-Choose by **actual body presence**, not by sync versus async execution: an async launch receipt can be metadata-only and a sync tool can carry text. Do not invent filler prose, trim selected content, or infer the case by parsing it. This is one presentation with body-dependent framing, not two selectable formats.
+Choose by actual part presence, not by sync versus async execution: an async launch receipt can be metadata-only and a sync tool can carry text. Do not invent filler prose, trim selected content, or infer the case by parsing it. These are framing cases, not selectable formats.
 
 Syntax:
 
 - One entity is one YAML 1.2 block mapping of descriptive `key: value` fields with two-space nesting and stable semantic order. Sequence markers (`- `) appear only for real sequences, never before every field. No pseudo-YAML grammar, non-empty flow collections, tags, anchors or alternate document formats.
 - Empty `[]`/`{}` and quoted scalars keep their types; never replace an empty collection with null, absence or an invented status.
 - Nest naturally related facts (model/thinking provenance, references, Run-file locations). Strings, null, booleans and numbers keep their meaning; syntax never changes an opaque id, ordering, field semantics or permission.
-- **Quoting:** plain unambiguous scalars are unquoted (`run: review-0`, `state: done`, paths). Quote a string only when its value is ambiguous, contains structurally significant characters, or is the unknown index `"?"`.
-- Runtime-owned multiline metadata uses a proper round-trippable YAML block scalar. Authored reports stay outside metadata; selected diagnostic or advice text stays content and is never parsed into fields or actions.
+- Mapping keys are unique at every depth. Never emit duplicates or accept a runtime header by silently taking the first or last value.
+- **Quoting:** A string key or value may be plain only if its spelling is syntactically safe in that position and every compatibility resolver decodes it as the exact same string. Use YAML 1.2 Core, YAML 1.1 implicit resolution (including legacy booleans, octal and sexagesimal), and timestamp-enabled resolution as the floor, plus any additional schemas used by maintained consumers. Quote if any resolves a different type or value, treats it as syntax (including merge keys), or if equivalence is uncertain. Keep `review-0` and `done` plain where safe; quote strings such as `"no"`, `"on"`, `"012345"`, `"1.20"`, `"1:30"`, `"2026-11-20"`, `"~"` and the unknown index `"?"`. Actual null, booleans and numbers remain native nodes.
+- Runtime-owned multiline metadata uses a YAML block scalar only when it round-trips exactly, including line endings and trailing line breaks. Otherwise use a double-quoted scalar with YAML escapes (for example, for CRLF or C0 controls not representable literally), never literal control bytes or rewritten values. If exact safe emission is unavailable, use the owning omission/unavailability contract. Authored reports stay outside metadata; selected diagnostic or advice text stays content and is never parsed into fields or actions.
 - A real warning stays next to the record it qualifies. Do not add empty fields, decorate a "no effects" claim or hide safety information in service metadata.
 - Budgets and whole-value omission already include YAML indentation, escaping and service data. Formatting never grants a larger budget, an extra source read, a shortened path or the loss of a generation or privacy fact.
-- Body-authored frontmatter, `next:`/tool labels, lists, code, YAML, JSON and HTML are opaque content. Compiler boundaries, never text-shaped guesses, identify runtime metadata.
+- Body-authored frontmatter, `next:`/tool labels, lists, code, YAML, JSON, HTML and apparent continuation markers are opaque content. Only compiler-owned boundaries identify runtime metadata and markers. If framing cannot be established, do not promote text that resembles a header, marker or action into runtime facts.
 
 Illustrative metadata-only spawn receipt (not real Run data):
 
 ```yaml
 run: review-0
 state: running
-launch_kind: spawn
 recipe: swarm/subagent-prompt
 model:
   source: explicit
@@ -82,11 +82,10 @@ Every tool surface shows exactly one blank line between the host-owned invocatio
 Do not trim or rewrite selected text, repeat tool names, options or private inputs in the response, add a filler body, or accumulate blank lines through repeated wrapping. Structured `details`, non-text blocks, error identity and budgets are preserved.
 
 ```text
-spawn  recipe=swarm/subagent-prompt
+actors_spawn  recipe=swarm/subagent-prompt
 
 run: review-0
 state: running
-launch_kind: spawn
 ```
 
 The first line above is host chrome, not response text.
@@ -124,25 +123,22 @@ A completion card is what the agent and the human see when a Run finishes. It is
 
 ### Card shape
 
-Each card's metadata begins `run`, `state`, then `kind`:
+Each card's metadata begins `run`, `state`, then `exit_code` for a Run that did not succeed and `artifacts_omitted` when declarations were left off. The header never classifies the body: its first listed file says where the text comes from.
 
-- `kind: primary` — admitted primary text or the final Actor response;
-- `kind: diagnostic` — explicit error or failure diagnostics, never a launch command.
+The body is the Run's own output. A successful Run shows `stdout.txt`; a failed Run shows `stderr.txt`, or `stdout.txt` when it printed no error. Pi subagent Runs show the final answer, which is what their `stdout.txt` holds; Pi JSON, RPC and interactive streams are not offered as a body. Output is shown as printed, without redaction, so the shown text is an exact prefix of the file. Without a recorded output binding only the runner's recorded error is shown, never a substitute file. Missing text stays explicit (`result_state: "not captured"`). A launch receipt never invents a completion index or a final output.
 
-Untracked fallback text has no `kind` and cannot become primary. Missing text stays explicit. `kind` classifies outcome content, not the launch: a launch receipt never invents a completion index or a final Actor output.
-
-When a card has a body, the admitted Markdown follows the closed header at the left margin: no `#N` heading, no `result:`/`preview:` wrapper, no whole-body fence, and exactly one blank line between cards.
+When a card has a body, it follows the closed header at the left margin: no `#N` heading, no `result:`/`preview:` wrapper, no whole-body fence. Between cards, the compiler contributes the separator for one blank line: two LFs after a framed card's final body/marker, or one LF after bare metadata's own terminating LF. Additional visible blank lines from selected body bytes stay intact. Never trim the body to enforce a visual line count.
 
 **Display index.** Prepend a packet-local `index` only when two or more cards are shown. A single shown card has no index, even when other results were omitted. An unavailable index is the string `"?"`, never a fabricated zero. A display index is not a member index, generation or global counter.
 
 ### Rooted completion files
 
-`files` tells the agent which files are worth opening and why. It is a sequence of groups, each with one literal `root` and relative `entries[].path`:
+`files` is a sequence of groups, each with one literal `root` and relative `entries[].path`:
 
-- **What is listed:** the retained primary, diagnostic and inventory sources; declared artifacts; observed `context-index.json`, `result.json` and `execution.json` as metadata fallback. Not every technical file.
-- **What an entry carries:** `path`, an optional logical `name`, and a concise `status` only when the filename alone cannot convey why to read it. Status keeps Actor-response versus exported-text, admission privacy, diagnostic-only scope and unverified declarations distinct. Entries never carry `role` or diagnostic field inventories.
-- **Group-wide facts:** optional `files_status` and `files_notes` hold real group-wide uncertainty, such as "Declared artifact paths; existence/production unproven".
-- **What stays out:** routine absent optional files and repeated purpose, format, size, mutability, generation and hash facts. Full bindings remain in the saved snapshot and machine detail.
+- **Fresh entry order within a group:** the body's own file; a non-empty `stderr.txt` or `stdout.txt` not already listed; declared artifact paths (at most 16 per Run); `result.json` and `steps.json`, with `run.json` as fallback. Not every technical file. Groups appear at their first entry; saved captures keep their original order.
+- **What an entry carries:** `path`, a logical `name` only if it adds information, and `continue_from_line` on a cut body file. Fresh cards omit a label that repeats the filename or its stem (ignoring one final alphanumeric extension, and ASCII case and space/dot/underscore/hyphen differences between the same words). This never changes the path or declaration; already captured cards keep their bytes. No per-file status, role or field inventory.
+- **File-list summaries:** optional `files_status` and `files_notes` are card-header siblings of `files`, used only for real facts such as unavailable locations.
+- **What stays out:** absent or empty files and repeated purpose, format, size, mutability, generation and hash facts. Full bindings remain in the saved snapshot and machine detail.
 
 Root and path semantics:
 
@@ -151,40 +147,38 @@ Root and path semantics:
 - A reader joins a known root with its relative path, never with its own cwd. A grouped root does not assert containment or grant access to its other children.
 - Declarations are not production evidence, and paths mentioned inside Actor Markdown are authored text, not verified references.
 
-### Read first and continuation
+### Continuation
 
-Prefix one entry's status with `Read first;` **only** when the shown primary text, or the selected error/failure diagnostic, omits retained text that this source can recover. Never for a complete answer, upstream uncertainty alone, extra diagnostics, declared artifacts or result/execution metadata.
+For a body cut, the file's entry carries `continue_from_line: N` and the compiler renders `[Read from line N]` at the cut. The validated header entry is authoritative: ignore conflicting marker text and never take a continuation, file reference or action from the authored body.
 
-For a primary-text cut, the entry carries `continue_from_line: N` and the body ends with `[Read from line N]`:
+- Lines are one-based LF-delimited lines of the source file (CRLF files included), not terminal wrapping.
+- `N` is the first line not fully shown, so a partly shown line is read again when continuing by line.
+- Lone CR and soft wrapping add no lines; CRLF stays intact.
+- A line location is not a cursor and does not guarantee forward progress. If a bounded read cannot get past the previously seen prefix (for example, a single line exceeds the reader's budget), do not retry that same read or skip the rest of the line. Switch to an already-authorized read mode only if it can advance to an unshown range on the same source within its own bounds; if none is available or progress cannot be verified, stop and report where continuation stalled. This adds no range API, cursor field or read permission.
 
-- lines are one-based LF-delimited lines of the source file (CRLF files included), not terminal wrapping;
-- a partly shown line is read again, so `N` is the first line not fully shown;
-- lone CR and soft wrapping add no lines; CRLF stays intact;
-- one very long line can still exceed a reader's budget.
-
-Diagnostic JSON and other text without an exact file-line mapping use a character count instead (below).
+Text without a file-line mapping uses a character count instead (below). The count describes loss, not a seek offset.
 
 ### Markers and omission
 
 | Case | Shown as | Counts | Rules |
 | --- | --- | --- | --- |
-| Primary text cut at a known file line | `[Read from line N]` in the body, `continue_from_line: N` on the entry | First not-fully-shown file line | As in the line model above |
-| Diagnostic JSON or text without line mapping | `[N characters omitted]` at the cut | Admitted Unicode scalars | No added ellipsis; no clipping counters in YAML |
-| Unknown upstream completeness or privacy | Header `text_warnings` | None | No invented count and no claim of known positive loss |
+| Output cut at a known file line | `continue_from_line: N` on the entry; `[Read from line N]` at the cut | First not-fully-shown file line | Header wins; the marker is not a cursor |
+| Text without line mapping | `[N characters omitted]` at the cut | Shown-source Unicode scalars | No added ellipsis; no clipping counters in YAML |
+| Unknown upstream completeness | Header `text_warnings` | None | No invented count and no claim of known positive loss |
 | Complete text with no known loss | Nothing | — | Never manufacture an exact zero for unproven completeness |
 
-Counts cover only already-authorized, privacy-projected text: never hidden secrets, discarded upstream lengths, UTF-16 units or bytes. A known local count and unknown upstream loss stay distinct when both apply. Only the exact cut marker may follow a body; every other runtime fact stays in the header.
+Counts never include discarded upstream lengths, UTF-16 units or bytes. A known local count and unknown upstream loss stay distinct when both apply. Only the exact cut marker may follow a body; every other runtime fact stays in the header.
 
 ### Placement, budgets and delivery
 
-- All runtime metadata sits above the Markdown: no service footer, appended file list or trailing warning. Packet-level omission and inventory facts go in the first header.
+- All runtime metadata sits above the body: no service footer, appended file list or trailing warning. Packet-level omission and inventory facts go in the first header.
 - The fixed 48 KiB packet budget covers every root, entry and compiler hint across up to 64 shown cards and 256 captured members. Run identity and recorded state come first, outcomes outrank optional file rows, whole omitted rows stay explicitly covered, and no path is ever shortened.
 - Successful automatic delivery adds no receipt, outer counters, `members` wrapper, batch caption, time window, status copies or standing "full map" instruction. Real failures stay reportable.
 - Fresh packets carry only a minimal packet identity and relative body/marker lengths in YAML metadata, with no compiler HTML tail. That data is display and correlation consistency, not authenticity, read permission or acceptance.
 
 ### Rendering
 
-The compact TUI renders compiler headers and markers as literal text and each body as independent native Markdown, so an unfinished fence, list or quote in one body cannot consume the next card. Expansion, or an invalid or missing hint, reveals the original full text. Rendering never rewrites source bodies or retained coverage facts.
+The compact TUI renders compiler headers and markers as literal text and each body as independent native Markdown, so an unfinished fence, list or quote in one body cannot consume the next card. The compact card has no expansion footer. Expansion, or an invalid or missing hint, reveals the original full text. Rendering never rewrites source bodies or retained coverage facts.
 
 ### Example
 
@@ -195,20 +189,14 @@ Illustrative two-card packet (not real Run data):
 index: 0
 run: review-0
 state: done
-kind: primary
 files:
-  - root: /home/user/.pi/agent/tmp/pi-actors/runs/session-a/review-0
+  - root: /home/user/.pi/agent/tmp/pi-actors/0123456789abcdef/review-0
     entries:
-      - status: "Read first; Actor response; admission privacy"
-        path: evidence/primary.txt
+      - path: stdout.txt
         continue_from_line: 143
+      - path: report.md
       - path: result.json
-      - path: execution.json
-  - root: /home/user/project/reports
-    entries:
-      - name: report
-        path: review.md
-files_status: "Declared artifact paths; existence/production unproven"
+      - path: steps.json
 ---
 
 ## Review
@@ -220,24 +208,24 @@ The package is ready. The report covers the two remaining warnings.
 index: 1
 run: build-0
 state: failed
-kind: diagnostic
+exit_code: 3
 files:
-  - root: /home/user/.pi/agent/tmp/pi-actors/runs/session-a/build-0
+  - root: /home/user/.pi/agent/tmp/pi-actors/0123456789abcdef/build-0
     entries:
-      - status: "Recorded diagnostic metadata only; admission privacy"
-        path: evidence/result-diagnostics.json
+      - path: stderr.txt
+      - path: stdout.txt
       - path: result.json
+      - path: steps.json
 ---
 
 Module was not found.
-[120 characters omitted]
 ```
 
 ## Text, Clipping and Omission Elsewhere
 
 Outside completion cards, previews follow their existing owners:
 
-- A derived preview with a known omission fact uses YAML `omitted: "<N> chars"`, counting Unicode code points removed from already-authorized, privacy-projected source at the declared stage.
+- A new derived preview with a structured known omission fact uses YAML `omitted_chars: 120` (a non-negative integer), counting Unicode code points removed from already-authorized, privacy-projected source at the declared stage. Unknown loss stays separate; never encode it as zero. A legacy `omitted: "120 chars"` string is retained for exact replay, not emitted as the new field shape. This rule does not add YAML clipping counters to completion cards.
 - Inline annotations, where an owner uses them, read `[omitted: N chars]` or `[omitted: unknown]`.
 - Where an owner already uses gap ellipses, U+2026 marks the cut boundary: after a retained prefix, before a retained suffix, on both sides of a removed interior gap, or at both ends of a middle excerpt. A combined count means the total omitted content, not a count repeated per end.
 
@@ -245,20 +233,20 @@ These are presentation patterns, not permission to select a suffix or middle the
 
 ## Service Framing Is Not Authored Content
 
-Fresh readable output carries no pi-actors HTML-comment transport framing. Service data that must travel in content is reduced to its proven minimum (one packet identity plus the relative body/marker segmentation needed to keep opaque content separate) and placed in the YAML header. Do not carry duplicate block tables, derived range tables, prefix digests or default-inactive numbering payloads.
+Fresh readable output carries no pi-actors HTML-comment transport framing. Service data that must travel in content is reduced to its proven minimum (one packet identity plus the relative body/marker segmentation needed to keep opaque content separate) and placed in the YAML header. Do not carry duplicate block tables, derived range tables or prefix digests.
 
-Saved layouts keep their HTML compiler frames and markers, and older installed runtimes may still emit them. Never strip them by regex, infer authenticity from a hash, erase Actor-authored HTML, move warnings out of view, or rewrite historical messages to look uniform. A replacement carrier ships only after replay, model-context recovery, full-content binding, independent boundaries, fallback and fixed budgets are proven equivalent; otherwise keep the existing mechanism and name the blocker.
+Never strip authored markup by regex, infer authenticity from a hash, erase Actor-authored HTML, move warnings out of view, or rewrite historical messages. A replacement carrier ships only after replay, model-context recovery, full-content binding, independent boundaries, fallback and fixed budgets are proven equivalent.
 
 ## Compatibility and Trust Boundaries
 
 - **Adoption is not conformance.** Current source, compiled and loaded-host behavior must stay distinguishable from this target.
-- **Saved history is immutable.** Captured completion and steer packets replay with their original codec and exact bytes; steer envelopes replay their saved content directly. Do not relabel, migrate or reformat journals or session messages. Retained encoding identifiers are internal replay data, not alternate AX products — see [retained capture compatibility](./coordinator-delivery.md#retained-capture-compatibility).
-- **New captures need their own path.** A fresh read-time projection over admitted data may update its current summary without changing canonical fields; a new capture layout needs a distinct admitted path in its owner. Never reinterpret an existing aspect such as `bracketed_omissions_v1`. Old strings cannot supply original counts or a privacy certificate ([legacy disclosure boundary](./run-supervision.md#legacy-completion-disclosure-boundary)).
+- **Saved history is immutable.** Captured completion and steer packets are never rewritten; steer envelopes replay their saved content directly. Only the supported completion format gets the structured renderer; unrecognized cards in resumed history stay plain text.
+- **New captures need their own path.** A fresh read-time projection over admitted data may update its current summary without changing canonical fields; a new capture layout needs a distinct admitted path in its owner. Old strings cannot supply original counts or a privacy certificate ([legacy disclosure boundary](./run-supervision.md#legacy-completion-disclosure-boundary)).
 - **Formatting grants nothing.** Privacy, ownership, generation fencing, source selection and native or clock authority are separate from presentation. A DTO, path or readable old manager is not permission. Verbose output is recipient-scoped, not a raw-data escape hatch, and rendering a nicer record never enables a policy, retry, source read or refresh.
 
 ## Implementation Owners
 
-Each projection stays with its cohesive owner; the [projection map](./output-projection-map.md) records the audited functions, egress paths and test owners.
+Each projection stays with its cohesive owner. See the [implementation protocol](../AGENTS.md#key-domains) for current owner boundaries.
 
 - `tools-message.ts` — Control receipts, refusals and conservative public errors.
 - `tools-response.ts`, `tools-spawn.ts`, `tools-local.ts` — shared response primitives, launch and runtime-tool presentation. `renderYamlMetadata` is the bounded block-YAML foundation (49,152-byte ceiling, at most 64 nesting levels); those limits are not caller allowances.
@@ -273,8 +261,9 @@ Do not add a generic presentation authority, lifetime registry or second status 
 For each implementation slice:
 
 - Compare the same admitted facts in tool text, Inspector and agent context; presentation differences must not change meaning or permission.
-- Cover flat records, justified nesting, opaque Markdown with its own lists and keys, literal code, long and empty values, absent optional facts and complete references.
-- Check exact and unknown omission classes, Unicode boundaries, unchanged source bytes and byte-exact old-format replay under the real budget.
+- Cover the three framing cases, flat records, justified nesting, literal code, long and empty values, absent optional facts and complete references. Exercise quote-sensitive string keys and values alongside native numbers, booleans, null and empty collections. For the actual emitter, parse the header alone with every maintained consumer parser/configuration and exercise the compatibility resolver floor above. Assert typed deep equality with the selected metadata, including exact strings, C0 escapes, CRLF and trailing line breaks. Check keys as typed nodes or map keys before any object-key coercion; verify duplicate keys cannot create a first- or last-wins header. Header round-trip is a separate property from unchanged body/source bytes.
+- Use adversarial bodies with a line exactly `---`, setext headings, horizontal rules, fake `next:` fields, future-looking read/cut markers and lookalike HTML compiler frames. Check validated segmentation and expanded bytes, that only actual compiler fields/markers inform continuation and action selection, and that invalid framing does not turn authored lookalikes into fallback authority.
+- Check exact and unknown omission classes, Unicode boundaries, unchanged source bytes and byte-exact old-format replay under the real budget. Include an over-budget LF/CRLF line: repeated partial data must lead to a verified advancing read on the same source or an explicit stop, not repetition or a skipped suffix. Exercise a saturated packet at the 64-candidate boundary with long valid literal roots: verify the complete 48 KiB UTF-8 bound, whole paths or explicit omission, preserved outcome priority and inventory recovery. Include a mixed admitted outcome and a file list with both observed locations and unverified declarations. Test separator bytes independently of authored trailing blank lines.
 - Preserve owning scenarios, assertions and teardown, and replay the same properties against source and the npm-packed package rather than a duplicate harness.
 - Verify keys, indentation, table fallback, focus, scroll, selection and safety notices at narrow, medium and wide widths. Authorized terminal and phone observation stays separate from headless checks.
 - Reconcile implementation notes, agent-facing Skills, human references and the backlog without presenting design adoption as runtime delivery.

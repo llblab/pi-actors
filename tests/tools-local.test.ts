@@ -1,5 +1,8 @@
 /** Mirrors lib/tools-local.ts; controlled ports prove error presentation, not native actuation. */
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { parseDocument } from "yaml";
 import type { RegisteredTool } from "../lib/config.ts";
@@ -9,6 +12,28 @@ const config: RegisteredTool = {
   args: ["mode"], argTypes: { mode: { kind: "enum", values: ["check", "fix"] } },
   defaults: { mode: "check" }, description: "Controlled error boundary", name: "boundary", template: "check {mode}",
 };
+
+test("A registered tool checks its own source without a usage journal", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pa-tool-source-"));
+  const sourcePath = join(root, "boundary.json");
+  try {
+    let calls = 0;
+    const tool = createRuntimeToolDefinition({ ...config, sourcePath }, async () => {
+      calls++;
+      return { stdout: "ok", stderr: "", code: 0, killed: false };
+    });
+    const invoke = () => tool.execute("source-check", {}, undefined, undefined, { cwd: root });
+    await assert.rejects(invoke, /source is missing or invalid/);
+    await writeFile(sourcePath, "[1]");
+    await assert.rejects(invoke, /source is missing or invalid/);
+    assert.equal(calls, 0);
+    await writeFile(sourcePath, JSON.stringify({ template: config.template }));
+    await invoke();
+    assert.equal(calls, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("Runtime executor failures retain the original cause and details even when their text resembles argument validation", async () => {
   for (const recipe of [undefined, { template: "check {mode}" }]) {
@@ -121,7 +146,7 @@ test("Runtime async handoff faults preserve their cause while caller normalizati
   });
   const context = {
     cwd: "/controlled",
-    get onSupervisionClockCaptured(): never { handoffReads++; throw error; },
+    get launchRun(): never { handoffReads++; throw error; },
   };
   await assert.rejects(definition.execute("bad-input", { mode: "delete" }, undefined, undefined, context), /Invalid arguments[\s\S]*Expected call shape/);
   assert.equal(handoffReads, 0, "Caller normalization refuses before launcher options are read");

@@ -4,8 +4,8 @@
  * Owns register/update/delete validation, persistence, runtime side effects, and result payloads
  */
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 
 import * as CommandTemplates from "./command-templates.ts";
 import * as Config from "./config.ts";
@@ -28,7 +28,6 @@ export interface RegisterToolInput {
   name?: string;
   description?: string;
   async?: boolean;
-  expose?: boolean;
   template?: CommandTemplates.CommandTemplateValue | null;
   from?: string;
   defaults?: Record<string, unknown>;
@@ -46,7 +45,6 @@ export interface RegisterToolResultDetails {
   callable_now?: boolean;
   defaults?: Record<string, string>;
   host_registered?: boolean;
-  kind?: "retained_recipe";
   recipe?: string;
   result?: "retained";
   next_actions?: string[];
@@ -151,29 +149,8 @@ function activationBoundary(
   return "callability_verification";
 }
 
-function recipeDoctorAction(source: string): string {
-  return /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(source)
-    ? `actors_inspect target=recipes view=doctor identity=${source}`
-    : "actors_inspect target=recipes view=doctor";
-}
-
-function registrationNextActions(
-  tool: string,
-  source: string,
-  callableNow: boolean,
-): string[] {
-  if (callableNow) {
-    return [
-      `call tool ${tool}`,
-      `actors_inspect target=tool:${tool} view=status`,
-    ];
-  }
-  return [
-    `actors_inspect target=tool:${tool} view=status`,
-    ...(source === "template" || source === "draft"
-      ? []
-      : [recipeDoctorAction(source)]),
-  ];
+function registrationNextActions(tool: string, callableNow: boolean): string[] {
+  return callableNow ? [`call tool ${tool}`] : [`actors_tool_register name=${tool} update=true`];
 }
 
 const REGISTRY_METADATA_BUDGET = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
@@ -234,10 +211,7 @@ function registrationReceiptText(data: {
   const warnings = data.warnings.length ? sequence("warnings", data.warnings) : undefined;
   const nextWellFormed = data.next.isWellFormed();
   const omittedNext = omission("next_action", 1, !nextWellFormed);
-  // This producer knows only its existing status hint; invocation advice stays opaque.
-  const next = part(nextWellFormed
-    ? data.callable ? { instruction: data.next } : { next: { tool: "actors_inspect", target: `tool:${data.tool}`, view: "status" } }
-    : omittedNext, omittedNext);
+  const next = part(nextWellFormed ? { instruction: data.next } : omittedNext, omittedNext);
   const render = () => renderPart({ ...tool.selected, result: data.result, ...source.selected, callable_now: data.callable,
     ...(data.boundary === undefined ? {} : { activation_boundary: data.boundary }), ...required.selected, ...optional.selected,
     ...(warnings ? warnings.selected : {}), ...next.selected });
@@ -268,26 +242,24 @@ function registrationTransactionFailureText(stage: string, generation: string, s
   return growRegistryDocument(render, [selectedError, selectedGeneration, selectedSummary]);
 }
 
-function candidateAdmissionFailureText(data: { kind: "source"; source: string; diagnostics: string; summary: string; instruction: string } | { kind: "recipe"; diagnostics: string }): string {
+function candidateAdmissionFailureText(data: { kind: "source"; source: string; diagnostics: string; summary: string } | { kind: "recipe"; diagnostics: string }): string {
   const diagnostics = registrySelected("diagnostics_summary", data.diagnostics);
   const source = data.kind === "source" ? registrySelected("source", data.source) : undefined;
   const summary = data.kind === "source" ? registrySelected("active_skills_summary", data.summary) : undefined;
-  const instruction = data.kind === "source" ? registrySelected("instruction", data.instruction) : undefined;
   const render = (): RegistryMetadata => ({ field: "recipe", ...(source ? source.selected : {}),
     result: data.kind === "source" ? "Recipe source validation failed." : "Tool recipe validation failed.",
-    ...diagnostics.selected, ...(summary ? summary.selected : {}), ...(instruction ? instruction.selected : {}) });
+    ...diagnostics.selected, ...(summary ? summary.selected : {}) });
   // Preserve fitting diagnostics before large optional source/context/advice fields.
-  return growRegistryDocument(render, [diagnostics, ...(source ? [source] : []), ...(summary ? [summary] : []), ...(instruction ? [instruction] : [])]);
+  return growRegistryDocument(render, [diagnostics, ...(source ? [source] : []), ...(summary ? [summary] : [])]);
 }
 
-function sourceNormalizationFailureText(source: string, reason: string, summary: string, instruction: string): string {
+function sourceNormalizationFailureText(source: string, reason: string, summary: string): string {
   const selectedSource = registrySelected("source", source);
   const selectedReason = registrySelected("reason", reason);
   const selectedSummary = registrySelected("active_skills_summary", summary);
-  const selectedInstruction = registrySelected("instruction", instruction);
   const render = (): RegistryMetadata => ({ field: "from", ...selectedSource.selected, result: "Recipe source is invalid.",
-    ...selectedReason.selected, ...selectedSummary.selected, ...selectedInstruction.selected });
-  return growRegistryDocument(render, [selectedSource, selectedReason, selectedSummary, selectedInstruction]);
+    ...selectedReason.selected, ...selectedSummary.selected });
+  return growRegistryDocument(render, [selectedSource, selectedReason, selectedSummary]);
 }
 
 function activeSkillSummary(
@@ -306,8 +278,7 @@ function activeSkillSummary(
 function draftPathFailureText(kind: "root" | "missing", reference: string): string {
   const selected = registrySelected(kind === "root" ? "allowed_root" : "path", reference);
   const render = (): RegistryMetadata => ({ field: "draft", ...selected.selected,
-    result: kind === "root" ? "Draft must be under the allowed root." : "Draft not found.",
-    ...(kind === "root" ? { instruction: "Use actors_inspect target=recipes view=summary to list drafts." } : {}) });
+    result: kind === "root" ? "Draft must be under the allowed root." : "Draft not found." });
   return growRegistryDocument(render, [selected]);
 }
 
@@ -348,9 +319,7 @@ function draftReceiptText(result: "updated" | "registered", tool: string, callab
   };
   const identity = part("tool", tool, { tool });
   const flag = part("callable_now", callable, { callable_now: callable });
-  // Only this producer's exact canonical read-only status hint is typed, never body advice.
-  const status = /^actors_inspect target=(tool:[a-z][a-z0-9_]{0,63}) view=status$/u.exec(next);
-  const hint = part("next_action", next, status ? { next: { tool: "actors_inspect", target: status[1], view: "status" } } : { instruction: next });
+  const hint = part("next_action", next, { instruction: next });
   const render = () => renderPart({ ...identity.selected, result, source: "draft", ...flag.selected, ...hint.selected });
   for (const current of [identity, flag, hint]) {
     if (current.selected === current.full) continue;
@@ -435,7 +404,7 @@ function promoteDraftRecipe<TContext>(
   const activation = deps.registerRuntimeTool(promoted) ?? undefined;
   const argSummary = RecipesDiscovery.summarizeRegisteredToolArgs(promoted);
   const callableNow = activation?.callable_now ?? false;
-  const nextActions = registrationNextActions(name, "draft", callableNow);
+  const nextActions = registrationNextActions(name, callableNow);
   deps.notify(ctx, registryNoticeText("promoted", `${name}`), "info");
   return {
     content: [
@@ -817,18 +786,12 @@ function executeRegisterToolUnlocked<TContext>(
   params: unknown,
   ctx: TContext,
   deps: RegisterToolRuntimeDeps<TContext>,
-): RegisterToolResult | (() => RegisterToolResult) {
+): RegisterToolResult {
   const rawInput =
     params && typeof params === "object"
       ? (params as RegisterToolInput)
       : ({} as RegisterToolInput);
   assertRegisterToolInputModes(rawInput);
-  if (Object.hasOwn(rawInput, "expose")) {
-    const exposure = rawInput.expose;
-    if (typeof exposure !== "boolean") throw new RetainedRecipeRefusal("expose", "expose must be Boolean.");
-    // Select under the existing name reservation; acquire retention locks only after it releases.
-    if (exposure === false) return () => retainRecipe(rawInput, ctx, deps);
-  }
   let input = rawInput;
   if (!input.name) return listTools(deps);
   const name = Identity.normalizeToolName(input.name);
@@ -853,12 +816,9 @@ function executeRegisterToolUnlocked<TContext>(
       };
     } catch (error) {
       const reason = error instanceof Error ? error.message.trim() : String(error);
-      const diagnosticSource = requestedSource?.startsWith("skill:")
-        ? requestedSource.slice("skill:".length)
-        : requestedSource ?? "";
       throw new Error(
         ExecutionOutput.formatToolText(
-          sourceNormalizationFailureText(`${requestedSource}`, `${reason}`, `${activeSkillSummary(resolutionContext)}`, `${recipeDoctorAction(diagnosticSource)}`),
+          sourceNormalizationFailureText(`${requestedSource}`, `${reason}`, `${activeSkillSummary(resolutionContext)}`),
         ),
       );
     }
@@ -899,7 +859,7 @@ function executeRegisterToolUnlocked<TContext>(
   );
   if (!candidate.validated || !candidate.tool) {
     const sourceDiagnostic = requestedSource
-      ? candidateAdmissionFailureText({ kind: "source", source: `${requestedSource}`, diagnostics: `${candidate.diagnostics.join("; ")}`, summary: `${activeSkillSummary(resolutionContext)}`, instruction: `${recipeDoctorAction(requestedSource)}` })
+      ? candidateAdmissionFailureText({ kind: "source", source: `${requestedSource}`, diagnostics: `${candidate.diagnostics.join("; ")}`, summary: `${activeSkillSummary(resolutionContext)}` })
       : candidateAdmissionFailureText({ kind: "recipe", diagnostics: `${candidate.diagnostics.join("; ")}` });
     throw new Error(ExecutionOutput.formatToolText(sourceDiagnostic));
   }
@@ -932,7 +892,7 @@ function executeRegisterToolUnlocked<TContext>(
         !activation.callable_now)
     ) {
       throw new Error(
-        `Tool "${name}" activation failed at ${activationBoundary(activation)}; host_registered=${activation.host_registered}, active_tool=${activation.active_tool}, callable_now=${activation.callable_now}. Registration was rolled back. Next: actors_inspect target=runtime view=status; do not use spawn as proof of tool invocation.`,
+        `Tool "${name}" activation failed at ${activationBoundary(activation)}; host_registered=${activation.host_registered}, active_tool=${activation.active_tool}, callable_now=${activation.callable_now}. Registration was rolled back. Do not use spawn as proof of tool invocation.`,
       );
     }
   } catch (error) {
@@ -967,7 +927,7 @@ function executeRegisterToolUnlocked<TContext>(
   const callableNow = activation?.callable_now ?? false;
   const source = requestedSource ?? "template";
   const argSummary = RecipesDiscovery.summarizeRegisteredToolArgs(cfg);
-  const nextActions = registrationNextActions(name, source, callableNow);
+  const nextActions = registrationNextActions(name, callableNow);
   let displayBoundary: string | undefined;
   const outcomeText = callableNow
     ? `${existing ? "Updated" : "Registered"} tool "${name}" from ${source}; callable_now=true`
@@ -1007,191 +967,14 @@ function executeRegisterToolUnlocked<TContext>(
   };
 }
 
-class RetainedRecipeRefusal extends Error {
-  readonly reason: string;
-  constructor(field: string, reason: string, cause?: unknown) {
-    super(ExecutionOutput.formatToolText(registryMetadataText({ field, result: reason })), { cause });
-    this.reason = reason;
-  }
-}
-
-function retainedDirectory(path: string) {
-  const stat = lstatSync(path, { bigint: true });
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    throw new RetainedRecipeRefusal("storage", "Retained storage must be a regular non-symlink directory.");
-  }
-  return { path, realpath: realpathSync.native(path), dev: stat.dev, ino: stat.ino };
-}
-
-function recheckRetainedDirectory(frame: ReturnType<typeof retainedDirectory>): void {
-  const current = retainedDirectory(frame.path);
-  if (current.realpath !== frame.realpath || current.dev !== frame.dev || current.ino !== frame.ino) {
-    throw new RetainedRecipeRefusal("storage", "Retained storage identity changed.");
-  }
-}
-
-function retainedSlotAbsent(path: string, ownTargetPublished = false): void {
-  for (const candidate of ownTargetPublished ? [path.replace(/\.json$/u, ".md")] : [path, path.replace(/\.json$/u, ".md")]) {
-    try { lstatSync(candidate); }
-    catch (error) {
-      let code: unknown;
-      try { code = (error as NodeJS.ErrnoException | undefined)?.code; }
-      catch (observationError) { throw new AggregateError([error, observationError], "Retained slot observation failed.", { cause: error }); }
-      if (code === "ENOENT") continue;
-      throw error;
-    }
-    throw new RetainedRecipeRefusal("name", "Retained Recipe already exists; this path is create-only.");
-  }
-}
-
-function retainedFile(path: string) {
-  const stat = lstatSync(path, { bigint: true });
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    throw new RetainedRecipeRefusal("storage", "Retained target must be a regular non-symlink file.");
-  }
-  if (stat.size > BigInt(RecipesReferences.MAX_RECIPE_FILE_BYTES)) throw new RetainedRecipeRefusal("storage", "Retained target exceeds the source size limit.");
-  return { dev: stat.dev, ino: stat.ino, size: stat.size, mtime: stat.mtimeNs, ctime: stat.ctimeNs };
-}
-
-function withinRetainedSource(root: string, path: string): boolean {
-  const relation = relative(resolve(root), resolve(path));
-  return relation === "" || (!isAbsolute(relation) && !/^\.\.(?:[\\/]|$)/u.test(relation));
-}
-
-function assertRetainedSourceLifetime(source: string, root: string, field: string): void {
-  const drafts = join(root, "drafts");
-  if (withinRetainedSource(drafts, source) ||
-    (existsSync(drafts) && existsSync(source) && withinRetainedSource(realpathSync.native(drafts), realpathSync.native(source)))) {
-    throw new RetainedRecipeRefusal(field, "Retained creation cannot reference a managed disposable draft.");
-  }
-}
-
-function assertRetainedTemplateLifetimes(value: unknown, path: string, root: string, context: RecipesContext.RecipeResolutionContext): void {
-  if (typeof value === "string") {
-    const source = RecipesReferences.resolveRecipeReferencePath(value, dirname(path), context.activeSkills);
-    if (source) assertRetainedSourceLifetime(source, root, "template");
-  } else if (Array.isArray(value)) {
-    for (const child of value) assertRetainedTemplateLifetimes(child, path, root, context);
-  } else if (value && typeof value === "object") {
-    const node = value as Record<string, unknown>;
-    assertRetainedTemplateLifetimes(node.template, path, root, context);
-    assertRetainedTemplateLifetimes(node.recover, path, root, context);
-  }
-}
-
-function retainRecipe<TContext>(
-  input: RegisterToolInput,
-  ctx: TContext,
-  deps: RegisterToolRuntimeDeps<TContext>,
-): RegisterToolResult {
-  assertRegisterToolInputModes(input);
-  if (typeof input.name !== "string" || !input.name.trim()) {
-    throw new RetainedRecipeRefusal("name", "Retained creation requires a name.");
-  }
-  const name = Identity.normalizeToolName(input.name);
-  if (!name || deps.reservedToolNames.has(name)) {
-    throw new RetainedRecipeRefusal("name", "Invalid or reserved retained Recipe name.");
-  }
-  const blocker = deps.getToolNameBlocker(name);
-  if (blocker) throw new Error(ExecutionOutput.formatToolText(blocker));
-  if (input.update || Object.hasOwn(input, "draft")) {
-    throw new RetainedRecipeRefusal("expose", "Retained creation does not support update or draft promotion.");
-  }
-  const template = getInputTemplate(input.template);
-  if (template === null || template === "") {
-    throw new RetainedRecipeRefusal("template", "Retained deletion is not supported.");
-  }
-  if (template === undefined && !input.from) {
-    throw new RetainedRecipeRefusal("source", "Retained creation requires template or from.");
-  }
-  const root = resolve(getRecipeRoot(deps)), library = join(root, "library"), path = join(library, `${name}.json`);
-  const context = getRegistrationResolutionContext(ctx, deps);
-  const from = input.from === undefined ? undefined : normalizeFromReference(input.from, context);
-  if (from) {
-    const source = from.endsWith(".json") || from.endsWith(".md") ? from
-      : RecipesReferences.resolveRecipeReferencePath(from, context.cwd, context.activeSkills);
-    if (source) assertRetainedSourceLifetime(source, root, "from");
-  }
-  const authored = buildAuthoredRecipe({ ...input, ...(from ? { from } : {}) }, undefined, undefined);
-  if (!from) assertRetainedTemplateLifetimes(authored.template, path, root, context);
-  const bytes = `${JSON.stringify(authored, null, 2)}\n`;
-  if (Buffer.byteLength(bytes) > RecipesReferences.MAX_RECIPE_FILE_BYTES) {
-    throw new RetainedRecipeRefusal("source", "Retained Recipe exceeds the 1 MiB source limit.");
-  }
-  const candidate = RecipesDiscovery.admitUserRecipe(path, context, authored);
-  if (!candidate.validated || !candidate.tool) {
-    throw new RetainedRecipeRefusal("source", "Retained Recipe admission failed; check the source and caller argument contract.", candidate.diagnostics);
-  }
-  let stage = "storage";
-  try {
-    return withFileMutationLock(root, () => {
-      mkdirSync(root, { recursive: true });
-      const rootFrame = retainedDirectory(root);
-      return withFileMutationLock(library, () => {
-        recheckRetainedDirectory(rootFrame);
-        mkdirSync(library, { recursive: true });
-        const libraryFrame = retainedDirectory(library);
-        const relation = relative(rootFrame.realpath, libraryFrame.realpath);
-        if ((process.platform === "win32" ? relation.toLowerCase() : relation) !== "library") {
-          throw new RetainedRecipeRefusal("storage", "Retained library escapes its Recipe root.");
-        }
-        const recheck = () => { recheckRetainedDirectory(rootFrame); recheckRetainedDirectory(libraryFrame); };
-        return withFileMutationLock(path, () => {
-          recheck(); retainedSlotAbsent(path);
-          stage = "persistence";
-          writeTextAtomic(path, bytes, { exclusive: true, onBeforeReplace: () => { recheck(); retainedSlotAbsent(path); } });
-          stage = "persisted_admission";
-          recheck(); retainedSlotAbsent(path, true);
-          const before = retainedFile(path);
-          if (readFileSync(path, "utf8") !== bytes) throw new RetainedRecipeRefusal("storage", "Persisted retained content changed.");
-          const admitted = RecipesDiscovery.admitUserRecipe(path, context);
-          if (!admitted.validated || !admitted.tool) throw new RetainedRecipeRefusal("source", "Persisted retained Recipe admission failed.", admitted.diagnostics);
-          const after = retainedFile(path);
-          if (Object.keys(before).some(key => before[key as keyof typeof before] !== after[key as keyof typeof after]) ||
-            readFileSync(path, "utf8") !== bytes) throw new RetainedRecipeRefusal("storage", "Persisted retained content changed.");
-          recheck(); retainedSlotAbsent(path, true);
-          stage = "receipt";
-          const args = RecipesDiscovery.summarizeRegisteredToolArgs(admitted.tool);
-          const source = from ? from.endsWith(".json") || from.endsWith(".md") ? `<explicit-file:${basename(from)}>` : from : "template";
-          const recipe = registrySelected("recipe", path), selectedName = registrySelected("tool", name);
-          const selectedSource = registrySelected("source", source);
-          const required = ToolsResponse.selectYamlField("required_args", args.required, REGISTRY_METADATA_BUDGET);
-          const optional = ToolsResponse.selectYamlField("optional_args", args.optional, REGISTRY_METADATA_BUDGET);
-          const facts = { kind: "retained_recipe" as const, result: "retained" as const, persisted: true, resolved: true,
-            validated: true, activation: "not_requested" as const, async: admitted.async };
-          const text = growRegistryDocument(() => ({ ...selectedName.selected, ...facts, ...recipe.selected, ...selectedSource.selected,
-            ...required.selected, ...optional.selected, next: { tool: "actors_inspect", target: "recipes", view: "summary", verbose: true } }),
-            [recipe, selectedName, selectedSource, required, optional]);
-          const result = {
-            content: [textContent(ExecutionOutput.formatToolText(text))],
-            details: { ...facts, tool: name, recipe: path, source, required_args: args.required, optional_args: args.optional,
-              next_actions: ["actors_inspect target=recipes view=summary verbose=true"] },
-          };
-          stage = "release";
-          return result;
-        });
-      });
-    });
-  } catch (error) {
-    const reason = error instanceof RetainedRecipeRefusal ? { reason: error.reason } : {};
-    throw new Error(ExecutionOutput.formatToolText(registryMetadataText({ operation: "retain", stage, result: "unconfirmed",
-      effects: "unknown; inspect retained inventory before retry", ...reason,
-      next: { tool: "actors_inspect", target: "recipes", view: "summary", verbose: true } })), { cause: error });
-  }
-}
-
 export async function executeRegisterTool<TContext>(
   params: unknown,
   ctx: TContext,
   deps: RegisterToolRuntimeDeps<TContext>,
 ): Promise<RegisterToolResult> {
   const input = params as RegisterToolInput;
-  let result: RegisterToolResult | (() => RegisterToolResult);
-  if (!input.name) result = executeRegisterToolUnlocked(params, ctx, deps);
-  else {
-    const name = Identity.normalizeToolName(input.name);
-    result = !name ? executeRegisterToolUnlocked(params, ctx, deps)
-      : withFileMutationLock(getToolRecipePath(deps, name), () => executeRegisterToolUnlocked(params, ctx, deps));
-  }
-  return typeof result === "function" ? result() : result;
+  if (!input.name) return executeRegisterToolUnlocked(params, ctx, deps);
+  const name = Identity.normalizeToolName(input.name);
+  return !name ? executeRegisterToolUnlocked(params, ctx, deps)
+    : withFileMutationLock(getToolRecipePath(deps, name), () => executeRegisterToolUnlocked(params, ctx, deps));
 }

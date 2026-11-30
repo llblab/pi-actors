@@ -3,7 +3,7 @@ import "./test-environment.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,7 +16,8 @@ import { sliceByColumn, stripTerminalSequences, visibleWidth, type TUI } from "@
 import * as Inspector from "../lib/inspector.ts";
 import { ActorInspectorOverlay } from "../lib/inspector-overlay.ts";
 import * as TraceProjection from "../lib/trace-projection.ts";
-import * as SessionEvidence from "../lib/session-evidence.ts";
+import { directRunSessionPaths } from "../lib/paths.ts";
+import { claimRunStateDirectory } from "./fixtures/run-directory.ts";
 
 const themeCalls: Array<["bg" | "fg", string, string]> = [];
 const theme = {
@@ -62,14 +63,14 @@ function compactPopupText(lines: readonly string[]): string {
 
 async function fixture(status = "done"): Promise<{ root: string; stateDir: string }> {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-actor-inspector-"));
-  const stateDir = join(root, "owner", "demo");
-  await mkdir(stateDir, { recursive: true });
+  const stateDir = claimRunStateDirectory(join(directRunSessionPaths(root, "owner")!.directory, "demo"), "demo");
   await writeFile(
     join(stateDir, "run.json"),
     JSON.stringify({
       control: ["pause"],
       ownerId: "owner",
       pid: 0,
+      outcome_protocol: "run-outcome-v1",
       recipe: "demo",
       recipe_context_records: [{
         depth: 0,
@@ -99,11 +100,13 @@ async function fixture(status = "done"): Promise<{ root: string; stateDir: strin
     }),
   );
   await writeFile(
-    join(stateDir, "progress.json"),
-    JSON.stringify({ phase: status }),
+    join(stateDir, "steps.json"),
+    JSON.stringify({ version: 1, run: "demo", run_instance_id: "generation-a", status, commands: [] }),
   );
   if (status === "done") {
-    await writeFile(join(stateDir, "result.json"), JSON.stringify({ code: 0 }));
+    await writeFile(join(stateDir, "result.json"), JSON.stringify({
+      code: 0, run_instance_id: "generation-a", terminal_acceptance: "natural", completedAt: "2026-01-01T00:00:01.000Z",
+    }));
   }
   await writeFile(
     join(stateDir, "trace.jsonl"),
@@ -112,109 +115,355 @@ async function fixture(status = "done"): Promise<{ root: string; stateDir: strin
   return { root, stateDir };
 }
 
-function overlay(
-  root: string,
-  killRun?: (run: string, generation: string) => { ok: boolean; message: string },
-  readTrace?: ConstructorParameters<typeof ActorInspectorOverlay>[0]["readTrace"],
-  readRuns?: ConstructorParameters<typeof ActorInspectorOverlay>[0]["readRuns"],
-  rows?: number,
-) {
-  let renders = 0;
-  const instance = new ActorInspectorOverlay({
-    done: () => {},
-    killRun,
-    ownerId: "owner",
-    readRuns,
-    readTrace,
-    stateRoot: root,
-    theme,
-    tui: { requestRender: () => { renders += 1; }, terminal: { rows } } as unknown as TUI,
-  });
-  return { instance, renders: () => renders };
+type DisplayAction = (run: string, generation: string) => Inspector.ActorInspectorKillResult;
+
+// Display-only tests can inject selected rows or a confirmation result/fault through the typed view port.
+// Storage/refusal/success tests use the genuine list and its one-shot tickets instead.
+function presentationAccess(root: string, action?: DisplayAction,
+  readRows?: () => readonly Readonly<Inspector.ActorInspectorRunItem>[]): Inspector.DirectActorInspectorAccess {
+  return { isCurrent: () => true, observeList() {
+    const list = Inspector.observeDirectActorInspectorList(root, "owner", () => true);
+    const items = readRows ? readRows() : list.items;
+    const has = readRows ? (row: Readonly<Inspector.ActorInspectorRunItem>) => items.includes(row) : list.has;
+    return { ...list, items, has, prepareKill(row) {
+      if (!action || !has(row) || row.status !== "running" || !row.runInstanceId) return undefined;
+      const { run, runInstanceId } = row;
+      return { run, runInstanceId, status: "running", confirm: () => action(run, runInstanceId) };
+    } };
+  } };
 }
+
+function overlay(root: string, action?: DisplayAction, readRows?: () => readonly Readonly<Inspector.ActorInspectorRunItem>[], rows?: number) {
+  return { instance: new ActorInspectorOverlay({ direct: presentationAccess(root, action, readRows), done() {}, theme,
+    tui: { requestRender() {}, terminal: { rows } } as unknown as TUI }) };
+}
+
+function boundOverlay(root: string, rows?: number, options: {
+  done?: () => void;
+  items?: () => readonly TraceProjection.TraceItem[];
+} = {}) {
+  let reads = 0, traceReads = 0, actions = 0;
+  const instance = new ActorInspectorOverlay({ done: options.done ?? (() => {}), theme,
+    tui: { requestRender() {}, terminal: { rows } } as unknown as TUI,
+    direct: { isCurrent: () => true, observeList: () => {
+      reads++;
+      const list = Inspector.observeDirectActorInspectorList(root, "owner", () => true, () => {
+        actions++;
+        return assert.fail("Read-only navigation must not enter the stop port");
+      });
+      return { ...list, readTrace: run => {
+        traceReads++;
+        const view = list.readTrace(run);
+        if (!view || !options.items) return view;
+        // Renderer-only fixtures substitute already-selected data, not storage admission.
+        const items = options.items();
+        return { ...view, items, readAgentDetail: item => items.includes(item)
+          ? { state: "available", detail: item.detail } as ReturnType<typeof view.readAgentDetail> : undefined };
+      } };
+    } },
+  });
+  return { instance, reads: () => reads, traceReads: () => traceReads, actions: () => actions };
+}
+
+test("Flat overlay reads only checked Recipe, Control and explicitly opened Trace detail", async t => {
+  initTheme("dark", false);
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-inspector-isolated-")));
+  const legacy = join(root, "runs", "owner", "demo");
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, "run.json"), '{"ownerId":"owner","run":"demo","run_instance_id":"flat"}');
+  const dir = claimRunStateDirectory(join(directRunSessionPaths(root, "owner")!.directory, "demo"), "demo");
+  const generation = "flat", meta = { ownerId: "owner", run: "demo", run_instance_id: generation, state_dir: dir,
+    template: "flat-recipe-canary", control: ["pause"], values: { api_key: "flat-private" } };
+  const sessionFile = "sessions/command-001/selected.jsonl", leaf = join(dir, sessionFile);
+  await mkdir(join(dir, "sessions", "command-001"), { recursive: true });
+  const timestamp = "2090-01-01T00:00:00.000Z";
+  await writeFile(join(dir, "run.json"), JSON.stringify(meta));
+  await writeFile(join(dir, "steps.json"), '{"status":"running"}');
+  await writeFile(join(dir, "controls.jsonl"), JSON.stringify({ id: "flat-request", action: "pause", status: "queued",
+    queued_at: "2000-01-01T00:00:00.000Z", run_instance_id: generation, input: { password: "secret-control" } }) + "\n");
+  await writeFile(join(dir, "steps.json"), JSON.stringify({ run: "demo", run_instance_id: generation, version: 1,
+    commands: [{ id: "command-001", session_files: [sessionFile] }] }));
+  await writeFile(leaf, [{ type: "session", id: "native", version: 3 }, { type: "message", id: "a", parentId: null, timestamp,
+    message: { role: "assistant", content: "checked-agent-body flat-private" } }].map(row => JSON.stringify(row)).join("\n"));
+  const stdout = join(dir, "stdout.txt");
+  await writeFile(stdout, "checked-runner-log flat-private");
+  let active = true;
+  const direct = { isCurrent: () => active, observeList: () => Inspector.observeDirectActorInspectorList(root, "owner", () => active) };
+  const instance = new ActorInspectorOverlay({ direct, done() {}, theme, tui: { requestRender() {} } as unknown as TUI });
+  t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
+  const opened: string[] = [], open = fs.openSync;
+  const recorder = t.mock.method(fs, "openSync", (file: fs.PathLike, ...args: unknown[]) => {
+    opened.push(String(file)); return Reflect.apply(open, fs, [file, ...args]);
+  });
+  const markdown = Markdown.prototype.render, bodies: string[] = [];
+  const painter = t.mock.method(Markdown.prototype, "render", function(this: Markdown, width: number) {
+    bodies.push((this as unknown as { text: string }).text); return markdown.call(this, width);
+  });
+  syncBuiltinESMExports();
+  const key = (...events: string[]) => events.forEach(event => instance.handleInput(event));
+  const frame = (width = 160) => instance.render(width).map(stripTerminalSequences).join("\n");
+  try {
+    assert.match(frame(), /flat-recipe-canary/);
+    key("\u001b[B", "\u001b[C", "\u001b[C", "\r", "\r");
+    const request = frame();
+    assert.match(request, /flat-request/);
+    assert.match(request, /REDACTED/);
+    assert.doesNotMatch(request, /secret-control/);
+    key("\u001b", "\u001b", "\u001b[D", "\u001b[B");
+    const table = frame();
+    assert.match(table, /agent\/agent.turn/);
+    assert.doesNotMatch(table, /checked-agent-body|checked-runner-log/);
+    assert.deepEqual(bodies, []);
+    opened.length = 0;
+    key("\r"); frame();
+    assert.deepEqual(bodies, ["checked-agent-body [REDACTED]"]);
+    assert.deepEqual(opened, [leaf], "Enter reopens only the source of the originally displayed row");
+    instance.invalidate(); frame();
+    assert.equal(opened.filter(path => path === leaf).length, 1, "A resize or refresh does not re-open the selected body");
+    key("\u001b", "\u001b[B"); frame();
+    opened.length = 0;
+    key("\r");
+    const log = frame();
+    assert.match(log, /checked-runner-log \[REDACTED\]/);
+    assert.deepEqual(opened.filter(path => path === stdout || path === leaf), [stdout]);
+    assert.ok(!recorder.mock.calls.some(call => String(call.arguments[0]).startsWith(legacy)), "No legacy leaf opened on any tab");
+    fs.renameSync(dir, `${dir}.held`); claimRunStateDirectory(dir, "demo");
+    await writeFile(join(dir, "run.json"), JSON.stringify(meta));
+    await writeFile(join(dir, "steps.json"), '{"status":"running"}');
+    instance.invalidate();
+    const swapped = frame();
+    assert.match(swapped, /Trace row is no longer available/);
+    assert.doesNotMatch(swapped, /checked-runner-log/);
+    const selectedJournal = join(dir, "controls.jsonl");
+    const savedRequest = { id: "repeated-id", action: "pause", status: "queued", queued_at: timestamp, run_instance_id: generation };
+    await writeFile(selectedJournal, JSON.stringify({ ...savedRequest, input: "shown-original-request" }) + "\n");
+    key("\u001b"); // Return from detail to the original focused list, not a fresh selection.
+    const replacementTrace = join(dir, "trace.jsonl");
+    await writeFile(replacementTrace, JSON.stringify({ id: "replacement", ts: timestamp, kind: "run.note", summary: "replacement-trace" }) + "\n");
+    opened.length = 0;
+    key("f");
+    assert.match(frame(), /Trace unavailable/);
+    assert.doesNotMatch(frame(), /replacement-trace/);
+    assert.ok(!opened.includes(replacementTrace), "Filtering cannot reopen a replacement Run's Trace");
+    key("\u001b[D", "\u001b[C", "\r", "\r");
+    assert.match(frame(), /shown-original-request/);
+    fs.renameSync(dir, `${dir}.held-control`); claimRunStateDirectory(dir, "demo");
+    await writeFile(join(dir, "run.json"), JSON.stringify(meta));
+    await writeFile(selectedJournal, JSON.stringify({ ...savedRequest, input: "replacement-request" }) + "\n");
+    instance.invalidate(); opened.length = 0;
+    assert.match(frame(), /selected Run\/generation\/id no longer available/);
+    assert.ok(!opened.includes(selectedJournal), "A retired Control detail cannot read the replacement request's journal");
+    active = false; opened.length = 0;
+    assert.match(frame(), /Inspector session unavailable/);
+    assert.deepEqual(opened, []);
+  } finally { painter.mock.restore(); recorder.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("Flat overlay never gives an old visible row or dialog the replacement Run's Kill ticket", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-inspector-kill-"));
+  const dir = join(directRunSessionPaths(root, "owner")!.directory, "demo");
+  const make = async () => {
+    claimRunStateDirectory(dir, "demo");
+    await writeFile(join(dir, "run.json"), JSON.stringify({ ownerId: "owner", run: "demo", run_instance_id: "same-tuple", state_dir: dir }));
+    await writeFile(join(dir, "steps.json"), '{"status":"running"}');
+  };
+  await make();
+  let dispatched = 0;
+  const instance = new ActorInspectorOverlay({ done() {}, theme, tui: { requestRender() {} } as unknown as TUI,
+    direct: { isCurrent: () => true, observeList: () => Inspector.observeDirectActorInspectorList(root, "owner", () => true, target => {
+      assert.equal(target.unchanged(), true); dispatched++; return { stopped: true };
+    }) } });
+  t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
+  const frame = () => instance.render(110).map(stripTerminalSequences).join("\n");
+  frame(); instance.handleInput("k");
+  assert.match(frame(), /Confirm Actor Kill/);
+  instance.handleInput("\r"); // Default Cancel does not consume a stop.
+  assert.equal(dispatched, 0);
+  frame(); instance.handleInput("k");
+  fs.renameSync(dir, `${dir}.held`); await make(); instance.invalidate();
+  instance.handleInput("y");
+  assert.match(frame(), /selection changed/);
+  assert.equal(dispatched, 0);
+  instance.handleInput("\u001b"); frame();
+  fs.renameSync(dir, `${dir}.held-again`); await make(); instance.invalidate();
+  instance.handleInput("k");
+  assert.match(frame(), /selection changed/, "Refresh before rendering cannot arm a new ticket from the old visible row");
+  assert.equal(dispatched, 0);
+  instance.handleInput("\u001b"); frame(); instance.handleInput("k"); instance.handleInput("y");
+  assert.equal(dispatched, 1, "A newly rendered row gets its own one-shot ticket");
+});
+
+test("Status overview exposes the existing fenced Kill without granting Control request actuation", async t => {
+  const { root, stateDir } = await fixture("running");
+  const original = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
+  const dispatched: string[] = [];
+  const instance = new ActorInspectorOverlay({ done() {}, theme,
+    tui: { requestRender() {}, terminal: { rows: 30 } } as unknown as TUI,
+    direct: { isCurrent: () => true, observeList: () => Inspector.observeDirectActorInspectorList(root, "owner", () => true, target => {
+      assert.equal(target.unchanged(), true);
+      dispatched.push(target.runInstanceId);
+      return { stopped: true, killed: true };
+    }) } });
+  t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
+  const key = (data: string) => instance.handleInput(data);
+  const frame = (width = 140) => instance.render(width).map(stripTerminalSequences);
+  await writeFile(join(stateDir, "endpoint.json"), JSON.stringify({ run_instance_id: "generation-a", type: "fifo", path: "/recorded-service-endpoint",
+    readiness: "listener_open_v1", ready_at: "2026-01-01T00:00:03.000Z" }));
+  key("\u001b[B"); key("\u001b[C"); key("\u001b[C");
+  assert.match(frame(24)[2]!, /Recipe Trace \[Status\]/);
+  key("\u001b[B");
+  assert.match(frame().slice(4, 8).join("\n"), /status: running/);
+  assert.match(frame().join("\n"), /recorded-service-endpoint/);
+  assert.match(frame().join("\n"), /service_readiness: listener_open_recorded/);
+  assert.match(frame(24).at(-1)!, /k Kill/);
+  key("\u001b[6~");
+  assert.match(frame().slice(4, -1).join("\n"), /k Kill…/);
+  key("k");
+  assert.match(frame().join("\n"), /Confirm Actor Kill/);
+  key("\r");
+  assert.deepEqual(dispatched, [], "Cancel is still the default");
+  frame(); key("\r"); key("k"); key("y");
+  assert.deepEqual(dispatched, [], "Request browsing cannot start a Kill confirmation");
+  key("\u001b"); key("\u001b"); key("\u001b[B");
+  frame(); key("k");
+  await writeFile(join(stateDir, "run.json"), JSON.stringify({ ...original, run_instance_id: "generation-b", control: [] }));
+  await rm(join(stateDir, "endpoint.json"));
+  await writeFile(join(stateDir, "steps.json"), JSON.stringify({ version: 1, run: "demo", run_instance_id: "generation-b", status: "running", commands: [] }));
+  key("y");
+  assert.deepEqual(dispatched, [], "A Status ticket cannot stop a replacement generation");
+  assert.match(frame().join("\n"), /run selection changed/i);
+  key("\u001b"); instance.invalidate();
+  assert.match(frame().join("\n"), /state: absent/);
+  key("k"); key("y"); key("y");
+  assert.deepEqual(dispatched, ["generation-b"], "An ordinary Run without Controls can use the same one-shot confirmation");
+  await writeFile(join(stateDir, "steps.json"), JSON.stringify({ version: 1, run: "demo", run_instance_id: "generation-b", status: "done", commands: [] }));
+  instance.invalidate();
+  key("\u001b[5~");
+  const terminal = frame().join("\n");
+  assert.match(terminal, /status: done/);
+  assert.match(terminal, /service_readiness: not_applicable/);
+  assert.doesNotMatch(terminal, /k Kill/);
+});
+
+test("Status overview keeps progress in the original-row cache and outside request browsing", async t => {
+  const { root, stateDir } = await fixture("running");
+  const original = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
+  await writeFile(join(stateDir, "run.json"), JSON.stringify({ ...original, createdAt: new Date(Date.now() - 2_500).toISOString() }));
+  await writeFile(join(stateDir, "steps.json"), JSON.stringify({ version: 1, run: "demo", run_instance_id: "generation-a", status: "running",
+    commands: [{ id: "command-001", status: "running", label: "Compile assets", command: "not a preview" }] }));
+  let progressReads = 0;
+  const instance = new ActorInspectorOverlay({ done() {}, theme, tui: { requestRender() {} } as unknown as TUI,
+    direct: { isCurrent: () => true, observeList() {
+      const list = Inspector.observeDirectActorInspectorList(root, "owner", () => true);
+      return { ...list, readProgress(item) { progressReads++; return list.readProgress(item); } };
+    } } });
+  t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
+  instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[C");
+  const frame = instance.render(90).map(stripTerminalSequences).join("\n");
+  assert.match(frame, /duration:[\s\S]*launch_to_observed_wall_time/);
+  assert.match(frame, /current_steps:[\s\S]*command-001[\s\S]*Compile assets/);
+  assert.doesNotMatch(frame, /not a preview/);
+  assert.ok(instance.render(24).every(line => visibleWidth(line) <= 24));
+  assert.equal(progressReads, 1, "A resize uses the same Status observation");
+  instance.handleInput("\r");
+  instance.invalidate();
+  assert.match(instance.render(90).join("\n"), /Requests/);
+  assert.equal(progressReads, 1, "Control request browsing does not open the execution view");
+  instance.handleInput("\u001b");
+  instance.render(90);
+  assert.equal(progressReads, 2, "Refresh permits one new read in the Status overview");
+});
 
 test("Control overview explains declared actions without a recorded endpoint", async t => {
   const { root } = await fixture("running");
-  const { instance } = overlay(root);
+  const { instance } = boundOverlay(root);
   t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
   instance.handleInput("\u001b[B");
   instance.handleInput("\u001b[C");
   instance.handleInput("\u001b[C");
   const text = instance.render(140).join("\n");
-  assert.match(text, /actor_control_readiness: not_ready/);
-  assert.match(text, /reason: recorded_endpoint_unavailable/);
+  assert.match(text, /endpoint:[^\n]*\n│\s*state: absent/);
+  assert.doesNotMatch(text, /actor_control_readiness:|runtime_actions:/);
   assert.match(text, /actor_actions:/);
   assert.match(text, /pause/);
 });
 
-test("Control readiness partitions refuse partial bindings and journals", async t => {
+test("Control overview distinguishes declarations, endpoint observations, capacity and partial journals", async t => {
   const { root, stateDir } = await fixture("running");
   const original = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
   const queued = { id: "q", action: "pause", run_instance_id: "generation-a", status: "queued", queued_at: new Date().toISOString() };
   const cases = [
-    { control: [], readiness: "unsupported", reason: "no_declared_actor_actions" },
-    { control: ["pause"], readiness: "ready_recorded_endpoint", reason: "recorded_endpoint_only_not_connection_proof" },
-    { control: ["pause"], records: Array.from({ length: 64 }, (_, id) => ({ ...queued, id: String(id) })), readiness: "backpressure", reason: "pending_limit_reached" },
-    ...[null, {}, { ...queued, run_instance_id: "foreign" }, { ...queued, run_instance_id: undefined }].map(record => ({ control: ["pause"], records: [record], readiness: "data_unavailable", reason: "partial_observation" })),
-    { control: ["pause"], records: [queued, queued], readiness: "data_unavailable", reason: "partial_observation" },
-    ...[["kill"], ["pause", "pause"], [1]].map(control => ({ control, readiness: "data_unavailable", reason: "partial_observation" })),
-    { control: ["pause"], records: [{ ...queued, status: "handled", handled_at: "not-a-time" }], readiness: "data_unavailable", reason: "partial_observation" },
-    { control: ["pause"], malformed: true, readiness: "data_unavailable", reason: "partial_observation" },
-    { control: ["pause"], status: "done", readiness: "not_ready", reason: "run_terminal" },
+    { control: [] },
+    { control: ["pause"] },
+    { control: ["pause"], records: Array.from({ length: 64 }, (_, id) => ({ ...queued, id: String(id) })), partial: true, saturated: true },
+    ...[null, {}, { ...queued, run_instance_id: "foreign" }, { ...queued, run_instance_id: undefined }].map(record => ({ control: ["pause"], records: [record], partial: true })),
+    { control: ["pause"], records: [queued, queued], partial: true },
+    ...[["kill"], ["pause", "pause"], [1]].map(control => ({ control, partial: true })),
+    { control: ["pause"], records: [{ ...queued, status: "handled", handled_at: "not-a-time" }], partial: true },
+    { control: ["pause"], malformed: true, partial: true },
+    { control: ["pause"], status: "done" },
   ];
   t.after(async () => { await rm(root, { recursive: true, force: true }); });
   for (const scenario of cases) {
     await writeFile(join(stateDir, "run.json"), JSON.stringify({ ...original, control: scenario.control, status: "status" in scenario ? scenario.status : "running" }));
-    await writeFile(join(stateDir, "progress.json"), JSON.stringify({ phase: "status" in scenario ? scenario.status : "running" }));
-    await writeFile(join(stateDir, "control-endpoint.json"), JSON.stringify({ run_instance_id: "generation-a", type: "fifo", path: "/not-a-connection-proof" }));
+    await writeFile(join(stateDir, "steps.json"), JSON.stringify({ status: "status" in scenario ? scenario.status : "running" }));
+    await writeFile(join(stateDir, "endpoint.json"), JSON.stringify({ run_instance_id: "generation-a", type: "fifo", path: "/not-a-connection-proof" }));
     await writeFile(join(stateDir, "controls.jsonl"), "malformed" in scenario ? "{bad\n" : (("records" in scenario ? scenario.records : []) ?? []).map(value => JSON.stringify(value)).join("\n"));
-    const { instance } = overlay(root, undefined, () => { throw Error("Control must not read Trace"); });
+    const { instance } = boundOverlay(root);
     try {
       instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[C");
       const text = instance.render(140).join("\n");
-      assert.match(text, new RegExp(`actor_control_readiness: ${scenario.readiness}`));
-      assert.match(text, new RegExp(`reason: ${scenario.reason}`));
-      assert.match(text, /runtime_actions:/);
-      assert.doesNotMatch(text, /  - kill/);
+      assert.match(text, /endpoint:[^\n]*\n│\s*state: recorded/);
+      assert.match(text, /path: \/not-a-connection-proof/);
+      assert.match(text, new RegExp(`data_state: ${"partial" in scenario ? "partial" : "available"}`));
+      assert.match(text, new RegExp(`backpressured: ${"saturated" in scenario}`));
+      assert.match(text, new RegExp(`demo\\s+${"status" in scenario ? scenario.status : "running"}`));
+      if (!scenario.control.length) assert.match(text, /actor_actions:[^\n]*\n│\s*\[\]/);
+      assert.doesNotMatch(text, /actor_control_readiness:|runtime_actions:|  - kill/);
     } finally { instance.dispose(); }
   }
 });
 
 test("Control binding refusal withholds replacement history and unreadable data at all viewport sizes", async t => {
   const { root, stateDir } = await fixture("running");
-  const admitted = Inspector.readActorInspectorRuns(root, "owner");
   const original = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
   const record = { id: "private-id", action: "pause", status: "queued", queued_at: new Date().toISOString(), run_instance_id: "generation-a" };
   t.after(async () => { await rm(root, { recursive: true, force: true }); });
+  const legacy = join(root, "owner", "demo");
+  await mkdir(legacy, { recursive: true });
+  await writeFile(join(legacy, "run.json"), JSON.stringify({ ...original, state_dir: legacy }));
+  await writeFile(join(legacy, "controls.jsonl"), JSON.stringify({ ...record, id: "legacy-id", action: "legacy-action" }) + "\n");
   for (const metadata of [null, {}, { ...original, ownerId: "replacement" }, { ...original, run_instance_id: "generation-b" }, { ...original, run_instance_id: undefined }]) {
-    await writeFile(join(stateDir, "run.json"), JSON.stringify(metadata));
-    await writeFile(join(stateDir, "controls.jsonl"), JSON.stringify(record) + "\n");
     for (const rows of [10, 30]) {
-      const { instance } = overlay(root, () => { throw Error("No mutation"); }, () => { throw Error("No Trace"); }, () => admitted, rows);
+      await writeFile(join(stateDir, "run.json"), JSON.stringify(original));
+      await writeFile(join(stateDir, "controls.jsonl"), JSON.stringify(record) + "\n");
+      const { instance, actions } = boundOverlay(root, rows);
       try {
+        instance.render(140); // Bind the original row before editing its canonical metadata.
+        await writeFile(join(stateDir, "run.json"), JSON.stringify(metadata));
         instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[C");
-        const text = instance.render(140).join("\n"); assert.match(text, /actor_control_readiness: data_unavailable/);
+        assert.match(instance.render(140).join("\n"), /data_state: unavailable/);
         instance.handleInput("\r");
         for (const width of [24, 52, 90, 140]) {
           const frame = instance.render(width); assert.ok(frame.every(line => visibleWidth(stripTerminalSequences(line)) <= width));
-          assert.match(frame.join("\n"), /No requests/); assert.doesNotMatch(frame.join("\n"), /private-id|pause/);
+          assert.match(frame.join("\n"), /Requests unavailable/); assert.doesNotMatch(frame.join("\n"), /private-id|pause|legacy-id|legacy-action|No requests/);
         }
-        instance.handleInput("\u001b[C"); instance.handleInput("\u001b");
+        assert.equal(actions(), 0);
       } finally { instance.dispose(); }
     }
   }
   await writeFile(join(stateDir, "run.json"), JSON.stringify(original));
   await rm(join(stateDir, "controls.jsonl")); await mkdir(join(stateDir, "controls.jsonl"));
-  const { instance } = overlay(root, undefined, undefined, () => admitted);
+  const { instance } = boundOverlay(root);
   try {
     instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[C");
-    assert.match(instance.render(140).join("\n"), /actor_control_readiness: data_unavailable/);
+    assert.match(instance.render(140).join("\n"), /data_state: unavailable/);
   } finally { instance.dispose(); }
 });
 
 test("Control request keyboard uses a cached redacted suffix and exact selection across refresh", async t => {
   const { root, stateDir } = await fixture("running");
-  let kills = 0, traces = 0, journalReads = 0;
+  let journalReads = 0;
   const originalRead = fs.readSync;
   const originalOpen = fs.openSync;
   const journalFds = new Set<number>();
@@ -229,7 +478,7 @@ test("Control request keyboard uses a cached redacted suffix and exact selection
     return originalRead(...args);
   }) as typeof fs.readSync;
   syncBuiltinESMExports();
-  const { instance } = overlay(root, () => { kills++; return { ok: true, message: "forbidden" }; }, () => { traces++; return []; });
+  const { instance, actions } = boundOverlay(root);
   t.after(async () => { fs.openSync = originalOpen; fs.readSync = originalRead; syncBuiltinESMExports(); instance.dispose(); await rm(root, { recursive: true, force: true }); });
   const records = Array.from({ length: 25 }, (_, id) => ({ id: `request-${id}`, action: `action-${id}`, run_instance_id: "generation-a",
     status: "queued", queued_at: "2020-01-01T00:00:00.000Z", input: { password: "CONTROL_PRIVATE" } }));
@@ -238,6 +487,7 @@ test("Control request keyboard uses a cached redacted suffix and exact selection
   instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[C");
   instance.render(140);
   const reads = journalReads;
+  assert.ok(reads > 0, "Overview reads the canonical journal");
   instance.handleInput("\u001b[B"); instance.handleInput("\r");
   assert.match(instance.render(140).join("\n"), /Requests 20\/25 parsed; recent20; partial/);
   instance.handleInput("\u001b[B"); instance.handleInput("\r");
@@ -257,12 +507,12 @@ test("Control request keyboard uses a cached redacted suffix and exact selection
   const meta = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
   await writeFile(join(stateDir, "run.json"), JSON.stringify({ ...meta, run_instance_id: "generation-b" })); instance.invalidate();
   assert.match(instance.render(140).join("\n"), /request: unavailable/);
-  instance.handleInput("k"); assert.equal(kills, 0); assert.equal(traces, 0);
+  instance.handleInput("k"); assert.equal(actions(), 0);
 });
 
 test("Control request rows distinguish recorded statuses, age and stale without invented stages", async t => {
   const { root, stateDir } = await fixture("running");
-  const { instance } = overlay(root, undefined, () => { throw Error("Trace read"); });
+  const { instance } = boundOverlay(root);
   t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
   const now = Date.now();
   const records = ["queued", "delivered", "claimed", "handled", "failed"].map((status, index) => ({
@@ -270,18 +520,23 @@ test("Control request rows distinguish recorded statuses, age and stale without 
     ...(status !== "queued" ? { [`${status}_at`]: new Date(now - index * 1000).toISOString() } : {}),
     ...(status === "failed" ? { error: "first\nsecond" } : {}),
   }));
-  await writeFile(join(stateDir, "controls.jsonl"), records.map(record => JSON.stringify(record)).join("\n"));
+  const invalid = { ...records.at(-1)!, id: "invalid-error", action: "pause", error: "raw-prefix\ud800raw-tail" };
+  await writeFile(join(stateDir, "controls.jsonl"), [invalid, ...records].map(record => JSON.stringify(record)).join("\n"));
   instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[C"); instance.handleInput("\r");
   const list = instance.render(140).join("\n");
+  assert.match(list, /failed \| pause \| \d+s \| \[unavailable: malformed text\]/u);
+  assert.doesNotMatch(list, /raw-prefix|raw-tail|\ud800|\ufffd/u);
   for (const status of ["queued", "delivered", "claimed", "handled", "failed"]) assert.match(list, new RegExp(`${status} \\| ${status}`));
   assert.match(list, /age_threshold_reached/); assert.match(list, /failed \| failed \| [45]s \| first/); assert.doesNotMatch(list, /second/);
   instance.handleInput("\r"); const detail = instance.render(140).join("\n");
   assert.match(detail, /failed_at:/); assert.doesNotMatch(detail, /delivered_at:|claimed_at:|handled_at:/);
   instance.handleInput("\u001b"); instance.handleInput("\u001b"); instance.handleInput("\u001b[B");
-  const overview = instance.render(140).join("\n"); assert.match(overview, /stale never expires requests/);
+  instance.handleInput("\u001b[6~");
+  const overview = instance.render(140).join("\n"); assert.match(overview, /stale requests do not expire/);
   await writeFile(join(stateDir, "controls.jsonl"), ""); instance.invalidate();
   instance.handleInput("\r"); assert.match(instance.render(140).join("\n"), /No requests/);
-  instance.handleInput("\r"); instance.handleInput("\u001b"); assert.match(instance.render(140).join("\n"), /actor_control_readiness:/);
+  instance.handleInput("\r"); instance.handleInput("\u001b");
+  assert.match(instance.render(140).join("\n"), /bytes: 0/);
 });
 
 test("Control stale threshold is observational at exactly five minutes", async t => {
@@ -289,7 +544,7 @@ test("Control stale threshold is observational at exactly five minutes", async t
   const originalNow = Date.now;
   const now = originalNow();
   Date.now = () => now;
-  const { instance } = overlay(root, undefined, () => { throw Error("No Trace"); });
+  const { instance } = boundOverlay(root);
   t.after(async () => { Date.now = originalNow; instance.dispose(); await rm(root, { recursive: true, force: true }); });
   await writeFile(join(stateDir, "controls.jsonl"), [299999, 300000].map(age => JSON.stringify({ id: String(age), action: `age-${age}`, status: "queued", run_instance_id: "generation-a", queued_at: new Date(now - age).toISOString() })).join("\n"));
   const before = await readFile(join(stateDir, "controls.jsonl"), "utf8");
@@ -304,7 +559,7 @@ test("Control stale threshold is observational at exactly five minutes", async t
 
 test("Control narrow request rows retain status for maximum-length actions", async t => {
   const { root, stateDir } = await fixture("running");
-  const { instance } = overlay(root, undefined, () => { throw Error("No Trace"); });
+  const { instance } = boundOverlay(root);
   t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
   const statuses = ["queued", "delivered", "claimed", "handled", "failed"];
   const timestamp = new Date().toISOString();
@@ -324,12 +579,12 @@ test("Control narrow request rows retain status for maximum-length actions", asy
 
 test("Control history labels its parsed suffix when malformed lines follow records", async t => {
   const { root, stateDir } = await fixture("running");
-  const { instance } = overlay(root, undefined, () => { throw Error("No Trace"); });
+  const { instance } = boundOverlay(root);
   t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
   const record = { id: "retained", action: "pause", status: "queued", run_instance_id: "generation-a", queued_at: new Date().toISOString() };
   await writeFile(join(stateDir, "controls.jsonl"), [JSON.stringify(record), ...Array(20).fill("{bad")].join("\n") + "\n");
   instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[C");
-  assert.match(instance.render(140).join("\n"), /actor_control_readiness: data_unavailable/);
+  assert.match(instance.render(140).join("\n"), /data_state: partial/);
   instance.handleInput("\r");
   const text = instance.render(140).join("\n");
   assert.match(text, /Requests 1\/1 parsed; recent20; partial/);
@@ -369,12 +624,14 @@ test("Agent tool-call YAML starts with name and arguments and leaves result last
 
 test("Agent detail renders typed YAML and independent zero-outer-indent native Markdown", async t => {
   initTheme("dark", false);
-  const { root } = await fixture();
+  const { root } = await fixture("done");
   const bodies = ["Root **assistant**\r\n\r\n  - Authored list  \r\n\r\n```md\r\nunfinished", "---\nnext: forged\n---\n# User", "Thinking 👩‍💻é", '{"result":"literal JSON"}', "Root **tool**"];
   const detail = { index: "?", assistantText: bodies[0], userText: bodies[1], thinking: bodies[2], usage: { input: 4 },
     unknown: { bool: "true", multiline: "\ufeffline\n  own\n", list: [false, null, "null"] },
     toolCalls: [{ id: "call-1", name: "read", arguments: { path: "public" }, resultError: false,
-      result: [{ type: "text", text: bodies[3] }, { type: "image", data: "already-selected", mimeType: "image/png" }, { type: "text", text: bodies[4], extra: "retained" }] }] };
+      result: [{ type: "text", text: bodies[3] }, { type: "image", data: "already-selected", mimeType: "image/png" },
+        { type: "text", text: bodies[4], extra: "retained" }, { type: "text", text: "bad\ud800body", extra: "still-selected" }] },
+      { id: "call-2", name: "read", result: "bad\udfffscalar" }] };
   const item: TraceProjection.TraceItem = { id: "typed-agent", ts: "2026-01-01T00:00:00.000Z", source: "agent", kind: "agent.turn", summary: "Selected", detail,
     [TraceProjection.TRACE_ITEM_SEQUENCE]: 42, [TraceProjection.TRACE_ITEM_CHRONOLOGY]: { state: "available", basis: "recorded_observations", ordinal: 7, total: 9 } };
   const before = JSON.stringify(item), native: string[] = [];
@@ -384,7 +641,7 @@ test("Agent detail renders typed YAML and independent zero-outer-indent native M
     assert.equal(component.paddingX, 0); assert.equal(component.paddingY, 0); assert.equal(component.theme.codeBlockIndent, "");
     native.push(component.text); return original.call(this, width);
   };
-  const { instance } = overlay(root, undefined, () => [item]);
+  const { instance } = boundOverlay(root, undefined, { items: () => [item] });
   try {
     instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[B"); instance.handleInput("\r");
     instance.render(140);
@@ -396,6 +653,10 @@ test("Agent detail renders typed YAML and independent zero-outer-indent native M
     assert.equal(JSON.stringify(metadata).includes("forged"), false);
     assert.ok(JSON.stringify(metadata).includes("already-selected"));
     assert.ok(JSON.stringify(metadata).includes("retained"));
+    const calls = (metadata[0] as { detail: { toolCalls: Array<{ result: unknown }> } }).detail.toolCalls;
+    const unavailable = { value_state: "unavailable", reason: "malformed_selected_text" };
+    assert.deepEqual((calls[0]!.result as unknown[]).at(-1), { type: "text", text: unavailable, extra: "still-selected" });
+    assert.deepEqual(calls[1]!.result, unavailable);
     for (const width of [24, 52, 90, 140]) {
       native.length = 0;
       const screen = instance.render(width);
@@ -420,7 +681,7 @@ test("Agent detail renders typed YAML and independent zero-outer-indent native M
 
 test("Agent detail preserves bodyless, empty, long and deeply nested already-selected data without completion caps", async () => {
   initTheme("dark", false);
-  const { root } = await fixture();
+  const { root } = await fixture("done");
   let deep: unknown = { "\ufeffkey": "true", scalar: "\ufeffbody\r\n  nested  \n", empty: [], object: {} };
   for (let index = 0; index < 70; index++) deep = { nested: deep };
   try {
@@ -428,7 +689,7 @@ test("Agent detail preserves bodyless, empty, long and deeply nested already-sel
       const detail = { index: 0, unknown: "m".repeat(50000), deep, toolCalls: [], ...(body === undefined ? {} : { assistantText: body }) };
       const item: TraceProjection.TraceItem = { id: "long-agent", ts: "2026-01-01T00:00:00.000Z", source: "agent", kind: "agent.turn", summary: "Selected", detail };
       const before = JSON.stringify(item);
-      const { instance } = overlay(root, undefined, () => [item]);
+      const { instance } = boundOverlay(root, undefined, { items: () => [item] });
       try {
         instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[B"); instance.handleInput("\r");
         assert.ok(instance.render(52).every(line => visibleWidth(line) <= 52));
@@ -446,21 +707,13 @@ test("Agent detail preserves bodyless, empty, long and deeply nested already-sel
 
 test("Agent detail preserves selected own undefined metadata without confusing absent fields null or literal text", async () => {
   initTheme("dark", false);
-  const { root } = await fixture();
-  const session = join(root, "undefined-session.jsonl");
-  await writeFile(session, [
-    { type: "session", id: "undefined-session", timestamp: "2026-01-01T00:00:00.000Z" },
-    { type: "message", id: "assistant-undefined", timestamp: "2026-01-01T00:00:01.000Z", message: {
-      role: "assistant", content: [{ type: "toolCall", id: "call-undefined", name: "read" }],
-    } },
-  ].map(value => JSON.stringify(value)).join("\n") + "\n");
-  const turn = SessionEvidence.readSessionEvidence(session).turns[0]!;
-  assert.equal(Object.hasOwn(turn.toolCalls[0]!, "arguments"), true, "The actual reader selects an own undefined arguments slot");
-  assert.equal(turn.toolCalls[0]!.arguments, undefined);
-  const detail = { ...turn, assistantText: "Root **body**", future: undefined,
+  const { root } = await fixture("done");
+  // Exercise own undefined values at the overlay boundary, not in recorded JSON.
+  const detail = { assistantText: "Root **body**", future: undefined,
+    toolCalls: [{ id: "call-undefined", name: "read", arguments: undefined }, { id: "call-absent", name: "read" }],
     nested: { missing: undefined, explicitNull: null, literal: "undefined", values: [undefined, null, "undefined"] } };
   const item: TraceProjection.TraceItem = { id: "undefined-agent", ts: "2026-01-01T00:00:01.000Z", source: "agent", kind: "agent.turn", summary: "Selected", detail };
-  const { instance } = overlay(root, undefined, () => [item], undefined, 120);
+  const { instance } = boundOverlay(root, 120, { items: () => [item] });
   try {
     instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[B"); instance.handleInput("\r");
     let screen = instance.render(140).map(stripTerminalSequences);
@@ -473,6 +726,7 @@ test("Agent detail preserves selected own undefined metadata without confusing a
     const parsed = parse(owner.metadataText(selected)).detail;
     assert.equal(Object.hasOwn(parsed.toolCalls[0], "arguments"), true);
     assert.deepEqual(parsed.toolCalls[0].arguments, { value_state: "undefined" });
+    assert.equal(Object.hasOwn(parsed.toolCalls[1], "arguments"), false);
     assert.deepEqual(parsed.future, { value_state: "undefined" });
     assert.deepEqual(parsed.nested, { missing: { value_state: "undefined" }, explicitNull: null,
       literal: "undefined", values: [{ value_state: "undefined" }, null, "undefined"] });
@@ -499,8 +753,7 @@ test("Run dropdown owns compact shifted geometry and row backgrounds independent
   } as unknown as Theme;
   try {
     for (const rows of [10, 12, 30]) for (const width of [24, 52, 90, 140]) {
-      const instance = new ActorInspectorOverlay({ done: () => {}, ownerId: "owner", readRuns: () => runs,
-        readTrace: () => [], stateRoot: root, theme: ansiTheme,
+      const instance = new ActorInspectorOverlay({ done: () => {}, direct: presentationAccess(root, undefined, () => runs), theme: ansiTheme,
         tui: { requestRender: () => {}, terminal: { rows } } as unknown as TUI });
       try {
         instance.handleInput("\r");
@@ -535,13 +788,11 @@ test("Run dropdown owns compact shifted geometry and row backgrounds independent
 });
 
 test("Trace rapid key bursts preserve every selection step without intermediate renders", async () => {
-  const { root } = await fixture(); let projections = 0, runReads = 0;
+  const { root } = await fixture("done");
   const items: TraceProjection.TraceItem[] = Array.from({ length: 20 }, (_, index) => ({
     id: `burst-${index}`, ts: "2026-01-01T00:00:00.000Z", source: "lifecycle", kind: "run.note", summary: `Event ${index}`, detail: {},
   }));
-  const { instance } = overlay(root, undefined, () => { projections++; return items; }, () => {
-    runReads++; return [{ run: "demo", runInstanceId: "generation-a", status: "done" }];
-  });
+  const { instance, reads: runReads, traceReads: projections } = boundOverlay(root, undefined, { items: () => items });
   try {
     instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[B");
     instance.render(90);
@@ -550,17 +801,17 @@ test("Trace rapid key bursts preserve every selection step without intermediate 
       const selected = instance.render(90).map(stripTerminalSequences).filter(line => line.startsWith("│▶ "));
       assert.equal(selected.length, 1); assert.match(selected[0]!, new RegExp(`Event ${expected}\\b`, "u"));
     }
-    assert.equal(projections, 1); assert.equal(runReads, 1);
+    assert.equal(projections(), 1); assert.equal(runReads(), 1);
     instance.invalidate(); instance.render(90);
     assert.match(instance.render(90).map(stripTerminalSequences).find(line => line.startsWith("│▶ "))!, /Event 5\b/u);
-    assert.equal(projections, 2); assert.equal(runReads, 2);
+    assert.equal(projections(), 1, "Focused refresh retains the original Trace view"); assert.equal(runReads(), 2);
     instance.handleInput("\r");
     assert.match(instance.render(90).join("\n"), /id: burst-5/u);
   } finally { instance.dispose(); await rm(root, { recursive: true, force: true }); }
 });
 
 test("Trace navigation shows chronological rows without a standing caption or left cursor gutter", async () => {
-  const { root } = await fixture();
+  const { root } = await fixture("done");
   try {
     for (const state of ["available", "unavailable"] as const) for (const level of [undefined, "error"] as const) for (const attention of [false, true]) {
       const item: TraceProjection.TraceItem = Object.freeze({ id: "quiet-trace", ts: "2026-01-01T00:00:00.000Z", source: "lifecycle", kind: level === "error" ? "process.failed" : "run.note", level,
@@ -569,7 +820,7 @@ test("Trace navigation shows chronological rows without a standing caption or le
         [TraceProjection.TRACE_ITEM_CHRONOLOGY]: state === "available"
           ? Object.freeze({ state: "available" as const, basis: "recorded_observations" as const, ordinal: 102, total: 102 })
           : Object.freeze({ state: "unavailable" as const, basis: "recorded_observations" as const, reason: "metadata_unavailable" as const }) });
-      const { instance } = overlay(root, undefined, () => [item]);
+      const { instance } = boundOverlay(root, undefined, { items: () => [item] });
       try {
         instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[B");
         for (const width of [24, 52, 90, 140]) {
@@ -593,12 +844,11 @@ test("Trace navigation shows chronological rows without a standing caption or le
 });
 
 test("Trace navigation caches journal reads with the projection until invalidation without hiding fresh history loss", async () => {
-  const { root, stateDir } = await fixture(); const tracePath = join(stateDir, "trace.jsonl");
+  const { root, stateDir } = await fixture("done"); const tracePath = join(stateDir, "trace.jsonl");
   const names = ["openSync", "readSync", "closeSync"] as const;
   const descriptors = Object.fromEntries(names.map(name => [name, Object.getOwnPropertyDescriptor(fs, name)!]));
-  let opens = 0, reads = 0, projections = 0, runReads = 0; const fds = new Set<number>();
-  const { instance } = overlay(root, undefined, (...args) => { projections++; return TraceProjection.projectRunTrace(...args); },
-    (...args) => { runReads++; return Inspector.readActorInspectorRuns(...args); });
+  let opens = 0, reads = 0; const fds = new Set<number>();
+  const { instance, traceReads: projections, reads: runReads } = boundOverlay(root);
   try {
     Object.defineProperties(fs, {
       openSync: { ...descriptors.openSync, value: function(...args: Parameters<typeof fs.openSync>) {
@@ -617,15 +867,19 @@ test("Trace navigation caches journal reads with the projection until invalidati
       instance.handleInput("f"); instance.render(90); instance.handleInput("\r"); instance.render(90); instance.handleInput("\u001b"); instance.render(24);
     };
     navigate(); assert.deepEqual({ opens, reads }, initial, "Navigation/filter/detail/resize do not reopen or parse the journal");
-    assert.equal(projections, 1); assert.equal(runReads, 1);
+    assert.equal(projections(), 1); assert.equal(runReads(), 1);
     const marker = { id: "marker", ts: "2026-01-01T00:00:01.000Z", kind: "runtime.trace_compacted", level: "warning",
       data: { version: 1, compactions_total: 1, dropped_valid_events_total: 3, dropped_malformed_lines_total: 0, dropped_bytes_total: 90,
         dropped_event_count_exact: true, retained_events: 1, retained_bytes: 300, history_complete: false } };
     await writeFile(tracePath, JSON.stringify(marker) + "\n"); instance.invalidate();
+    assert.doesNotMatch(instance.render(90).join("\n"), /Trace history incomplete/, "Focused view is not rebound on refresh");
+    assert.deepEqual({ opens, reads }, initial);
+    instance.handleInput("\u001b[D"); // Return to the tab before observing a new snapshot.
     assert.match(instance.render(90).join("\n"), /Trace history incomplete: 1 compaction.*3 dropped event/);
-    assert.ok(opens > initial.opens && reads > initial.reads); assert.equal(projections, 2); assert.equal(runReads, 2);
+    assert.ok(opens > initial.opens && reads > initial.reads); assert.equal(projections(), 2); assert.equal(runReads(), 2);
+    instance.handleInput("\u001b[B");
     const refreshed = { opens, reads }; navigate(); assert.deepEqual({ opens, reads }, refreshed);
-    assert.equal(projections, 2); assert.equal(runReads, 2); assert.equal(fds.size, 0);
+    assert.equal(projections(), 2); assert.equal(runReads(), 2); assert.equal(fds.size, 0);
   } finally {
     instance.dispose(); for (const name of names) Object.defineProperty(fs, name, descriptors[name]); syncBuiltinESMExports();
     for (const name of names) assert.deepEqual(Object.getOwnPropertyDescriptor(fs, name), descriptors[name]);
@@ -638,14 +892,15 @@ async function runIdentityFixture() {
   const original = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));
   const names = ["run_" + "a".repeat(59) + "x", "run_" + "a".repeat(59) + "y"];
   for (const [index, run] of names.entries()) {
-    const dir = join(root, "owner", run); await mkdir(dir);
+    const dir = claimRunStateDirectory(join(directRunSessionPaths(root, "owner")!.directory, run), run);
     await writeFile(join(dir, "run.json"), JSON.stringify({ ...original, run, state_dir: dir, run_instance_id: "identity-generation-" + index,
       recipe_context_records: original.recipe_context_records.map((record: { recipe: Record<string, unknown> }) => ({ ...record, recipe: { ...record.recipe, selected_run_id: "AUTHORED_SELECTED_RUN_ID" } })),
     }));
-    await writeFile(join(dir, "progress.json"), JSON.stringify({ phase: "done" }));
-    await writeFile(join(dir, "result.json"), JSON.stringify({ code: 0 }));
+    await writeFile(join(dir, "steps.json"), JSON.stringify({ status: "done" }));
+    await writeFile(join(dir, "result.json"), JSON.stringify({ code: 0, run_instance_id: "identity-generation-" + index,
+      terminal_acceptance: "natural", completedAt: "2026-01-01T00:00:02.000Z" }));
   }
-  return { root, names, records: Inspector.readActorInspectorRuns(root, "owner") };
+  return { root, names, records: Inspector.observeDirectActorInspectorList(root, "owner", () => true).items };
 }
 
 test("AX Run control and selector mark real native-column gaps without changing ranks or cached selection", async () => {
@@ -653,9 +908,7 @@ test("AX Run control and selector mark real native-column gaps without changing 
   try {
     assert.equal(records.filter(record => names.includes(record.run)).length, 2);
     for (const rows of [10, 12, 30]) for (const width of [24, 52, 90, 140]) {
-      let reads = 0, actions = 0;
-      const { instance } = overlay(root, () => { actions++; throw Error("Navigation is not an action"); }, undefined,
-        (...args) => { reads++; return Inspector.readActorInspectorRuns(...args); }, rows);
+      const { instance, reads, actions } = boundOverlay(root, rows);
       try {
         const index = records.findIndex(record => record.run === names[0]);
         for (let i = 0; i < index; i++) instance.handleInput("\u001b[C");
@@ -671,10 +924,10 @@ test("AX Run control and selector mark real native-column gaps without changing 
         else { assert.ok(names.every(name => options.some(line => line.includes(name)))); assert.ok(options.every(line => !line.includes("…"))); }
         instance.handleInput("\u001b[B"); instance.render(140); instance.render(width); instance.handleInput("\u001b");
         assert.equal(instance.render(width).map(stripTerminalSequences)[1], header, "Cancelling the selector preserves the applied Run across resize");
-        assert.equal(reads, 1); assert.equal(actions, 0);
+        assert.equal(reads(), 1); assert.equal(actions(), 0);
       } finally { instance.dispose(); }
     }
-    const { instance } = overlay(root, undefined, undefined, undefined, 30);
+    const { instance } = boundOverlay(root, 30);
     try {
       const short = records.findIndex(record => record.run === "demo"); for (let i = 0; i < short; i++) instance.handleInput("\u001b[C");
       for (const width of [52, 90, 140]) { const header = stripTerminalSequences(instance.render(width)[1]!); assert.ok(header.includes("demo")); assert.equal(header.includes("…"), false); }
@@ -683,14 +936,17 @@ test("AX Run control and selector mark real native-column gaps without changing 
 });
 
 test("AX selected Run identity is whole and read-only in existing Recipe and Control documents at phone widths", async () => {
-  const { root, names, records } = await runIdentityFixture();
-  const before = await readFile(join(root, "owner", names[1]!, "run.json"), "utf8");
+  const { root, names } = await runIdentityFixture();
   try {
-    assert.match(JSON.stringify(Inspector.readActorInspectorRecipe(join(root, "owner", names[1]!))), /AUTHORED_SELECTED_RUN_ID/);
+    const selectedPath = join(directRunSessionPaths(root, "owner")!.directory, names[1]!, "run.json");
+    const before = await readFile(selectedPath, "utf8");
+    const list = Inspector.observeDirectActorInspectorList(root, "owner", () => true);
+    const records = list.items;
+    const selected = records.find(row => row.run === names[1]);
+    assert.ok(selected);
+    assert.match(JSON.stringify(list.readRecipe(selected)), /AUTHORED_SELECTED_RUN_ID/);
     for (const rows of [10, 12, 30]) for (const width of [24, 52, 90, 140]) {
-      let reads = 0, actions = 0;
-      const { instance } = overlay(root, () => { actions++; throw Error("Identity reading must not act"); }, undefined,
-        (...args) => { reads++; return Inspector.readActorInspectorRuns(...args); }, rows);
+      const { instance, reads, actions } = boundOverlay(root, rows);
       try {
         const first = records.findIndex(record => record.run === names[0]), target = records.findIndex(record => record.run === names[1]);
         for (let i = 0; i < first; i++) instance.handleInput("\u001b[C");
@@ -717,22 +973,22 @@ test("AX selected Run identity is whole and read-only in existing Recipe and Con
         instance.handleInput("\u001b[C"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[B"); readIdentity();
         instance.handleInput("\u001b"); instance.handleInput("\u001b[A");
         assert.ok(instance.render(140).map(stripTerminalSequences)[1]!.includes(names[1]!));
-        assert.equal(reads, 1); assert.equal(actions, 0);
+        assert.equal(reads(), 1); assert.equal(actions(), 0);
       } finally { instance.dispose(); }
     }
-    assert.equal(await readFile(join(root, "owner", names[1]!, "run.json"), "utf8"), before);
+    assert.equal(await readFile(selectedPath, "utf8"), before);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("Actor Inspector exposes exactly Recipe, Trace, and Control tabs", async () => {
+test("Actor Inspector exposes exactly Recipe, Trace, and Status tabs", async () => {
   themeCalls.length = 0;
   const { root } = await fixture();
-  const { instance } = overlay(root);
+  const { instance } = boundOverlay(root);
   try {
     const recipe = instance.render(90).join("\n");
     assert.match(recipe, /Actor Inspector/);
     assert.match(recipe, /←\s+Run:\s+#0.*→/);
-    assert.match(recipe, /Recipe.*Trace.*Control/);
+    assert.match(recipe, /Recipe.*Trace.*Status/);
     const recipeRows = recipe.split("\n").slice(4, -1).map(row => row.slice(1, -1).trimEnd());
     const visible = parse(recipeRows.join("\n"));
     assert.deepEqual(visible.composition[0].import_path, []);
@@ -787,7 +1043,7 @@ test("Actor Inspector exposes exactly Recipe, Trace, and Control tabs", async ()
     instance.handleInput("\u001b[D");
     instance.handleInput("\u001b[C");
     const control = instance.render(90).join("\n");
-    assert.match(control, /\[ Control \]/);
+    assert.match(control, /\[ Status \]/);
     assert.match(control, /actor_actions:/);
     assert.match(control, /pause/);
   } finally {
@@ -798,8 +1054,8 @@ test("Actor Inspector exposes exactly Recipe, Trace, and Control tabs", async ()
 
 test("Actor Inspector composes padded Trace focus with independent row stripes", async () => {
   themeCalls.length = 0;
-  const { root, stateDir } = await fixture();
-  const { instance } = overlay(root);
+  const { root, stateDir } = await fixture("running");
+  const { instance } = boundOverlay(root);
   try {
     await writeFile(
       join(stateDir, "trace.jsonl"),
@@ -810,7 +1066,6 @@ test("Actor Inspector composes padded Trace focus with independent row stripes",
     );
     instance.handleInput("\u001b[B");
     instance.handleInput("\u001b[C");
-    instance.handleInput("\u001b[B");
     instance.handleInput("\u001b[B");
     themeCalls.length = 0;
     assert.match(instance.render(90).join("\n"), /▶\s+#2.*Newest/);
@@ -832,8 +1087,8 @@ test("Actor Inspector composes padded Trace focus with independent row stripes",
 });
 
 test("Actor Inspector exposes compacted Trace and Control saturation", async () => {
-  const { root, stateDir } = await fixture();
-  const { instance } = overlay(root);
+  const { root, stateDir } = await fixture("done");
+  const { instance } = boundOverlay(root);
   try {
     const marker = { id: "marker", ts: "2026-01-01T00:00:01.000Z",
       kind: "runtime.trace_compacted", level: "warning",
@@ -851,7 +1106,7 @@ test("Actor Inspector exposes compacted Trace and Control saturation", async () 
     instance.handleInput("\u001b[C");
     const control = instance.render(90).join("\n");
     assert.match(control, /pending: 64/);
-    assert.match(control, /pending_limit: 64/);
+    assert.match(control, /limit: 64/);
     assert.match(control, /backpressured: true/);
   } finally {
     instance.dispose();
@@ -860,8 +1115,8 @@ test("Actor Inspector exposes compacted Trace and Control saturation", async () 
 });
 
 test("Actor Inspector redacts Control rows, details, and Control documents", async () => {
-  const { root, stateDir } = await fixture();
-  const { instance } = overlay(root);
+  const { root, stateDir } = await fixture("done");
+  const { instance } = boundOverlay(root);
   try {
     await writeFile(
       join(stateDir, "controls.jsonl"),
@@ -897,7 +1152,7 @@ test("Actor Inspector redacts Control rows, details, and Control documents", asy
     instance.handleInput("\u001b[C");
     instance.handleInput("\r");
     const control = instance.render(90).join("\n");
-    assert.match(control, /\[ Control \]/);
+    assert.match(control, /\[ Status \]/);
     assert.match(control, /Requests 1\/1 parsed/);
     assert.match(control, /failed \| pause/);
     instance.handleInput("\r");
@@ -918,7 +1173,7 @@ test("Actor Inspector redacts Control rows, details, and Control documents", asy
 test("Actor Inspector restores focused selectors and terminal-relative viewport", async () => {
   themeCalls.length = 0;
   const { root } = await fixture();
-  const { instance } = overlay(root);
+  const { instance } = boundOverlay(root);
   try {
     const initial = instance.render(90);
     assert.equal(initial.length, 28);
@@ -933,7 +1188,7 @@ test("Actor Inspector restores focused selectors and terminal-relative viewport"
     ), true);
     const runTriggerRow = runMenu.findIndex((line) => /Run:\s+#0/.test(line));
     assert.match(stripTerminalSequences(runMenu[runTriggerRow + 1] ?? ""), /^│ \[ Re╭/);
-    assert.match(runMenu.join("\n"), /Control/);
+    assert.match(runMenu[runTriggerRow + 1] ?? "", /Status/);
     assert.match(runMenu.join("\n"), /definition:/);
     assert.equal(runMenu.every((line) => visibleWidth(line) <= 90), true);
     assert.equal(themeCalls.some(([kind, color, text]) =>
@@ -943,7 +1198,7 @@ test("Actor Inspector restores focused selectors and terminal-relative viewport"
     instance.handleInput("\u001b[B");
     instance.handleInput("\u001b[C");
     const traceBeforeMenu = instance.render(90).map(stripTerminalSequences);
-    assert.match(traceBeforeMenu.join("\n"), /process completed/);
+    assert.match(traceBeforeMenu.join("\n"), /Natural Run result accepted: done/);
     instance.handleInput("\r");
     const traceMenu = instance.render(90);
     assert.match(traceMenu.join("\n"), /Trace: all/);
@@ -988,7 +1243,7 @@ test("Actor Inspector restores focused selectors and terminal-relative viewport"
 test("Actor Inspector formats Run selector as aligned zero-based status-colored columns", async () => {
   themeCalls.length = 0;
   const { root } = await fixture();
-  const { instance } = overlay(root, undefined, undefined, () => [
+  const { instance } = overlay(root, undefined, () => [
     { run: "long-name", status: "running" },
     { run: "x", status: "done" },
   ]);
@@ -1026,21 +1281,8 @@ test("Actor Inspector formats Run selector as aligned zero-based status-colored 
 });
 
 test("Actor Inspector caches Trace projection while browsing its list", async () => {
-  const { root } = await fixture();
-  let runReads = 0;
-  let traceReads = 0;
-  const { instance } = overlay(
-    root,
-    undefined,
-    (stateDir, options) => {
-      traceReads += 1;
-      return TraceProjection.projectRunTrace(stateDir, options);
-    },
-    (stateRoot, ownerId) => {
-      runReads += 1;
-      return Inspector.readActorInspectorRuns(stateRoot, ownerId);
-    },
-  );
+  const { root } = await fixture("done");
+  const { instance, traceReads, reads: runReads } = boundOverlay(root);
   try {
     instance.handleInput("\u001b[B");
     instance.handleInput("\u001b[C");
@@ -1052,8 +1294,8 @@ test("Actor Inspector caches Trace projection while browsing its list", async ()
       instance.handleInput(index % 2 === 0 ? "\u001b[B" : "\u001b[A");
       instance.render(90);
     }
-    assert.equal(traceReads, 1);
-    assert.equal(runReads, 1);
+    assert.equal(traceReads(), 1);
+    assert.equal(runReads(), 1);
   } finally {
     instance.dispose();
     await rm(root, { force: true, recursive: true });
@@ -1061,7 +1303,7 @@ test("Actor Inspector caches Trace projection while browsing its list", async ()
 });
 
 test("Actor Inspector preserves newest-first Trace projection across refresh and navigation", async () => {
-  const { root } = await fixture();
+  const { root } = await fixture("done");
   const older: TraceProjection.TraceItem = {
     detail: {},
     id: "older",
@@ -1090,14 +1332,10 @@ test("Actor Inspector preserves newest-first Trace projection across refresh and
     ts: "2026-01-03T00:00:00.000Z",
   };
   let refreshed = false;
-  const { instance } = overlay(
-    root,
-    undefined,
-    () => { const rows = refreshed ? [newest, middle, older] : [middle, older];
+  const { instance } = boundOverlay(root, undefined, { items: () => { const rows = refreshed ? [newest, middle, older] : [middle, older];
       return rows.map((item, index) => ({ ...item, [TraceProjection.TRACE_ITEM_CHRONOLOGY]: Object.freeze({
         state: "available" as const, basis: "recorded_observations" as const, ordinal: rows.length - index, total: rows.length,
-      }) })); },
-  );
+      }) })); } });
   try {
     instance.handleInput("\u001b[B");
     instance.handleInput("\u001b[C");
@@ -1110,13 +1348,20 @@ test("Actor Inspector preserves newest-first Trace projection across refresh and
     assert.match(instance.render(90).join("\n"), /▶\s+#1.*Oldest event/);
     refreshed = true;
     instance.invalidate();
+    const retained = instance.render(90).join("\n");
+    assert.doesNotMatch(retained, /Newest event/);
+    assert.match(retained, /▶\s+#1.*Oldest event/);
+    instance.handleInput("\u001b[D");
     const updated = instance.render(90).join("\n");
     assert.ok(updated.indexOf("Newest event") < updated.indexOf("Middle event"));
     assert.ok(updated.indexOf("Middle event") < updated.indexOf("Oldest event"));
     assert.match(updated, /#3\s+A\s+lifecycle\/run\.done.*Newest event/);
     assert.doesNotMatch(updated, /[•·]/u);
     assert.match(updated, /#2.*Middle event/);
-    assert.match(updated, /▶\s+#1.*Oldest event/);
+    assert.match(updated, /#1.*Oldest event/);
+    instance.handleInput("\u001b[B");
+    instance.handleInput("\u001b[B");
+    instance.handleInput("\u001b[B");
     instance.handleInput("\r");
     assert.match(instance.render(90).join("\n"), /projection_sequence: 0/);
     instance.handleInput("\u001b");
@@ -1135,12 +1380,13 @@ test("Actor Inspector preserves newest-first Trace projection across refresh and
   }
 });
 
-test("Actor Inspector keeps the selected recorded agent entry when a sibling session grows", async () => {
-  const { root, stateDir } = await fixture();
-  const files = ["sessions/alpha/session.jsonl", "sessions/beta/session.jsonl"];
-  const { instance } = overlay(root);
+test("Actor Inspector keeps the focused recorded agent entry when a sibling session grows", async () => {
+  const { root, stateDir } = await fixture("running");
+  const commands = ["command-001", "command-002"].map(id => ({ id, session_files: [`sessions/${id}/session.jsonl`] }));
+  const files = commands.flatMap(command => command.session_files);
+  const { instance } = boundOverlay(root);
   try {
-    await writeFile(join(stateDir, "execution.json"), JSON.stringify({ commands: files.map((file, index) => ({ id: `command-${index}`, session_files: [file] })) }));
+    await writeFile(join(stateDir, "steps.json"), JSON.stringify({ run: "demo", run_instance_id: "generation-a", version: 1, commands }));
     for (const [index, file] of files.entries()) {
       await mkdir(join(stateDir, file, ".."), { recursive: true });
       await writeFile(join(stateDir, file), [ { type: "session", version: 3, id: "session" },
@@ -1150,22 +1396,31 @@ test("Actor Inspector keeps the selected recorded agent entry when a sibling ses
     }
     instance.handleInput("\u001b[B");
     instance.handleInput("\u001b[C");
-    for (let index = 0; index < 3; index++) instance.handleInput("f");
+    for (let index = 0; index < 2; index++) instance.handleInput("f");
     assert.match(instance.render(90).join("\n"), /Trace: agent/);
     instance.handleInput("\u001b[B");
-    assert.match(instance.render(90).join("\n"), /▶[^\n]*Beta original/);
-    const selected = TraceProjection.projectRunTrace(stateDir, { source: "agent" }).find(item => item.summary === "Beta original")!.id;
+    const table = instance.render(90).join("\n");
+    assert.match(table, /▶[^\n]*Recorded agent turn/);
+    assert.doesNotMatch(table, /Beta original|Alpha original/);
+    const list = Inspector.observeDirectActorInspectorList(root, "owner", () => true);
+    const selected = list.readTrace(list.items[0]!)?.items.find(item => item.source === "agent" && item.ts === "2026-01-01T00:00:20.000Z")?.id;
+    assert.ok(selected);
     const alpha = join(stateDir, files[0]);
     await writeFile(alpha, await readFile(alpha, "utf8") + JSON.stringify({ type: "message", id: "alpha-next", parentId: "native-entry",
       timestamp: "2026-01-01T00:00:30.000Z", message: { role: "assistant", content: "Alpha next" } }) + "\n");
     instance.invalidate();
     const refreshed = instance.render(90).join("\n");
-    assert.ok(refreshed.indexOf("Alpha next") < refreshed.indexOf("Beta original"));
-    assert.match(refreshed, /▶[^\n]*Beta original/);
+    assert.equal(refreshed, table, "Sibling growth cannot replace the focused metadata view");
     instance.handleInput("\r");
     const detail = instance.render(110).join("\n");
-    assert.match(detail, /Beta original/);
-    assert.ok(detail.includes(selected));
+    assert.ok(detail.replace(/\s|│/gu, "").includes(selected));
+    instance.handleInput("\u001b[6~");
+    assert.match(instance.render(110).join("\n"), /Beta original/);
+    instance.handleInput("\u001b"); instance.handleInput("\u001b[D");
+    const reopened = instance.render(90).join("\n");
+    assert.equal(reopened.match(/Recorded agent turn/g)?.length, 3);
+    instance.handleInput("\u001b[B"); instance.handleInput("\r"); instance.handleInput("\u001b[6~");
+    assert.match(instance.render(110).join("\n"), /Alpha next/);
   } finally { instance.dispose(); await rm(root, { force: true, recursive: true }); }
 });
 
@@ -1173,7 +1428,7 @@ test("Actor Inspector advances chronological numbers beyond the visible tail wit
   const { root, stateDir } = await fixture("running");
   const record = (index: number) => JSON.stringify({ id: `number-${index}`, ts: new Date(Date.parse("2026-01-01T00:00:00.000Z") + index).toISOString(),
     kind: index % 2 ? "run.note" : "runtime.note", summary: `Numbered event ${index}` });
-  const { instance } = overlay(root);
+  const { instance } = boundOverlay(root);
   try {
     await writeFile(join(stateDir, "trace.jsonl"), Array.from({ length: 101 }, (_, index) => record(index)).join("\n") + "\n");
     instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C");
@@ -1195,10 +1450,12 @@ test("Actor Inspector advances chronological numbers beyond the visible tail wit
     for (const row of visible) { const index = Number(/Numbered event (\d+)/u.exec(row)![1]); assert.match(row, new RegExp(`#${index + 1}\\s+`)); }
     await writeFile(join(stateDir, "trace.jsonl"), await readFile(join(stateDir, "trace.jsonl"), "utf8") + "malformed JSON\n");
     instance.invalidate();
+    assert.doesNotMatch(instance.render(90).join("\n"), /Trace history incomplete/);
+    instance.handleInput("\u001b[D");
     const unknown = instance.render(90).join("\n");
     assert.match(unknown, /#\?\s+lifecycle\/run\.note/);
     assert.doesNotMatch(unknown, /chronology unavailable/);
-    instance.handleInput("\r");
+    instance.handleInput("\u001b[B"); instance.handleInput("\r");
     const uncertainty: string[] = [];
     for (let index = 0; index < 20; index++) { uncertainty.push(instance.render(90).join("\n")); instance.handleInput("\u001b[B"); }
     assert.match(uncertainty.join("\n"), /reason: history_incomplete/);
@@ -1206,7 +1463,7 @@ test("Actor Inspector advances chronological numbers beyond the visible tail wit
 });
 
 test("Actor Inspector numbers mixed Trace rows from the shared chronology across filters", async () => {
-  const { root } = await fixture();
+  const { root } = await fixture("done");
   const sources = ["agent", "agent", "lifecycle", "control", "process", "runtime"] as const;
   const sequences = [15, 31, 14, 0, 0, undefined];
   const items: TraceProjection.TraceItem[] = Array.from({ length: 40 }, (_, index) => Object.freeze({
@@ -1216,7 +1473,7 @@ test("Actor Inspector numbers mixed Trace rows from the shared chronology across
     ...(index % sources.length === 5 ? {} : { [TraceProjection.TRACE_ITEM_SEQUENCE]: sequences[index % sequences.length] }),
     detail: Object.freeze({}) }));
   const before = JSON.stringify(items);
-  const { instance } = overlay(root, undefined, () => items);
+  const { instance } = boundOverlay(root, undefined, { items: () => items });
   const assertRows = (width: number, selected: TraceProjection.TraceItem[]) => {
     const lines = instance.render(width);
     const rows = lines.filter(line => line.includes("Mixed event"));
@@ -1270,9 +1527,9 @@ test("Inspector process stderr metadata is a real YAML mapping", async () => {
 });
 
 test("Inspector process Trace detail route renders selected stderr as YAML data", async () => {
-  const { root } = await fixture();
+  const { root } = await fixture("done");
   const item: TraceProjection.TraceItem = { id: "stderr", ts: "2026-01-01T00:00:00.000Z", source: "process", kind: "process.stderr", summary: "Error", detail: { text: "failure\r\n# fake\n---\n```\ntrailing  " } };
-  const { instance } = overlay(root, undefined, () => [item], undefined, 60);
+  const { instance } = boundOverlay(root, 60, { items: () => [item] });
   try {
     instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C");
     instance.handleInput("\u001b[B"); instance.handleInput("\r");
@@ -1303,6 +1560,31 @@ test("Inspector shared YAML preserves generic selected data and rejects accessor
     }
     assert.deepEqual(parse(owner.metadataText({ absent: undefined, nil: null, literal: "undefined" })),
       { absent: { value_state: "undefined" }, nil: null, literal: "undefined" });
+    const special = "\u007f\u0080\u0085\u009f\u2028\u2029\ufffe\uffff";
+    const interoperability = { run: "review-0", state: "done", detail: {
+      no: "On", off: "YES", "012345": "1:30.5", "1:30": "1_000", "2026-11-20": "2026-11-20T12:32:00Z",
+      "<<": "literal", "\uFEFFkey": "\u0000\u001f\t\r\n\r\nlast\r\n", ["key" + special]: "value" + special,
+      list: ["value" + special], omitted: 2, ready: false, nothing: null,
+    } };
+    const unavailable = { value_state: "unavailable", reason: "malformed_selected_text" };
+    const keyRefusal = { value_state: "unavailable", reason: "malformed_selected_key" };
+    const badKeys = { ["bad\ud800"]: 1, ["bad\udfff"]: 2, value_state: "literal" };
+    const malformed = { exact: "public", ref: "bad\ud800/path", list: [null, "bad\udfff", undefined], nested: badKeys };
+    const refused = owner.documentProjection(malformed, 10000).lines.join("\n");
+    assert.deepEqual(parse(refused), { exact: "public", ref: unavailable, list: [null, unavailable, { value_state: "undefined" }], nested: keyRefusal });
+    const rootRefusal = parseDocument(owner.documentProjection(badKeys, 10000).lines.join("\n"), { uniqueKeys: true });
+    assert.deepEqual(rootRefusal.errors, []); assert.deepEqual(rootRefusal.toJS(), keyRefusal);
+    const text = owner.documentProjection(interoperability, 100000).lines.join("\n");
+    assert.match(text, /^run: review-0\nstate: done\n/u);
+    assert.doesNotMatch(text, /[\u007f-\u009f\u2028\u2029\ufffe\uffff]/u);
+    for (const options of [{ version: "1.2", schema: "core" }, { version: "1.1", schema: "yaml-1.1" },
+      { version: "1.2", schema: "core", customTags: ["timestamp"] }, { version: "1.2", schema: "core", merge: true }] satisfies NonNullable<Parameters<typeof parseDocument>[1]>[]) {
+      const document = parseDocument(text, { ...options, uniqueKeys: true });
+      const label = JSON.stringify(options);
+      assert.deepEqual(document.errors, [], label);
+      assert.deepEqual(document.warnings, [], label);
+      assert.deepEqual(document.toJS({ maxAliasCount: 0 }), interoperability, label);
+    }
     let calls = 0;
     for (const value of [Object.defineProperty({}, "field", { enumerable: true, get() { calls++; return "bad"; } }),
       Object.defineProperty([], "0", { enumerable: true, get() { calls++; return "bad"; } }),
@@ -1391,7 +1673,7 @@ test("Actor Inspector AX documents wrap whole literal content by columns without
 
 
 test("AX Trace table marks real column and line gaps while detail retains the same projected item", async () => {
-  const { root } = await fixture();
+  const { root } = await fixture("done");
   const summary = "界👩‍💻é".repeat(50) + "\r\nSECOND: already selected detail";
   const items: TraceProjection.TraceItem[] = [
     Object.freeze({ id: "trace-gap", ts: "2026-01-01T00:00:03.000Z", source: "agent" as const, kind: "agent.turn", summary,
@@ -1403,15 +1685,19 @@ test("AX Trace table marks real column and line gaps while detail retains the sa
       [TraceProjection.TRACE_ITEM_CHRONOLOGY]: Object.freeze({ state: "available" as const, basis: "recorded_observations" as const, ordinal: 5, total: 9 }) }),
     Object.freeze({ id: "trace-lines", ts: "2026-01-01T00:00:00.000Z", source: "runtime" as const, kind: "short", summary: "First line\r\nSECOND", detail: Object.freeze({}),
       [TraceProjection.TRACE_ITEM_CHRONOLOGY]: Object.freeze({ state: "available" as const, basis: "recorded_observations" as const, ordinal: 4, total: 9 }) }),
+    Object.freeze({ id: "trace-invalid", ts: "2025-12-31T23:59:59.000Z", source: "runtime" as const,
+      kind: "checkpoint.corrupt", summary: "raw-prefix\ud800raw-tail", detail: {} }),
   ];
   const before = JSON.stringify(items);
   let reads = 0;
-  const { instance } = overlay(root, undefined, () => { reads += 1; return items; });
+  const { instance } = boundOverlay(root, undefined, { items: () => { reads += 1; return items; } });
   try {
     instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C"); instance.handleInput("\u001b[B");
     for (const width of [24, 52, 90, 140]) {
       const screen = instance.render(width);
       assert.ok(screen.every(line => !/[\r\n]/u.test(line) && visibleWidth(line) <= width));
+      assert.ok(screen.every(line => line.isWellFormed() && !/raw-prefix|raw-tail/u.test(line)));
+      if (width >= 90) assert.ok(screen.some(line => line.includes("checkpoint.corrupt") && line.includes("[unavailable: malformed text]")));
       const row = screen.find(line => /#7\s+/.test(line));
       assert.ok(row); assert.match(stripTerminalSequences(row).slice(1, -1).trimEnd(), /…$/u);
       assert.equal(Buffer.from(row).toString("utf8"), row);
@@ -1454,7 +1740,7 @@ test("AX Trace table keeps incomplete history and non-lifetime or unavailable ra
         : Object.freeze({ state: "unavailable" as const, basis: "recorded_observations" as const, reason: "history_incomplete" as const });
       const item: TraceProjection.TraceItem = Object.freeze({ id: "fixed", ts: "2026-01-01T00:00:00.000Z", source: "runtime", kind: "note", summary: "Short",
         detail: Object.freeze({}), [TraceProjection.TRACE_ITEM_CHRONOLOGY]: chronology });
-      const { instance } = overlay(root, undefined, () => mode === "empty" ? [] : [item], undefined, 10);
+      const { instance } = boundOverlay(root, 10, { items: () => mode === "empty" ? [] : [item] });
       try {
         instance.handleInput("\u001b[B"); instance.handleInput("\u001b[C");
         for (const width of [24, 52, 90, 140]) {
@@ -1495,9 +1781,9 @@ test("AX overlay caught Kill feedback preserves the selected 160-unit stage with
     ] as const) {
       let sends = 0, reads = 0;
       const error = Object.defineProperty(new Error("original", { cause: new Error("private") }), "message", { get() { reads += 1; return raw; } });
-      const { instance } = overlay(root, () => { sends += 1; throw error; }, undefined, undefined, 10);
+      const { instance } = overlay(root, () => { sends += 1; throw error; }, undefined, 10);
       try {
-        instance.handleInput("k"); instance.handleInput("y");
+        instance.render(90); instance.handleInput("k"); instance.handleInput("y");
         themeCalls.length = 0;
         instance.render(90);
         assert.ok(themeCalls.some(([kind, color, text]) => kind === "fg" && color === "error" && text === "- action: kill"));
@@ -1513,7 +1799,7 @@ test("AX overlay caught Kill feedback preserves the selected 160-unit stage with
         assert.ok(text.endsWith("- closure: unconfirmed\n- safety: Do not repeat automatically."));
         assert.equal(Buffer.from(text).toString("utf8"), text);
         for (const width of [24, 52, 90, 140]) assert.ok(instance.render(width).every(line => visibleWidth(line) <= width));
-        instance.handleInput("k"); instance.handleInput("y"); instance.handleInput("\r");
+        instance.render(90); instance.handleInput("k"); instance.handleInput("y"); instance.handleInput("\r");
         assert.equal(sends, 1); assert.equal(reads, 1);
         instance.handleInput("\u001b");
         assert.doesNotMatch(instance.render(90).join("\n"), /╭ Notice /u);
@@ -1524,48 +1810,43 @@ test("AX overlay caught Kill feedback preserves the selected 160-unit stage with
     const bad = Object.defineProperty(new Error(), "message", { value: selected });
     const { instance } = overlay(root, () => { throw bad; });
     try {
-      instance.handleInput("k");
+      instance.render(90); instance.handleInput("k");
       assert.throws(() => instance.handleInput("y"), error => error === token);
     } finally { instance.dispose(); }
     const conversion = { replaceAll() { return { slice() { return { toString() { throw token; } }; } }; } };
     const custom = Object.defineProperty(new Error(), "message", { value: conversion });
     const renderer = overlay(root, () => { throw custom; }).instance;
     try {
-      renderer.handleInput("k");
+      renderer.render(90); renderer.handleInput("k");
       assert.throws(() => renderer.handleInput("y"), error => error === token);
     } finally { renderer.dispose(); }
     let reads = 0;
     const unreadable = Object.defineProperty(new Error(), "message", { get() { reads += 1; throw token; } });
     const getter = overlay(root, () => { throw unreadable; }).instance;
     try {
-      getter.handleInput("k");
+      getter.render(90); getter.handleInput("k");
       assert.throws(() => getter.handleInput("y"), error => error === token);
       assert.equal(reads, 1);
     } finally { getter.dispose(); }
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("AX Kill feedback recognition classifies every current producer result without promoting authored text", async () => {
+test("AX Kill feedback recognition classifies formatted results without promoting authored text", async () => {
   const { root } = await fixture("running");
   try {
-    const running = { ownerId: "owner", run_instance_id: "generation-a", status: "running" };
-    const produce = (status: Record<string, unknown>, kill: Record<string, unknown>) =>
-      Inspector.killOwnedRunFromInspector("owner", "demo", root, "generation-a", {
-        getRunStatus: () => status,
-        killRun: () => kill,
-      });
     const cases = [
-      ["rejected", produce({ ...running, ownerId: "other" }, { killed: true }), "error"],
-      ["rejected", produce({ ...running, run_instance_id: "generation-b" }, { killed: true }), "error"],
-      ["failed", produce(running, { killed: false, reason: "control rejected" }), "error"],
-      ["unavailable", produce({ ...running, status: "done" }, { killed: true }), "warning"],
+      ["rejected", "confirmation already consumed.", "error"],
+      ["rejected", "run selection changed.", "error"],
+      ["failed", "control rejected", "error"],
+      ["unavailable", "done", "warning"],
     ] as const;
-    for (const [result, feedback, color] of cases) {
+    for (const [result, selected, color] of cases) {
+      const feedback = { ok: false, message: Inspector.formatActorInspectorKillFeedback(result, selected) };
       assert.equal(feedback.ok, false);
       assert.ok(feedback.message.startsWith(`- action: kill\n- result: ${result}\n`));
       const { instance } = overlay(root, () => feedback);
       try {
-        instance.handleInput("k"); instance.handleInput("y");
+        instance.render(90); instance.handleInput("k"); instance.handleInput("y");
         assert.equal((instance as unknown as { feedback: { message: string } }).feedback.message, feedback.message);
         themeCalls.length = 0;
         instance.render(90);
@@ -1583,7 +1864,7 @@ test("AX Kill feedback recognition classifies every current producer result with
     ]) {
       const { instance } = overlay(root, () => ({ ok: false, message }));
       try {
-        instance.handleInput("k"); instance.handleInput("y");
+        instance.render(90); instance.handleInput("k"); instance.handleInput("y");
         themeCalls.length = 0;
         const popup = popupFrame(instance.render(90), "Notice");
         assert.ok(popup.lines.join("\n").includes(message.split("\n")[0]!), message);
@@ -1598,7 +1879,7 @@ test("Popover text has two-column left padding vertical breathing room and the I
   try {
     for (const rows of [30, 80]) for (const width of [52, 90, 140]) for (const mode of ["notice", "kill"] as const) {
       let calls = 0;
-      const { instance } = overlay(root, () => { calls++; return { ok: true, message: "not invoked" }; }, undefined,
+      const { instance } = overlay(root, () => { calls++; return { ok: true, message: "not invoked" }; },
         () => [{ run: "demo", runInstanceId: "generation-a", status: mode === "kill" ? "running" : "done" }], rows);
       try {
         instance.render(width); instance.handleInput("k"); themeCalls.length = 0;
@@ -1649,15 +1930,14 @@ test("Open modals reuse the frozen underlay through invalidation and resize with
   const { root } = await fixture("running");
   let calls = 0, reads = 0;
   const terminal = { rows: 30 };
-  const instance = new ActorInspectorOverlay({ done: () => {}, ownerId: "owner", stateRoot: root, theme,
-    killRun: (_run, generation) => { calls++; assert.equal(generation, "generation-a"); return { ok: false, message: "Failed\n" + "opaque ".repeat(100) }; },
-    tui: { requestRender: () => {}, terminal } as unknown as TUI });
-  const descriptor = Object.getOwnPropertyDescriptor(fs, "readFileSync")!;
-  const original = fs.readFileSync;
+  const direct = presentationAccess(root, (_run, generation) => { calls++; assert.equal(generation, "generation-a"); return { ok: false, message: "Failed\n" + "opaque ".repeat(100) }; });
+  const instance = new ActorInspectorOverlay({ direct, done: () => {}, theme, tui: { requestRender: () => {}, terminal } as unknown as TUI });
+  const descriptor = Object.getOwnPropertyDescriptor(fs, "openSync")!;
+  const original = fs.openSync;
   try {
     const before = instance.render(140).map(stripTerminalSequences);
     instance.handleInput("k"); instance.render(140);
-    Object.defineProperty(fs, "readFileSync", { ...descriptor, value: (...args: Parameters<typeof fs.readFileSync>) => { reads++; return Reflect.apply(original, fs, args); } });
+    Object.defineProperty(fs, "openSync", { ...descriptor, value: (...args: Parameters<typeof fs.openSync>) => { reads++; return Reflect.apply(original, fs, args); } });
     syncBuiltinESMExports();
     instance.invalidate();
     for (const [width, rows] of [[24, 10], [52, 12], [90, 80], [140, 30]] as const) {
@@ -1672,6 +1952,7 @@ test("Open modals reuse the frozen underlay through invalidation and resize with
     const confirming = instance.render(140).map(stripTerminalSequences), popup = popupFrame(confirming, "Confirm Actor Kill");
     for (let row = 0; row < before.length; row++) if (row < popup.top || row >= popup.top + popup.lines.length) assert.equal(confirming[row], before[row]);
     instance.handleInput("y");
+    const beforeFeedback = reads;
     instance.invalidate();
     for (const [width, rows] of [[24, 12], [140, 80], [52, 10]] as const) {
       terminal.rows = rows;
@@ -1680,12 +1961,12 @@ test("Open modals reuse the frozen underlay through invalidation and resize with
       assert.ok(screen.length <= rows);
       popupFrame(screen, "Notice");
     }
-    assert.equal(reads, 0); assert.equal(calls, 1);
+    assert.equal(reads, beforeFeedback); assert.equal(calls, 1);
     instance.handleInput("\u001b");
     instance.render(140);
-    assert.ok(reads > 0, "Closing the modal resumes the original refresh/invalidation path");
+    assert.ok(reads > beforeFeedback, "Closing the modal resumes the original refresh/invalidation path");
   } finally {
-    Object.defineProperty(fs, "readFileSync", descriptor); syncBuiltinESMExports();
+    Object.defineProperty(fs, "openSync", descriptor); syncBuiltinESMExports();
     instance.dispose(); await rm(root, { recursive: true, force: true });
   }
 });
@@ -1699,15 +1980,13 @@ test("Inspector feedback is a dismissible overlay that never inserts or shifts d
     ["\u001b[B", "\u001b[C", "\u001b[B", "\u001b[B", "\r", "\u001b[6~"], ["\r", "\u001b[B"], ["\u001b[B", "\u001b[C", "\r"]];
   try {
     for (const rows of [10, 12, 30]) for (const width of [24, 52, 90, 140]) for (const keys of journeys) {
-      let kills = 0, closed = 0, projections = 0;
-      const instance = new ActorInspectorOverlay({ done: () => { closed++; }, killRun: () => { kills++; return { ok: true, message: "not invoked" }; },
-        ownerId: "owner", stateRoot: root, theme, readTrace: () => { projections++; return items; },
-        tui: { requestRender: () => {}, terminal: { rows } } as unknown as TUI });
+      let closed = 0;
+      const { instance, traceReads: projections, actions: kills } = boundOverlay(root, rows, { items: () => items, done: () => { closed++; } });
       const state = instance as unknown as { focus: string; rowIndex: number; selectedTraceId?: string; documentScroll: number; detailScroll: number; selectorIndex: number; runIndex: number; feedback?: { message: string } };
       const position = () => [state.focus, state.rowIndex, state.selectedTraceId, state.documentScroll, state.detailScroll, state.selectorIndex, state.runIndex];
       try {
         for (const key of keys) instance.handleInput(key);
-        const before = instance.render(width).map(stripTerminalSequences), saved = position(), reads = projections;
+        const before = instance.render(width).map(stripTerminalSequences), saved = position(), reads = projections();
         instance.handleInput("k");
         const after = instance.render(width).map(stripTerminalSequences);
         assert.equal(after.length, before.length);
@@ -1725,12 +2004,12 @@ test("Inspector feedback is a dismissible overlay that never inserts or shifts d
           }
         }
         assert.doesNotMatch(after.slice(top, bottom + 1).join("\n"), /closure:|No automatic retry/u);
-        assert.deepEqual(position(), saved); assert.equal(projections, reads);
-        assert.equal(state.feedback!.message, keys.length ? "Focus Run before using Kill." : "Kill unavailable: run is done.");
+        assert.deepEqual(position(), saved); assert.equal(projections(), reads);
+        assert.equal(state.feedback!.message, keys.length ? "Focus Run or Status overview before using Kill." : "Kill unavailable: run is done.");
         instance.handleInput("\u001b");
         assert.deepEqual(instance.render(width).map(stripTerminalSequences).slice(0, -1), before.slice(0, -1));
         assert.deepEqual(position(), saved); assert.equal(state.feedback, undefined);
-        assert.equal(closed, 0); assert.equal(kills, 0); assert.equal(projections, reads);
+        assert.equal(closed, 0); assert.equal(kills(), 0); assert.equal(projections(), reads);
         instance.handleInput("i");
         assert.deepEqual(position(), saved, "Removed i key neither reopens a reader nor changes the underlying focus");
         assert.deepEqual(position(), saved);
@@ -1750,10 +2029,8 @@ test("Feedback and Kill popups use terminal background and retain explicit actio
   try {
     for (const rows of [10, 12, 30]) for (const width of [24, 52, 90, 140]) for (const status of ["done", "running"]) {
       const calls: string[] = [];
-      const instance = new ActorInspectorOverlay({ done: () => {}, ownerId: "owner", stateRoot: root, theme: ansiTheme,
-        readRuns: () => [{ run: "demo", runInstanceId: "generation-a", status }],
-        killRun: (run, generation) => { calls.push(`${run}:${generation}`); return { ok: false, message }; },
-        tui: { requestRender: () => {}, terminal: { rows } } as unknown as TUI });
+      const direct = presentationAccess(root, (run, generation) => { calls.push(`${run}:${generation}`); return { ok: false, message }; }, () => [{ run: "demo", runInstanceId: "generation-a", status }]);
+      const instance = new ActorInspectorOverlay({ direct, done: () => {}, theme: ansiTheme, tui: { requestRender: () => {}, terminal: { rows } } as unknown as TUI });
       try {
         const before = instance.render(width);
         instance.handleInput("k");
@@ -1809,10 +2086,10 @@ test("AX feedback popup exposes the complete selected value directly with visibl
   const message = "Kill failed: ## Detail\r\n\r\n- authored bullet\nnext: not a command\n  - tool: data · kept\n    code: \x60source\x60\nTail END";
   const result = Object.freeze({ ok: false, message });
   const calls: string[] = [];
-  const { instance } = overlay(root, (run, generation) => { calls.push(run + ":" + generation); return result; }, undefined, undefined, 10);
+  const { instance } = overlay(root, (run, generation) => { calls.push(run + ":" + generation); return result; }, undefined, 10);
   const expected = message.split(/\r\n|\r|\n/u);
   try {
-    instance.handleInput("k"); instance.handleInput("y");
+    instance.render(140); instance.handleInput("k"); instance.handleInput("y");
     for (const width of [24, 52, 90, 140]) {
       const lines = instance.render(width);
       assert.ok(lines.every(line => !/[\r\n]/u.test(line) && visibleWidth(line) <= width));
@@ -1848,15 +2125,15 @@ test("AX feedback popup exposes the complete selected value directly with visibl
   } finally { instance.dispose(); await rm(root, { recursive: true, force: true }); }
 });
 
-test("Inspector Kill cancellation is silent while selector guards and legacy caught-error selection remain visible", async () => {
+test("Inspector Kill cancellation is silent while selector guards and caught-error selection remain visible", async () => {
   const { root } = await fixture("running");
   let calls = 0;
-  const { instance } = overlay(root, () => { calls++; return { ok: true, message: "unused" }; }, undefined, undefined, 10);
+  const { instance } = overlay(root, () => { calls++; return { ok: true, message: "unused" }; }, undefined, 10);
   try {
     for (const width of [24, 52, 90, 140]) {
       const before = instance.render(width).map(stripTerminalSequences);
       for (const keys of [["\u001b"], ["n"], ["N"], ["\r"], ["\u001b[C", "\u001b[D", "\r"], ["\t", "\t", "\r"]]) {
-        instance.handleInput("k");
+        instance.render(90); instance.handleInput("k");
         assert.match(instance.render(width).join("\n"), /Confirm Actor Kill/u);
         for (const key of keys) instance.handleInput(key);
         const state = instance as unknown as { feedback?: unknown; killConfirmation?: unknown; focus: string };
@@ -1868,15 +2145,15 @@ test("Inspector Kill cancellation is silent while selector guards and legacy cau
     instance.handleInput("\r");
     const selector = instance.render(90).map(stripTerminalSequences);
     assert.match(selector.join("\n"), /#0\s+demo\s+running/);
-    instance.handleInput("k"); instance.handleInput("i"); instance.handleInput("y"); instance.handleInput("\r");
-    assert.match(popupFrame(instance.render(90), "Notice").lines.join("\n"), /Focus Run before using Kill/);
+    instance.render(90); instance.handleInput("k"); instance.handleInput("i"); instance.handleInput("y"); instance.handleInput("\r");
+    assert.match(popupFrame(instance.render(90), "Notice").lines.join("\n"), /Focus Run or Status overview before using Kill/);
     instance.handleInput("\u001b");
     assert.deepEqual(instance.render(90).map(stripTerminalSequences), selector);
     instance.handleInput("\u001b");
     assert.match(instance.render(90).join("\n"), /←\s+Run:/);
     assert.equal(calls, 0);
   } finally { instance.dispose(); }
-  const empty = overlay(root, undefined, undefined, () => [], 10).instance;
+  const empty = overlay(root, undefined, () => [], 10).instance;
   try {
     empty.handleInput("k"); empty.handleInput("i");
     const popup = popupFrame(empty.render(140), "Notice").lines.join("\n");
@@ -1889,9 +2166,9 @@ test("Inspector Kill cancellation is silent while selector guards and legacy cau
   const raw = "## Error\r\n\r\n- Diagnostic " + "x".repeat(240);
   const cause = new Error("private source");
   const original = Object.defineProperty(new Error("original", { cause }), "message", { get() { reads++; return raw; } });
-  const failed = overlay(root, () => { calls++; throw original; }, undefined, undefined, 10).instance;
+  const failed = overlay(root, () => { calls++; throw original; }, undefined, 10).instance;
   try {
-    failed.handleInput("k"); failed.handleInput("y"); failed.handleInput("i");
+    failed.render(90); failed.handleInput("k"); failed.handleInput("y"); failed.handleInput("i");
     assert.equal(reads, 1); assert.equal(calls, 1); assert.equal(original.cause, cause);
     const expected = "- action: kill\n- result: failed\n- diagnostic: " + raw.replaceAll(/\s+/gu, " ").slice(0, 160) + "…\n- diagnostic_omission: [omitted: unknown]\n- preview_basis: selected legacy preview; upstream completeness/privacy unproven\n- closure: unconfirmed\n- safety: Do not repeat automatically.";
     const internal = failed as unknown as { feedback?: { message: string } };
@@ -1913,9 +2190,9 @@ test("Kill confirmation is a compact centered dialog rather than a stretched Ins
   let calls = 0;
   try {
     for (const rows of [10, 12, 30, 80]) for (const width of [24, 52, 90, 140]) {
-      const { instance } = overlay(root, () => { calls++; return { ok: true, message: "not invoked" }; }, undefined, undefined, rows);
+      const { instance } = overlay(root, () => { calls++; return { ok: true, message: "not invoked" }; }, undefined, rows);
       try {
-        instance.handleInput("k");
+        instance.render(width); instance.handleInput("k");
         const frame = instance.render(width).map(stripTerminalSequences);
         const popup = popupFrame(frame, "Confirm Actor Kill"), screen = popup.lines;
         const left = 0;
@@ -1951,9 +2228,9 @@ test("AX Kill confirmation keeps whole captured fields and pinned cancel closure
   let calls = 0;
   try {
     for (const rows of [10, 12, 30]) for (const width of [24, 52, 90, 140]) {
-      const { instance } = overlay(root, () => { calls += 1; return { ok: true, message: "not invoked" }; }, undefined, () => [row], rows);
+      const { instance } = overlay(root, () => { calls += 1; return { ok: true, message: "not invoked" }; }, () => [row], rows);
       try {
-        instance.handleInput("k");
+        instance.render(width); instance.handleInput("k");
         const collected = new Map<number, string>();
         let screen = instance.render(width);
         for (let page = 0; page < 100; page += 1) {
@@ -1999,9 +2276,9 @@ test("AX Kill detail paging preserves choice reset exact generation and once-onl
       const calls: string[] = [];
       let status = "running";
       const { instance } = overlay(root, (run, generation) => { calls.push(run + ":" + generation); status = "killed"; return { ok: true, message: "must not duplicate success" }; },
-        undefined, () => [{ run: name, runInstanceId: "old-generation", status }], 10);
+        () => [{ run: name, runInstanceId: "old-generation", status }], 10);
       try {
-        instance.handleInput("k");
+        instance.render(90); instance.handleInput("k");
         const first = instance.render(52).join("\n");
         assert.match(first, /1-\d+\/\d+ pgup\/pgdn/);
         instance.handleInput("\u001b[C");
@@ -2024,7 +2301,7 @@ test("AX Kill detail paging preserves choice reset exact generation and once-onl
         instance.handleInput("n");
         assert.deepEqual(calls, []);
         instance.handleInput("\u001b");
-        instance.handleInput("k");
+        instance.render(90); instance.handleInput("k");
         themeCalls.length = 0;
         assert.match(instance.render(52).join("\n"), /1-\d+\/\d+ pgup\/pgdn/);
         assert.ok(themeCalls.some(([kind, color, text]) => kind === "bg" && color === "selectedBg" && text.includes("Cancel")));
@@ -2033,7 +2310,7 @@ test("AX Kill detail paging preserves choice reset exact generation and once-onl
         instance.handleInput("\u001b");
         assert.deepEqual(calls, []);
         instance.handleInput("\u001b");
-        instance.handleInput("k");
+        instance.render(90); instance.handleInput("k");
         instance.render(52);
         instance.handleInput("\t");
         instance.handleInput("\u001b[6~");
@@ -2051,27 +2328,23 @@ test("AX Kill detail paging preserves choice reset exact generation and once-onl
 });
 
 test("Actor Inspector confirms generation-fenced Run Kill without duplicate success copy", async () => {
-  const { root } = await fixture("running");
+  const { root, stateDir } = await fixture("running");
   try {
     for (const keys of [["y"], ["\u001b[C", "\r"], ["\t", "\r"]]) {
       const calls: string[] = [];
-      let status = "running";
-      const { instance } = overlay(
-        root,
-        (run, generation) => {
-          calls.push(`${run}:${generation}`);
-          status = "killed";
-          return { ok: true, message: "Killed run:demo." };
-        },
-        undefined,
-        () => [{
-          run: "demo",
-          runInstanceId: "generation-a",
-          status,
-        }],
-      );
+      const progress = join(stateDir, "steps.json");
+      await writeFile(progress, '{"status":"running"}');
+      const direct = { isCurrent: () => true, observeList: () => Inspector.observeDirectActorInspectorList(root, "owner", () => true,
+        target => {
+          assert.equal(target.unchanged(), true);
+          assert.equal(target.stateDir, stateDir);
+          calls.push(`${target.run}:${target.runInstanceId}`);
+          fs.writeFileSync(progress, '{"status":"killed"}');
+          return { killed: true };
+        }) };
+      const instance = new ActorInspectorOverlay({ direct, done() {}, theme, tui: { requestRender() {} } as unknown as TUI });
       try {
-        instance.handleInput("k");
+        instance.render(90); instance.handleInput("k");
         const confirmation = instance.render(90).join("\n");
         assert.match(confirmation, /Confirm Actor Kill/);
         assert.match(confirmation, /generation-fenced runtime kill/);

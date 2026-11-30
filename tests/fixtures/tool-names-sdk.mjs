@@ -12,10 +12,10 @@ const recipe = join(agentDir, "recipes", "legacy.json");
 fs.mkdirSync(join(agentDir, "recipes"), { recursive: true });
 const saved = { description: "Saved unprefixed identity", template: "echo saved", args: [] };
 fs.writeFileSync(recipe, JSON.stringify(saved));
-const aliases = { register_tool: "actors_tool_register", spawn: "actors_run_spawn", message: "actors_control_apply", inspect: "actors_inspect" };
+const aliases = { register_tool: "actors_tool_register", spawn: "actors_spawn", message: "actors_control_apply", inspect: "actors_inspect" };
 const canonical = Object.values(aliases), old = Object.keys(aliases);
 const pairs = [
-  ["inspect", { target: "runtime", view: "status", verbose: true }, false],
+  ["inspect", {}, false],
   ["spawn", { as: "invalid", template: "echo must-not-run" }, true],
   ["message", { target: "runtime", action: "chat" }, true],
   ["register_tool", {}, false],
@@ -64,7 +64,7 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
               if (step === 0) calls = [{ name: "read", arguments: { path: skill } }];
               else if (step === 1) {
                 const read = context.messages.findLast(message => message.role === "toolResult");
-                assert.equal(read.isError, false); assert.match(JSON.stringify(read.content), /Public tool names and migration/);
+                assert.equal(read.isError, false); assert.match(JSON.stringify(read.content), /names only dispatch saved calls/);
               } else {
                 const pair = pairs[step - 2], returned = context.messages.filter(message => message.role === "toolResult").slice(-2);
                 assert.equal(returned.length, 2);

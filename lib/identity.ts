@@ -20,10 +20,6 @@ export function normalizeToolName(value: string): string {
   return normalizeIdentifier(value, "tool");
 }
 
-export function normalizeArgName(value: string): string {
-  return normalizeIdentifier(value, "arg");
-}
-
 export function sanitizeFilePart(value: string): string {
   return normalizeIdentifier(value, "tool") || "tool";
 }

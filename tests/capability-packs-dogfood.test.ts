@@ -6,19 +6,19 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import test from "node:test";
 
-import { PACKAGE_RECIPE_MEMORY_CONTEXT } from "../lib/automatic-review-runtime.ts";
-import { getRunStatus, killRun, startRun } from "../lib/async-runs.ts";
+import { listSkillRecipes } from "./fixtures/skill-recipes.ts";
+import { getRunStatus, killRun } from "../lib/async-runs.ts";
+import { startFixtureRun } from "./fixtures/flat-launch.ts";
 import {
   buildRecipeContextRecords,
   createActiveSkillRecipeContext,
-  listActiveSkillRecipeComponents,
   readResolvedRecipeConfig,
   resolveRecipeReferencePath,
 } from "../lib/recipes-references.ts";
 import { createAutoToolsRuntime } from "../lib/runtime.ts";
 
 const packageRoot = process.cwd();
-const skillNames = ["actors", "artifacts", "music-player", "project-work", "recipe-memory", "swarm"];
+const skillNames = ["actors", "music-player", "project-work", "swarm"];
 const packageContext = createActiveSkillRecipeContext(
   skillNames.map((name) => ({ name, baseDir: join(packageRoot, "skills", name) })),
 );
@@ -57,7 +57,6 @@ test("Capability packs cover same-Skill, cross-Skill, and explicit file imports"
       packageContext,
     );
     assert.ok(crossSkill.some((record) => record.logical_reference === "actors/command-validate"));
-    assert.ok(crossSkill.some((record) => record.logical_reference === "artifacts/report"));
     assert.ok(crossSkill.some((record) => record.logical_reference === "swarm/subagent-normalize"));
 
     const child = join(root, "child.json");
@@ -113,13 +112,7 @@ test("Capability reference failures remain exact with no fallback aliases", asyn
   }
 });
 
-test("Package reviewers, helpers, and tool discovery preserve Skill boundaries", async () => {
-  const reviewer = resolveRecipeReferencePath(
-    "recipe-memory/draft-review",
-    packageRoot,
-    PACKAGE_RECIPE_MEMORY_CONTEXT,
-  );
-  assert.match(reviewer ?? "", /skills[/\\]recipe-memory[/\\]recipes[/\\]draft-review\.json$/);
+test("Package helpers and tool discovery preserve Skill boundaries", async () => {
   const player = readResolvedRecipeConfig(
     resolveRecipeReferencePath("music-player/playback", packageRoot, packageContext)!,
     [],
@@ -144,7 +137,7 @@ test("Package reviewers, helpers, and tool discovery preserve Skill boundaries",
     runtime.loadTools({ hasUI: false, ui: { notify() {} } });
     assert.deepEqual(registered, ["user-tool"]);
     assert.equal(runtime.getTools().has("music-player/playback"), false);
-    assert.equal(listActiveSkillRecipeComponents(packageContext).length, 55);
+    assert.equal(listSkillRecipes(packageContext).length, 49);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -152,21 +145,21 @@ test("Package reviewers, helpers, and tool discovery preserve Skill boundaries",
 
 test("Direct qualified spawn captures Skill identity", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-capability-spawn-"));
-  const stateDir = join(root, "run");
+  let stateDir = "";
   try {
-    const meta = startRun(
+    const meta = startFixtureRun(root,
       {
         file: "music-player/playback",
-        state_dir: stateDir,
         values: { command: "status", loop: false, player: "auto", source: root, volume: 70 },
       },
       packageRoot,
       { skillContext: packageContext },
     );
+    stateDir = meta.state_dir;
     assert.equal(meta.recipe_context_records?.[0].logical_reference, "music-player/playback");
     assert.equal(meta.recipe_context_records?.[0].source_kind, "active_skill_component");
   } finally {
-    await waitForRunTerminal(stateDir);
+    if (stateDir) await waitForRunTerminal(stateDir);
     await rm(root, { recursive: true, force: true });
   }
 });

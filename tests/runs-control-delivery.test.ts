@@ -13,10 +13,8 @@ import {
   deliverRunControl,
   encodeRunControlWire,
 } from "../lib/runs-control-delivery.ts";
-import {
-  readRunControlsFromStateDir,
-  updateRunControlStatusInStateDir,
-} from "../lib/runs-controls.ts";
+import { updateRunControlStatusInStateDir } from "../lib/runs-controls.ts";
+import { readControlRecords } from "./fixtures/control-records.ts";
 
 const MAX_ACTION = "a".repeat(Limits.CONTROL_ACTION_MAX_LENGTH);
 const MAX_INPUT = "x".repeat(Limits.CONTROL_INPUT_MAX_BYTES - 2);
@@ -27,7 +25,7 @@ async function writeEndpoint(
   endpoint: Record<string, unknown>,
 ): Promise<void> {
   await writeFile(
-    join(stateDir, "control-endpoint.json"),
+    join(stateDir, "endpoint.json"),
     `${JSON.stringify(endpoint)}\n`,
   );
 }
@@ -52,7 +50,7 @@ test("Named-pipe Control sends the exact actor-local wire envelope", async () =>
         },
       },
     );
-    const record = readRunControlsFromStateDir(root)[0]!;
+    const record = readControlRecords(root)[0]!;
     assert.deepEqual(JSON.parse(sent), {
       action: "revise",
       id: record.id,
@@ -87,7 +85,7 @@ test("Control delivery retains exact transport causes without exposing them thro
         return true;
       });
       assert.equal(sends, 1);
-      assert.equal(readRunControlsFromStateDir(root)[0]?.status, "failed");
+      assert.equal(readControlRecords(root)[0]?.status, "failed");
     } finally { await rm(root, { force: true, recursive: true }); }
   }
 });
@@ -114,7 +112,7 @@ test("Admitted Control failures preserve primary and later status-write errors w
           if (mode === "transport") throw primary; return Buffer.byteLength(payload); } }), (error: any) => {
         assert.ok(error instanceof AggregateError);
         const context = error as AggregateError & Record<string, unknown>;
-        const records = readRunControlsFromStateDir(root);
+        const records = readControlRecords(root);
         assert.equal(context.control_id, records[0]?.id);
         assert.equal(context.run_instance_id, "generation-a");
         assert.equal(context.reason, mode === "endpoint" ? "endpoint_not_ready" : "delivery_failed");
@@ -128,7 +126,7 @@ test("Admitted Control failures preserve primary and later status-write errors w
         return true;
       });
       assert.equal(sends, mode === "endpoint" ? 0 : 1);
-      assert.equal(readRunControlsFromStateDir(root)[0]?.status, "queued");
+      assert.equal(readControlRecords(root)[0]?.status, "queued");
     } finally { fs.writeFileSync = originalWrite; syncBuiltinESMExports(); await rm(root, { force: true, recursive: true }); }
   }
 });
@@ -235,7 +233,7 @@ test("Unix FIFO path accepts the largest admitted Control", {
         assert.ok(error.cause instanceof AggregateError);
         assert.deepEqual(error.cause.errors, [writeError, closeError]);
         assert.equal(error.cause.cause, writeError);
-        assert.equal(error.control_id, readRunControlsFromStateDir(root)[1]?.id);
+        assert.equal(error.control_id, readControlRecords(root)[1]?.id);
         return true;
       });
       const partial = Buffer.alloc(1);
@@ -269,7 +267,7 @@ test("Delivery completion preserves a Control handled by a fast consumer", async
         },
       },
     );
-    const record = readRunControlsFromStateDir(root)[0]!;
+    const record = readControlRecords(root)[0]!;
     assert.equal(record.status, "handled");
     assert.equal(typeof record.delivered_at, "string");
   } finally {
@@ -299,7 +297,7 @@ test("A handled Control remains handled when its controlled transport subsequent
         assert.equal(error.run_instance_id, "generation-a");
         return true;
       });
-    const records = readRunControlsFromStateDir(root);
+    const records = readControlRecords(root);
     assert.equal(sends, 1, "The failure does not automatically replay transport");
     assert.equal(records.length, 1);
     assert.equal(records[0]!.id, admittedId);
@@ -324,7 +322,7 @@ test("Partial endpoint writes fail the durable Control attempt", async () => {
       ),
       /endpoint wrote \d+ of \d+ bytes/,
     );
-    assert.equal(readRunControlsFromStateDir(root)[0]?.status, "failed");
+    assert.equal(readControlRecords(root)[0]?.status, "failed");
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -382,7 +380,7 @@ test("Invalid Control envelopes fail before journal or transport admission", asy
       /JSON-serializable/,
     );
     assert.equal(sends, 0);
-    assert.deepEqual(readRunControlsFromStateDir(root), []);
+    assert.deepEqual(readControlRecords(root), []);
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -406,7 +404,7 @@ test("Control endpoint generation mismatch fails the durable attempt", async () 
         return true;
       },
     );
-    const record = readRunControlsFromStateDir(root)[0]!;
+    const record = readControlRecords(root)[0]!;
     assert.equal(record.run_instance_id, "generation-a");
     assert.equal(record.status, "failed");
   } finally {
@@ -431,7 +429,7 @@ test("Native Windows FIFO rejection records a distinct delivery failure", async 
       ),
       /FIFO Control delivery is unsupported on native Windows/,
     );
-    assert.equal(readRunControlsFromStateDir(root)[0]?.status, "failed");
+    assert.equal(readControlRecords(root)[0]?.status, "failed");
   } finally {
     await rm(root, { force: true, recursive: true });
   }

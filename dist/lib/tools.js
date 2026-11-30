@@ -7,9 +7,6 @@ import * as ToolsInspect from "./tools-inspect.js";
 import * as ToolsMessage from "./tools-message.js";
 import * as ToolsRegister from "./tools-register.js";
 import * as ToolsSpawn from "./tools-spawn.js";
-export function resolveActiveRuntimeTool(name, activeTools, getDefinition) {
-    return activeTools.has(name) ? getDefinition(name) : undefined;
-}
 export const RESERVED_TOOL_NAMES = new Set([
     "read",
     "write",
@@ -19,7 +16,7 @@ export const RESERVED_TOOL_NAMES = new Set([
     "grep",
     "ls",
     "actors_tool_register",
-    "actors_run_spawn",
+    "actors_spawn",
     "actors_control_apply",
     "actors_inspect",
     "register_tool",
@@ -31,7 +28,7 @@ export const RESERVED_TOOL_NAMES = new Set([
 // callable listings. Active legacy names still execute saved native tool calls.
 export const LEGACY_TOOL_NAMES = {
     register_tool: "actors_tool_register",
-    spawn: "actors_run_spawn",
+    spawn: "actors_spawn",
     message: "actors_control_apply",
     inspect: "actors_inspect",
 };
@@ -62,13 +59,7 @@ export function createCoreActorToolDefinitions(deps) {
             setActiveTools: deps.setActiveTools,
         }),
         ToolsSpawn.createSpawnToolDefinition(),
-        ToolsMessage.createControlToolDefinition({
-            handleRuntimeControl: deps.handleRuntimeControl,
-        }),
-        ToolsInspect.createInspectToolDefinition({
-            getTool: (name) => deps.getRuntimeTool(name),
-            getToolStatus: deps.getRuntimeToolStatus,
-            registryStatus: deps.registryRuntime.getStatus,
-        }),
+        ToolsMessage.createControlToolDefinition(),
+        ToolsInspect.createInspectToolDefinition(),
     ];
 }

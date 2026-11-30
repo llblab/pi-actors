@@ -8,9 +8,13 @@ import {
   once,
 } from "node:events";
 import {
+  appendFileSync,
   existsSync,
   readFileSync,
   writeFileSync,
+  renameSync,
+  rmSync,
+  statSync,
 } from "node:fs";
 import {
   mkdtemp,
@@ -27,6 +31,7 @@ import {
   join,
 } from "node:path";
 import test from "node:test";
+import { readTraceTail } from "./fixtures/trace-tail.ts";
 import {
   type TestContext,
   describe,
@@ -37,32 +42,28 @@ import {
 import {
   promisify,
 } from "node:util";
+import { runInNewContext } from "node:vm";
+import { describeRunOutput } from "../lib/runs-outcomes.ts";
+import { appendRunTraceEvent } from "../lib/runs-trace.ts";
 import {
   mutationLockPath,
   writeJsonAtomic,
 } from "../lib/file-state.ts";
 import {
   RUN_OUTCOME_PROTOCOL,
-  RUN_ARTIFACT_INVENTORY_PROTOCOL,
-  decodeRunArtifactInventoryBinding,
-  RUN_RESULT_DIAGNOSTICS_PROTOCOL,
-  decodeRunResultDiagnosticsBinding,
-  RUN_STOP_CLAIM_FILE,
 } from "../lib/runs-outcomes.ts";
 import {
   readProcessIdentity,
   readProcessLiveness,
 } from "../lib/runs-process.ts";
 import {
-  claimRunStateDirectory,
   readOwnedRunStateDirectory,
   RUN_STATE_OWNERSHIP_FILE,
 } from "../lib/runs-ownership.ts";
+import { claimRunStateDirectory } from "./fixtures/run-directory.ts";
 import {
   admitRunResultProducer,
   publishRunResult,
-  withRunResultDiagnosticsAdmission,
-  type RunResultDiagnosticsAdmission,
   withRunProducerEvidence,
   withRunWorkAdmission,
 } from "../lib/runs-results.ts";
@@ -73,18 +74,14 @@ import {
   setTimeout as delay,
 } from "node:timers/promises";
 import {
-  startRun,
   getRunStatus,
 } from "../lib/async-runs.ts";
+import { fixtureRunDir, startFixtureRun } from "./fixtures/flat-launch.ts";
 import {
   execCommandTemplate,
 } from "../lib/command-templates.ts";
 import {
-  claimRunStop,
 } from "../lib/runs-control.ts";
-import {
-  RUN_NATIVE_LAUNCH_FILE,
-} from "../lib/runs-native-launches.ts";
 
 // Await each contract group so environment restoration and teardown finish before the next group builds.
 await describe("First-result publication", { concurrency: false }, async () => {
@@ -106,68 +103,17 @@ async function fixture(t: TestContext, ownerId: string | null = "owner-a") {
   return { root, stateDir, meta, identity };
 }
 
-test("Diagnostic first-result admission is genuine, snapshot-bound, synchronous and revoked before any later publication", async t => {
-  const { stateDir } = await fixture(t); const { producer } = admitRunResultProducer(stateDir);
-  let prepared = 0; let callbacks = 0; let retained: RunResultDiagnosticsAdmission | undefined;
-  const input = { code: 7, command: "first command", error: "first error", failure_reason: "first reason", output: "actor body",
-    result_diagnostics: { source: { path: "/actor/path" } }, result_diagnostics_protocol: "actor permission", result_diagnostics_unavailable: "actor reason" };
-  assert.throws(() => publishRunResult(stateDir, { ...producer }, input, { prepare: () => prepared++ }), /admitted by this runtime/);
-  assert.equal(prepared, 0); assert.equal(existsSync(join(stateDir, "result.json")), false);
-  const resultDiagnostics = (admission: RunResultDiagnosticsAdmission) => {
-    callbacks++; retained = admission;
-    assert.equal(Object.isFrozen(admission), true);
-    assert.throws(() => withRunResultDiagnosticsAdmission(stateDir, producer, { ...admission }, () => assert.fail()), /active runtime-local admission/);
-    return withRunResultDiagnosticsAdmission(stateDir, producer, admission, candidate => {
-      assert.equal(existsSync(mutationLockPath(join(stateDir, ".lifecycle"))), true);
-      assert.deepEqual(candidate, { command: "first command", error: "first error", failure_reason: "first reason" });
-      assert.equal(Object.isFrozen(candidate), true); input.code = 0; input.error = "late error";
-      return { result_diagnostics: null, result_diagnostics_unavailable: "fixture_unavailable" } as const;
-    });
-  };
-  assert.equal(publishRunResult(stateDir, producer, input, { prepare: () => { prepared++; input.command = "late command"; }, resultDiagnostics }), true);
-  const first = readFileSync(join(stateDir, "result.json"), "utf8"); const result = JSON.parse(first);
-  assert.equal(result.code, 7); assert.equal(result.command, "first command"); assert.equal(result.error, "first error");
-  assert.equal(result.output, undefined); assert.equal(result.result_diagnostics, null);
-  assert.equal(result.result_diagnostics_unavailable, "fixture_unavailable"); assert.equal(result.result_diagnostics_protocol, RUN_RESULT_DIAGNOSTICS_PROTOCOL);
-  assert.throws(() => withRunResultDiagnosticsAdmission(stateDir, producer, retained!, () => assert.fail()), /active runtime-local admission/);
-  assert.equal(publishRunResult(stateDir, producer, { code: 0 }, { resultDiagnostics: () => assert.fail("A duplicate must not open a new diagnostics window") }), false);
-  assert.equal(callbacks, 1); assert.equal(prepared, 1); assert.equal(readFileSync(join(stateDir, "result.json"), "utf8"), first);
-});
-
-test("Diagnostic bindings curate data without invoking accessor/thenable completions or manufacturing source authority", async t => {
-  const { stateDir } = await fixture(t); const { producer } = admitRunResultProducer(stateDir);
-  const reference = { source: { path: join(stateDir, "evidence", `result-diagnostics-${"a".repeat(64)}.json`), run_instance_id: producer.runInstanceId, sha256: "b".repeat(64) }, bytes_total: 400, fields: ["error"] };
-  const binding = decodeRunResultDiagnosticsBinding(stateDir, producer.runInstanceId, { result_diagnostics: { ...reference, body: "not admitted" } });
-  assert.equal(Object.isFrozen(binding), true); if (binding.result_diagnostics) { assert.deepEqual(binding.result_diagnostics, reference); assert.equal(Object.isFrozen(binding.result_diagnostics.fields), true); }
-  let invoked = 0;
-  for (const value of [Object.assign({ result_diagnostics: reference }, { then: () => invoked++ }), Object.create({ then: () => invoked++ }),
-    Object.defineProperty({}, "result_diagnostics", { enumerable: true, get() { invoked++; return reference; } })]) {
-    assert.throws(() => publishRunResult(stateDir, producer, { code: 7 }, { resultDiagnostics: () => value as never }), /synchronously|invalid/);
-  }
-  const fields = Object.defineProperty(["error"], "0", { get() { invoked++; return "error"; } });
-  assert.throws(() => decodeRunResultDiagnosticsBinding(stateDir, producer.runInstanceId, { result_diagnostics: { ...reference, fields } }), /invalid/);
-  for (const fields of [[], ["output"], ["error", "error"], ["error", "command"]]) {
-    assert.throws(() => decodeRunResultDiagnosticsBinding(stateDir, producer.runInstanceId, { result_diagnostics: { ...reference, fields } }), /invalid/);
-  }
-  assert.throws(() => publishRunResult(stateDir, producer, { code: 7 }, { resultDiagnostics: () => Promise.reject(Error("deferred fixture failure")) as never }), /synchronously/);
-  assert.throws(() => publishRunResult(stateDir, producer, Object.defineProperty({ code: 7 }, "error", { enumerable: true, get() { invoked++; return "untracked"; } })), /data properties/);
-  assert.throws(() => publishRunResult(stateDir, producer, { code: 7, toJSON: () => { invoked++; return { code: 0 }; } }), /serialization/);
-  assert.equal(invoked, 0); assert.equal(existsSync(join(stateDir, "result.json")), false);
-  assert.equal(publishRunResult(stateDir, producer, { code: 7, result_diagnostics: reference, result_diagnostics_protocol: RUN_RESULT_DIAGNOSTICS_PROTOCOL }), true);
-  const result = JSON.parse(readFileSync(join(stateDir, "result.json"), "utf8")); assert.equal(result.result_diagnostics, undefined); assert.equal(result.result_diagnostics_protocol, undefined);
-});
-
 test("Result evidence callbacks revalidate owner/generation/native contradictions before a canonical result", async t => {
-  for (const phase of ["prepare", "diagnostics"] as const) for (const field of ["ownerId", "run_instance_id", "process_identity"] as const) {
+  for (const phase of ["prepare", "primary"] as const) for (const field of ["ownerId", "run_instance_id", "process_identity"] as const) {
     const { stateDir, meta } = await fixture(t); const native = readProcessIdentity(process.pid);
     if (field === "process_identity" && !native) continue;
     writeJsonAtomic(join(stateDir, "run.json"), { ...meta, process_identity: native });
     const { producer } = admitRunResultProducer(stateDir);
     const change = () => {
       writeJsonAtomic(join(stateDir, "run.json"), { ...meta, process_identity: native, [field]: field === "process_identity" ? { ...native, command: "contradiction" } : "changed" });
-      return { result_diagnostics: null, result_diagnostics_unavailable: "fixture_unavailable" } as const;
+      return { output: null, output_unavailable: "fixture_unavailable" } as const;
     };
-    assert.throws(() => publishRunResult(stateDir, producer, { code: 7 }, phase === "prepare" ? { prepare: change } : { resultDiagnostics: change }), /owner changed|generation changed|identity changed/);
+    assert.throws(() => publishRunResult(stateDir, producer, { code: 7 }, phase === "prepare" ? { prepare: change } : { primaryText: change }), /owner changed|generation changed|identity changed/);
     assert.equal(existsSync(join(stateDir, "result.json")), false);
   }
 });
@@ -211,28 +157,26 @@ test("Natural result admission binds the current producer and accepts only the f
   assert.deepEqual(readOwnedRunStateDirectory(stateDir), { run: identity.run, stateDir });
   assert.equal(Object.isFrozen(producer), true);
   assert.equal(producer.pid, process.pid);
-  let prepared = 0; let bindings = 0; let inventories = 0;
+  let prepared = 0; let bindings = 0;
   const primary = { output: null, output_unavailable: "fixture_unavailable" } as const;
   const prepare = () => {
     prepared++;
     assert.equal(existsSync(mutationLockPath(join(stateDir, ".lifecycle"))), true);
-    writeJsonAtomic(join(stateDir, "progress.json"), { phase: "done" });
+    writeJsonAtomic(join(stateDir, "steps.json"), { status: "done" });
   };
   assert.equal(publishRunResult(stateDir, producer, {
     code: 0, run_instance_id: "untrusted-payload-generation", completedAt: "not-an-acceptance-time",
-  }, { prepare, primaryText: () => { bindings++; return primary; }, artifactInventory: () => { inventories++; return { artifact_inventory: null, artifact_inventory_unavailable: "fixture_unavailable" }; }, trace: { kind: "run.done", data: { code: 0 } } }), true);
+  }, { prepare, primaryText: () => { bindings++; return primary; }, trace: { kind: "run.done", data: { code: 0 } } }), true);
   const original = await readFile(join(stateDir, "result.json"), "utf8");
   const result = JSON.parse(original);
   assert.equal(result.code, 0); assert.equal(result.output, null); assert.equal(result.output_unavailable, primary.output_unavailable);
-  assert.equal(result.artifact_inventory, null); assert.equal(result.artifact_inventory_unavailable, "fixture_unavailable");
-  assert.equal(result.artifact_inventory_protocol, RUN_ARTIFACT_INVENTORY_PROTOCOL);
   assert.equal(result.run_instance_id, identity.runInstanceId);
   assert.equal(new Date(result.completedAt).toISOString(), result.completedAt);
   assert.equal(publishRunResult(stateDir, producer, { code: 1 }, {
-    prepare, primaryText: () => assert.fail("A later source cannot attach to an unavailable winner"), artifactInventory: () => assert.fail("A later inventory cannot replace the first binding"), trace: { kind: "run.failed", data: { code: 1 } },
+    prepare, primaryText: () => assert.fail("A later source cannot attach to an unavailable winner"), trace: { kind: "run.failed", data: { code: 1 } },
   }), false);
   assert.equal(readFileSync(join(stateDir, "trace.jsonl"), "utf8").trim().split("\n").length, 1);
-  assert.equal(prepared, 1); assert.equal(bindings, 1); assert.equal(inventories, 1);
+  assert.equal(prepared, 1); assert.equal(bindings, 1);
   assert.equal(await readFile(join(stateDir, "result.json"), "utf8"), original);
 });
 
@@ -241,14 +185,10 @@ test("Ancillary Trace failure cannot overwrite an already accepted natural resul
   const { producer } = admitRunResultProducer(stateDir);
   assert.throws(() => publishRunResult(stateDir, producer, { code: 0 }, {
     primaryText: () => ({ output: null, output_unavailable: "fixture_unavailable" }),
-    artifactInventory: () => ({ artifact_inventory: null, artifact_inventory_unavailable: "fixture_unavailable" }),
-    resultDiagnostics: () => ({ result_diagnostics: null, result_diagnostics_unavailable: "fixture_unavailable" }),
     trace: { kind: "invalid kind" },
   }), /kind/);
   const accepted = await readFile(join(stateDir, "result.json"), "utf8");
   assert.equal(JSON.parse(accepted).code, 0); assert.equal(JSON.parse(accepted).output_unavailable, "fixture_unavailable");
-  assert.equal(JSON.parse(accepted).artifact_inventory_unavailable, "fixture_unavailable");
-  assert.equal(JSON.parse(accepted).result_diagnostics_unavailable, "fixture_unavailable");
   assert.equal(publishRunResult(stateDir, producer, { code: 1 }), false);
   assert.equal(await readFile(join(stateDir, "result.json"), "utf8"), accepted);
 });
@@ -405,32 +345,6 @@ test("A producer blocked on the lifecycle lock revalidates the replaced generati
 });
 
 
-test("Artifact inventory result bindings are curated data, synchronous, generation-revalidated and never body authority", async t => {
-  const { stateDir, meta } = await fixture(t); const { producer } = admitRunResultProducer(stateDir);
-  const reference = { source: { path: join(stateDir, "evidence", `artifact-inventory-${"a".repeat(64)}.json`), run_instance_id: meta.run_instance_id, sha256: "b".repeat(64) }, bytes_total: 500, declarations_total: 5 };
-  const binding = decodeRunArtifactInventoryBinding(stateDir, meta.run_instance_id, { artifact_inventory: reference });
-  assert.equal(Object.isFrozen(binding), true); assert.ok(binding.artifact_inventory); assert.equal(Object.isFrozen(binding.artifact_inventory.source), true);
-  reference.source.sha256 = "c".repeat(64); assert.equal(binding.artifact_inventory.source.sha256, "b".repeat(64));
-  for (const changed of [
-    { ...reference, source: { ...reference.source, path: "/private/capture.json" } },
-    { ...reference, source: { ...reference.source, run_instance_id: "foreign" } },
-    { ...reference, declarations_total: 0 }, { ...reference, bytes_total: 1 },
-  ]) assert.throws(() => decodeRunArtifactInventoryBinding(stateDir, meta.run_instance_id, { artifact_inventory: changed }), /binding is invalid/);
-  let invoked = 0; const accessor = { get artifact_inventory() { invoked++; return reference; } };
-  assert.throws(() => decodeRunArtifactInventoryBinding(stateDir, meta.run_instance_id, accessor), /binding is invalid/); assert.equal(invoked, 0);
-  const deferred = Promise.reject(Error("deferred artifact snapshot"));
-  assert.throws(() => publishRunResult(stateDir, producer, { code: 0 }, { artifactInventory: () => deferred as never }), /synchronously/);
-  await Promise.resolve();
-  assert.throws(() => publishRunResult(stateDir, producer, { code: 0 }, { artifactInventory: () => ({ artifact_inventory: reference, then: () => { invoked++; } }) }), /synchronously/);
-  const inherited = Object.assign(Object.create({ then: () => { invoked++; } }), { artifact_inventory: reference });
-  assert.throws(() => publishRunResult(stateDir, producer, { code: 0 }, { artifactInventory: () => inherited }), /synchronously/);
-  assert.equal(invoked, 0); assert.equal(existsSync(join(stateDir, "result.json")), false);
-  assert.throws(() => publishRunResult(stateDir, producer, { code: 0 }, { artifactInventory: () => {
-    writeJsonAtomic(join(stateDir, "run.json"), { ...meta, run_instance_id: "replacement" }); return binding;
-  } }), /generation changed/);
-  assert.equal(existsSync(join(stateDir, "result.json")), false);
-});
-
 test("Result payload metadata cannot manufacture primary publication, and a kernel binding is generation-revalidated", async t => {
   const { stateDir, meta } = await fixture(t); const { producer } = admitRunResultProducer(stateDir);
   assert.throws(() => publishRunResult(stateDir, producer, { code: 0 }, { primaryText: () => {
@@ -442,11 +356,9 @@ test("Result payload metadata cannot manufacture primary publication, and a kern
   const deferred = Promise.reject(Error("deferred binding must be settled, never awaited under the lock"));
   assert.throws(() => publishRunResult(stateDir, producer, { code: 0 }, { primaryText: () => deferred as never }), /synchronously/);
   await Promise.resolve(); assert.equal(existsSync(join(stateDir, "result.json")), false);
-  publishRunResult(stateDir, producer, { code: 0, output: { source: "private capture", visible: true }, output_unavailable: "forged", primary_text_protocol: "run-primary-text-v1",
-    artifact_inventory: { source: "/private/forged.json" }, artifact_inventory_unavailable: "forged", artifact_inventory_protocol: RUN_ARTIFACT_INVENTORY_PROTOCOL });
+  publishRunResult(stateDir, producer, { code: 0, output: { source: "private capture", visible: true }, output_unavailable: "forged", primary_text_protocol: "run-primary-text-v1" });
   const saved = JSON.parse(readFileSync(join(stateDir, "result.json"), "utf8"));
   assert.equal(Object.hasOwn(saved, "output"), false); assert.equal(Object.hasOwn(saved, "output_unavailable"), false); assert.equal(Object.hasOwn(saved, "primary_text_protocol"), false);
-  assert.equal(Object.hasOwn(saved, "artifact_inventory"), false); assert.equal(Object.hasOwn(saved, "artifact_inventory_unavailable"), false); assert.equal(Object.hasOwn(saved, "artifact_inventory_protocol"), false);
 });
 
 });
@@ -454,9 +366,13 @@ test("Result payload metadata cannot manufacture primary publication, and a kern
 await describe("Producer work admission", { concurrency: false }, async () => {
 
 
-const request = { ownerId: "owner-a", runInstanceId: "generation-a", reason: "manual_kill" as const };
-const valid = { status: "valid", valid: true } as const;
-const proof = { verifyIdentity: () => valid };
+const request = { ownerId: "owner-a", runInstanceId: "generation-a" };
+/** A result already accepted for this generation, as another writer of the same Run would leave it. */
+function acceptResult(stateDir: string, runInstanceId: string | undefined): string {
+  const text = `${JSON.stringify({ code: 0, run_instance_id: runInstanceId, completedAt: new Date().toISOString(), terminal_acceptance: "natural" })}\n`;
+  writeFileSync(join(stateDir, "result.json"), text, { flag: "wx" });
+  return text;
+}
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-work-admission-"));
@@ -496,7 +412,7 @@ async function waitExit(pid: number) {
 }
 
 const producerUrl = new URL("../lib/runs-results.ts", import.meta.url).href;
-const controlUrl = new URL("../lib/runs-control.ts", import.meta.url).href;
+const startUrl = new URL("../lib/runs-start.ts", import.meta.url).href;
 const prelude = `import {existsSync,writeFileSync} from 'node:fs';
 function waitFor(p){const end=Date.now()+10000;while(!existsSync(p)){if(Date.now()>end)throw Error('handshake timeout');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10)}}
 `;
@@ -515,6 +431,66 @@ async function worker(t: TestContext, root: string, source: string) {
   return { child, exit, stderr: () => stderr };
 }
 
+test("Final runner stdout uses original producer evidence without turning refusal into a workload result", async (t) => {
+  // Exercise the actual script body with real lifecycle and filesystem owners, but no native workload or CLI exit.
+  const script = readFileSync(new URL("../scripts/async-runner.mjs", import.meta.url), "utf8");
+  const start = script.indexOf("export async function runAsyncRunner(");
+  const end = script.lastIndexOf("\ntry {\n  await runAsyncRunner(");
+  assert.ok(start >= 0 && end > start);
+  const body = script.slice(start + "export ".length, end).trimEnd();
+  for (const scenario of ["current", "generation", "owner", "append-io"] as const) {
+    const { stateDir, meta } = await fixture(t);
+    const path = join(stateDir, "stdout.txt"), resultPath = join(stateDir, "result.json");
+    const lock = mutationLockPath(join(stateDir, ".lifecycle"));
+    const final = "final response\n";
+    const appendFault = Object.assign(new Error("controlled stdout I/O fault"), { code: "EIO" });
+    let selected = 0, appendAttempts = 0, publications = 0;
+    const runner = runInNewContext(`(${body})`, {
+      process, join, writeJsonAtomic, appendRunTraceEvent, admitRunResultProducer, withRunProducerEvidence, withRunWorkAdmission,
+      describeRunOutput, readFileSync, renameSync, rmSync, statSync,
+      async executeRegisteredTool() {
+        assert.equal(existsSync(lock), false, "the executor is outside lifecycle admission");
+        if (scenario === "generation" || scenario === "owner") writeJsonAtomic(join(stateDir, "run.json"), {
+          ...meta, ...(scenario === "generation" ? { run_instance_id: "replacement-generation" } : { ownerId: "replacement-owner" }),
+        });
+        selected++;
+        return { content: [{ text: final }], details: { code: 0, command: "controlled selected response" } };
+      },
+      appendFileSync, existsSync,
+      writeFileSync(target: string, text: string, options: Parameters<typeof writeFileSync>[2]) {
+        if (target === path) {
+          assert.equal(existsSync(lock), true);
+          appendAttempts++;
+          if (scenario === "append-io") throw appendFault;
+        }
+        return writeFileSync(target, text, options);
+      },
+      publishRunResult(...args: Parameters<typeof publishRunResult>) { publications++; return publishRunResult(...args); },
+    }) as (path: string) => Promise<void>;
+    if (scenario === "generation" || scenario === "owner") {
+      await assert.rejects(runner(stateDir), /Run result producer (generation|owner) changed/);
+      assert.equal(appendAttempts, 0);
+      assert.equal(publications, 0);
+      assert.equal(existsSync(path), false);
+      assert.equal(existsSync(resultPath), false);
+      assert.deepEqual(readTraceTail(stateDir).map(event => event.kind), ["run.runner.start"]);
+    } else {
+      if (scenario === "append-io") await assert.rejects(runner(stateDir), error => error === appendFault);
+      else await runner(stateDir);
+      assert.equal(appendAttempts, 1);
+      assert.equal(publications, 1);
+      const result = JSON.parse(readFileSync(resultPath, "utf8"));
+      assert.equal(result.code, scenario === "append-io" ? 1 : 0);
+      assert.equal(result.run_instance_id, meta.run_instance_id);
+      assert.equal(result.terminal_acceptance, "natural");
+      if (scenario === "append-io") assert.equal(existsSync(path), false);
+      else assert.equal(readFileSync(path, "utf8"), final);
+    }
+    assert.equal(selected, 1);
+    assert.equal(existsSync(lock), false);
+  }
+});
+
 test("Work preparation is generation-bound and the lifecycle lock does not span child execution", async (t) => {
   const { root, stateDir, producer } = await fixture(t);
   assert.throws(() => withRunWorkAdmission(stateDir, { ...producer }, () => assert.fail("Forged producer data admitted work")), /admitted by this runtime/);
@@ -531,10 +507,10 @@ test("Work preparation is generation-bound and the lifecycle lock does not span 
   const exit = once(child, "exit");
   t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exit; });
   assert.equal(existsSync(mutationLockPath(join(stateDir, ".lifecycle"))), false);
-  assert.equal(claimRunStop(stateDir, request, proof).status, "stop_requested");
+  assert.equal(publishRunResult(stateDir, producer, { code: 0 }), true);
   writeFileSync(go, "go");
   assert.deepEqual(await exit, [0, null]);
-  assert.throws(() => withRunWorkAdmission(stateDir, producer, () => assert.fail("Stopped work was prepared")), /stopping or unproven/);
+  assert.throws(() => withRunWorkAdmission(stateDir, producer, () => assert.fail("Finished work was prepared")), /terminal or unproven/);
 });
 
 test("Work and evidence reject changed producer fields and native fingerprints before callbacks", async (t) => {
@@ -552,11 +528,8 @@ test("Work and evidence reject changed producer fields and native fingerprints b
   }
 });
 
-test("Pending, malformed, and terminal evidence close work admission without rewriting result truth", async (t) => {
+test("Terminal evidence closes work admission without rewriting result truth", async (t) => {
   const { stateDir, producer } = await fixture(t);
-  writeFileSync(join(stateDir, RUN_STOP_CLAIM_FILE), "{unproven");
-  assert.throws(() => withRunWorkAdmission(stateDir, producer, () => assert.fail("Malformed stop allowed work")), /stopping or unproven/);
-  await rm(join(stateDir, RUN_STOP_CLAIM_FILE));
   publishRunResult(stateDir, producer, { code: 0 });
   const accepted = readFileSync(join(stateDir, "result.json"), "utf8");
   assert.throws(() => withRunWorkAdmission(stateDir, producer, () => assert.fail("Terminal generation allowed work")), /terminal or unproven/);
@@ -564,25 +537,18 @@ test("Pending, malformed, and terminal evidence close work admission without rew
   assert.equal(readFileSync(join(stateDir, "result.json"), "utf8"), accepted);
 });
 
-test("Scoped evidence persists while stopping without reopening work or claiming termination", async (t) => {
+test("Scoped evidence persists under the lifecycle lock without publishing a result", async (t) => {
   const { stateDir, producer } = await fixture(t);
-  const path = join(stateDir, "execution.json");
+  const path = join(stateDir, "steps.json");
   withRunProducerEvidence(stateDir, producer, (context) => {
     assert.equal(Object.isFrozen(context), true);
     assert.equal(context.status, "running");
     assert.equal(existsSync(mutationLockPath(join(stateDir, ".lifecycle"))), true);
+    writeJsonAtomic(path, { status: context.status, receipt: "settled" });
   });
-  assert.equal(claimRunStop(stateDir, request, proof).status, "stop_requested");
-  withRunProducerEvidence(stateDir, producer, ({ status }) => writeJsonAtomic(path, { status, receipt: "settled" }));
-  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { status: "stopping", receipt: "settled" });
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { status: "running", receipt: "settled" });
   assert.equal(existsSync(join(stateDir, "result.json")), false);
   assert.equal(existsSync(join(stateDir, "handled.json")), false);
-  assert.throws(() => withRunWorkAdmission(stateDir, producer, () => assert.fail("Evidence reopened work")), /stopping or unproven/);
-  publishRunResult(stateDir, producer, { code: 7 });
-  const result = await readFile(join(stateDir, "result.json"), "utf8");
-  await rm(join(stateDir, RUN_STOP_CLAIM_FILE));
-  withRunProducerEvidence(stateDir, producer, ({ status }) => assert.equal(status, "stopping"));
-  assert.equal(await readFile(join(stateDir, "result.json"), "utf8"), result);
   assert.equal(existsSync(mutationLockPath(join(stateDir, ".lifecycle"))), false);
 });
 
@@ -593,24 +559,13 @@ test("Evidence preserves accepted natural status and rejects invalid result auth
     const result = await readFile(join(stateDir, "result.json"), "utf8");
     withRunProducerEvidence(stateDir, producer, ({ status }) => {
       assert.equal(status, code === 0 ? "done" : "failed");
-      writeJsonAtomic(join(stateDir, "execution.json"), { status });
+      writeJsonAtomic(join(stateDir, "steps.json"), { status });
     });
     assert.equal(await readFile(join(stateDir, "result.json"), "utf8"), result);
-    writeFileSync(join(stateDir, RUN_STOP_CLAIM_FILE), "{unproven");
-    withRunProducerEvidence(stateDir, producer, ({ status }) => assert.equal(status, code === 0 ? "done" : "failed"));
-    assert.equal(await readFile(join(stateDir, "result.json"), "utf8"), result);
-    assert.throws(() => withRunWorkAdmission(stateDir, producer, () => assert.fail("Natural result reopened work")), /stopping or unproven|terminal or unproven/);
+    assert.throws(() => withRunWorkAdmission(stateDir, producer, () => assert.fail("Natural result reopened work")), /terminal or unproven/);
     writeFileSync(join(stateDir, "result.json"), "{unproven");
     assert.throws(() => withRunProducerEvidence(stateDir, producer, () => assert.fail("Invalid result authorized evidence")), /evidence state is unavailable or invalid/);
   }
-});
-
-test("Malformed stop evidence permits only stopping-phase factual updates", async (t) => {
-  const { stateDir, producer } = await fixture(t);
-  writeFileSync(join(stateDir, RUN_STOP_CLAIM_FILE), "{unproven");
-  withRunProducerEvidence(stateDir, producer, ({ status }) => assert.equal(status, "stopping"));
-  assert.throws(() => withRunWorkAdmission(stateDir, producer, () => assert.fail("Malformed stop reopened work")), /stopping or unproven/);
-  assert.equal(existsSync(join(stateDir, "result.json")), false);
 });
 
 test("Native retry admission is checked again and rejection is not converted into another retry", async (t) => {
@@ -624,10 +579,10 @@ test("Native retry admission is checked again and rejection is not converted int
   `], {
     retry: 4, captureDir,
     admitSpawn: (start) => {
-      if (++admissions === 2) assert.equal(claimRunStop(stateDir, request, proof).status, "stop_requested");
+      if (++admissions === 2) assert.equal(publishRunResult(stateDir, producer, { code: 0 }), true);
       return withRunWorkAdmission(stateDir, producer, start);
     },
-  }), /stopping or unproven/);
+  }), /terminal or unproven/);
   assert.equal(admissions, 2);
   assert.equal(await readFile(marker, "utf8"), "attempt\n");
   assert.match(await readFile(join(captureDir, "attempt-001", "stdout.log"), "utf8"), /retained first attempt/);
@@ -672,9 +627,9 @@ test("A failed native spawn reports no invented native exit code", async (t) => 
   assert.equal(observations, 1);
 });
 
-test("An async runner retains completed work but admits no next command after a stop claim", { timeout: 20_000 }, async (t) => {
+test("An async runner retains completed work but admits no next command once its generation holds a result", { timeout: 20_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-work-runner-"));
-  const stateDir = join(root, "state");
+  const stateDir = fixtureRunDir(root, "fenced", "work-owner");
   const ready = join(root, "ready");
   const go = join(root, "go");
   const forbidden = join(root, "forbidden");
@@ -683,7 +638,7 @@ test("An async runner retains completed work but admits no next command after a 
   await writeFile(first, `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(ready)},'ready');
     const end=Date.now()+10000;const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(go)})||Date.now()>end){clearInterval(timer);console.log('retained first command');}},10);`);
   await writeFile(second, `require('node:fs').writeFileSync(${JSON.stringify(forbidden)},'unexpected work');`);
-  const meta = startRun({ ownerId: "work-owner", run_id: "fenced", state_dir: stateDir, template: [
+  const meta = startFixtureRun(root, { ownerId: "work-owner", run_id: "fenced", template: [
     `${process.execPath} ${first}`, `${process.execPath} ${second}`,
   ] }, root);
   t.after(async () => {
@@ -692,23 +647,16 @@ test("An async runner retains completed work but admits no next command after a 
     await rm(root, { recursive: true, force: true });
   });
   await waitFor(ready);
-  assert.equal(claimRunStop(stateDir, {
-    ownerId: meta.ownerId, runInstanceId: meta.run_instance_id, reason: "manual_kill",
-  }).status, "stop_requested");
+  const accepted = acceptResult(stateDir, meta.run_instance_id);
   writeFileSync(go, "go");
   await waitExit(meta.pid);
   assert.equal(existsSync(forbidden), false);
-  const current = getRunStatus(stateDir);
-  assert.equal(current.status, "running");
-  assert.equal(current.phase, "stopping");
-  assert.equal(current.stopped, false);
-  assert.equal((current.result as Record<string, unknown>).terminal_acceptance, "after_stop_claim");
-  const execution = JSON.parse(await readFile(join(stateDir, "execution.json"), "utf8"));
-  assert.equal(execution.status, "stopping");
+  const execution = JSON.parse(await readFile(join(stateDir, "steps.json"), "utf8"));
   assert.equal(execution.commands.length, 1);
   assert.equal(execution.commands[0].attempts[0].stdout.bytes > 0, true);
   const trace = await readFile(join(stateDir, "trace.jsonl"), "utf8");
   assert.equal(trace.includes('"kind":"run.done"'), false);
+  assert.equal(await readFile(join(stateDir, "result.json"), "utf8"), accepted);
 });
 
 test("Settled native receipts survive runner death before command or Run publication", { timeout: 20_000 }, async (t) => {
@@ -739,16 +687,16 @@ process.argv[2]=${JSON.stringify(stateDir)};await import(${JSON.stringify(runner
     });
     writeFileSync(ready, "ready");
     await waitFor(retryReady);
-    const execution = JSON.parse(await readFile(join(stateDir, "execution.json"), "utf8"));
+    const execution = JSON.parse(await readFile(join(stateDir, "steps.json"), "utf8"));
     assert.equal(execution.commands[0].attempts.length, 1);
     assert.equal(execution.run_instance_id, "durable-generation");
     assert.equal(execution.commands[0].status, "running");
     assert.equal(execution.commands[0].attempts[0].native_exit_code, 7);
     assert.equal(existsSync(join(stateDir, "result.json")), false);
-    const before = await readFile(join(stateDir, "execution.json"), "utf8");
+    const before = await readFile(join(stateDir, "steps.json"), "utf8");
     assert.equal(child.child.kill("SIGKILL"), true);
     assert.deepEqual(await child.exit, [null, "SIGKILL"], child.stderr());
-    assert.equal(await readFile(join(stateDir, "execution.json"), "utf8"), before);
+    assert.equal(await readFile(join(stateDir, "steps.json"), "utf8"), before);
     assert.match(await readFile(join(stateDir, execution.commands[0].attempts[0].stdout.path), "utf8"), /durable first capture/);
     assert.equal(existsSync(join(stateDir, "result.json")), false);
   } finally {
@@ -762,7 +710,7 @@ process.argv[2]=${JSON.stringify(stateDir)};await import(${JSON.stringify(runner
 
 test("An interrupted async retry finalizes real attempt evidence without inventing an unspawned exit", { timeout: 20_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-work-retry-evidence-"));
-  const stateDir = join(root, "state");
+  const stateDir = fixtureRunDir(root, "retry-fenced", "retry-owner");
   const ready = join(root, "ready");
   const go = join(root, "go");
   const attempted = join(root, "attempted");
@@ -770,15 +718,15 @@ test("An interrupted async retry finalizes real attempt evidence without inventi
   await writeFile(script, `const fs=require('node:fs');fs.appendFileSync(${JSON.stringify(attempted)},'attempt\\n');
     fs.writeFileSync(${JSON.stringify(ready)},'ready');const end=Date.now()+10000;
     const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(go)})||Date.now()>end){clearInterval(timer);console.log('retained retry output');process.exit(7)}},10);`);
-  const meta = startRun({ ownerId: "retry-owner", run_id: "retry-fenced", state_dir: stateDir,
+  const meta = startFixtureRun(root, { ownerId: "retry-owner", run_id: "retry-fenced",
     template: { template: `${process.execPath} ${script}`, retry: 3 },
   }, root);
   t.after(async () => { writeFileSync(go, "go"); await waitExit(meta.pid); await rm(root, { recursive: true, force: true }); });
   await waitFor(ready);
-  assert.equal(claimRunStop(stateDir, { ownerId: meta.ownerId, runInstanceId: meta.run_instance_id, reason: "manual_kill" }).status, "stop_requested");
+  const accepted = acceptResult(stateDir, meta.run_instance_id);
   writeFileSync(go, "go");
   await waitExit(meta.pid);
-  const execution = JSON.parse(await readFile(join(stateDir, "execution.json"), "utf8"));
+  const execution = JSON.parse(await readFile(join(stateDir, "steps.json"), "utf8"));
   const command = execution.commands[0];
   assert.equal(command.status, "interrupted");
   assert.equal(command.semantic_acceptance, "unavailable");
@@ -788,36 +736,32 @@ test("An interrupted async retry finalizes real attempt evidence without inventi
   assert.equal(command.attempts[0].native_exit_code, 7);
   assert.equal(Object.hasOwn(command, "exit_code"), false);
   assert.equal(Object.hasOwn(command, "effective_exit_code"), false);
-  assert.equal(existsSync(join(stateDir, "captures", command.id, "attempt-002")), false);
+  assert.equal(existsSync(join(stateDir, "step-1.retry-1.stdout.txt")), false);
   assert.equal(await readFile(attempted, "utf8"), "attempt\n");
   assert.match(await readFile(join(stateDir, command.attempts[0].stdout.path), "utf8"), /retained retry output/);
   const trace = (await readFile(join(stateDir, "trace.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(execution.active_subagents, 0);
   assert.equal(trace.some((event) => event.kind === "command.done" && event.data?.command_id === command.id), false);
-  const current = getRunStatus(stateDir);
-  assert.equal(current.status, "running");
-  assert.equal(current.phase, "stopping");
-  assert.match(String((current.result as Record<string, unknown>).error), /work admission is stopping or unproven/);
+  assert.equal(await readFile(join(stateDir, "result.json"), "utf8"), accepted);
 });
 
 test("An async native signal persists actual signal facts and is not accepted as successful work", { timeout: 20_000, skip: process.platform === "win32" }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-work-native-signal-"));
-  const stateDir = join(root, "state");
+  const stateDir = fixtureRunDir(root, "signal", "signal-owner");
   const script = join(root, "signal.cjs");
   await writeFile(script, "console.log('native signal output');process.kill(process.pid,'SIGTERM')");
-  const meta = startRun({ ownerId: "signal-owner", run_id: "signal", state_dir: stateDir, template: `${process.execPath} ${script}` }, root);
+  const meta = startFixtureRun(root, { ownerId: "signal-owner", run_id: "signal", template: `${process.execPath} ${script}` }, root);
   t.after(async () => { await waitExit(meta.pid); await rm(root, { recursive: true, force: true }); });
   await waitExit(meta.pid);
   const status = getRunStatus(stateDir);
   assert.equal(status.status, "failed");
   assert.equal((status.result as Record<string, unknown>).killed, false);
-  const execution = JSON.parse(await readFile(join(stateDir, "execution.json"), "utf8"));
+  const execution = JSON.parse(await readFile(join(stateDir, "steps.json"), "utf8"));
   const command = execution.commands[0];
   assert.equal(command.attempts.length, 1);
   assert.equal(command.attempts[0].native_exit_code, null);
   assert.equal(command.attempts[0].native_signal, "SIGTERM");
   assert.notEqual(command.attempts[0].code, 0);
-  assert.equal(existsSync(join(stateDir, RUN_NATIVE_LAUNCH_FILE)), false);
 });
 
 test("An async capture-write failure persists incomplete physical-byte evidence without native-exit invention", { timeout: 20_000 }, async (t) => {
@@ -828,7 +772,7 @@ test("An async capture-write failure persists incomplete physical-byte evidence 
   const script = join(root, "attempt.cjs");
   await writeFile(script, "console.log('observed but not persisted');process.exit(7)");
   const runnerUrl = new URL("../scripts/async-runner.mjs", import.meta.url).href;
-  const capture = join(stateDir, "captures", "command-001", "attempt-001", "stdout.log");
+  const capture = join(stateDir, "step-1.stdout.txt");
   const child = await worker(t, root, `${prelude}
 import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';
 const original=fs.appendFileSync;
@@ -846,7 +790,7 @@ process.argv[2]=${JSON.stringify(stateDir)};await import(${JSON.stringify(runner
     writeFileSync(ready, "ready");
     assert.deepEqual(await child.exit, [1, null], child.stderr());
     await waitExit(child.child.pid!);
-    const execution = JSON.parse(await readFile(join(stateDir, "execution.json"), "utf8"));
+    const execution = JSON.parse(await readFile(join(stateDir, "steps.json"), "utf8"));
     const command = execution.commands[0];
     assert.equal(command.status, "interrupted");
     assert.equal(command.semantic_acceptance, "unavailable");
@@ -858,7 +802,7 @@ process.argv[2]=${JSON.stringify(stateDir)};await import(${JSON.stringify(runner
     assert.equal(command.attempts[0].stdout.bytes_observed, Buffer.byteLength("observed but not persisted\n"));
     assert.equal(await readFile(capture, "utf8"), "");
     assert.equal(Object.hasOwn(command, "exit_code"), false);
-    assert.equal(existsSync(join(stateDir, "captures", "command-001", "attempt-002")), false);
+    assert.equal(existsSync(join(stateDir, "step-1.retry-1.stdout.txt")), false);
     assert.equal(execution.active_subagents, 0);
     assert.equal(execution.status, "failed");
   } finally {
@@ -868,60 +812,28 @@ process.argv[2]=${JSON.stringify(stateDir)};await import(${JSON.stringify(runner
   }
 });
 
-test("A waiting work producer sees the accepted stop before running its callback", async (t) => {
-  const { root, stateDir, meta } = await fixture(t);
-  const ready = join(root, "ready");
-  const announced = join(root, "announced");
-  const bound = join(root, "bound");
-  const go = join(root, "go");
-  const blocked = join(root, "blocked");
-  const forbidden = join(root, "forbidden");
-  const output = join(root, "out.json");
-  const child = await worker(t, root, `${prelude}
-import {admitRunResultProducer,withRunWorkAdmission} from ${JSON.stringify(producerUrl)};
-writeFileSync(${JSON.stringify(announced)},'announced'); waitFor(${JSON.stringify(ready)});
-const {producer}=admitRunResultProducer(${JSON.stringify(stateDir)});
-writeFileSync(${JSON.stringify(bound)},'bound'); waitFor(${JSON.stringify(go)});
-try {withRunWorkAdmission(${JSON.stringify(stateDir)},producer,()=>writeFileSync(${JSON.stringify(forbidden)},'forbidden'),{
- onLockContention:()=>writeFileSync(${JSON.stringify(blocked)},'blocked')
-});throw Error('unexpected admission')} catch(error){writeFileSync(${JSON.stringify(output)},JSON.stringify({error:error.message}))}
-`);
-  await waitFor(announced);
-  writeJsonAtomic(join(stateDir, "run.json"), { ...meta, pid: child.child.pid, process_identity: readProcessIdentity(child.child.pid!) });
-  writeFileSync(ready, "ready");
-  await waitFor(bound);
-  const result = claimRunStop(stateDir, request, { verifyIdentity: () => {
-    writeFileSync(go, "go"); waitSync(blocked); return valid;
-  } });
-  assert.equal(result.status, "stop_requested");
-  assert.deepEqual(await child.exit, [0, null], child.stderr());
-  assert.match(JSON.parse(await readFile(output, "utf8")).error, /stopping or unproven/);
-  assert.equal(existsSync(forbidden), false);
-});
-
-test("A stop contender cannot enter the lifecycle while an admitted native spawn is committing", async (t) => {
+test("A lifecycle contender cannot enter while an admitted native spawn is committing", async (t) => {
   const { root, stateDir, producer } = await fixture(t);
   const go = join(root, "go");
   const blocked = join(root, "blocked");
-  const output = join(root, "out.json");
+  const output = join(root, "entered");
   const contender = await worker(t, root, `${prelude}
-import {claimRunStop} from ${JSON.stringify(controlUrl)};
+import {acquireStateStartLock} from ${JSON.stringify(startUrl)};
 waitFor(${JSON.stringify(go)});
-const result=claimRunStop(${JSON.stringify(stateDir)},${JSON.stringify(request)},{verifyIdentity:()=>(${JSON.stringify(valid)}),
- onLockContention:()=>writeFileSync(${JSON.stringify(blocked)},'blocked')});
-writeFileSync(${JSON.stringify(output)},JSON.stringify(result));
+const release=acquireStateStartLock(${JSON.stringify(stateDir)},{onContention:()=>writeFileSync(${JSON.stringify(blocked)},'blocked')});
+writeFileSync(${JSON.stringify(output)},'entered');release();
 `);
   const child = withRunWorkAdmission(stateDir, producer, () => {
     const spawned = spawn(process.execPath, ["-e", "setTimeout(()=>{},100)"], { stdio: "ignore" });
     writeFileSync(go, "go"); waitSync(blocked);
-    assert.equal(existsSync(join(stateDir, RUN_STOP_CLAIM_FILE)), false);
+    assert.equal(existsSync(output), false);
     return spawned;
   });
   const exit = once(child, "exit");
   t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); await exit; });
   assert.deepEqual(await contender.exit, [0, null], contender.stderr());
   assert.deepEqual(await exit, [0, null]);
-  assert.equal(JSON.parse(await readFile(output, "utf8")).status, "stop_requested");
+  assert.equal(await readFile(output, "utf8"), "entered");
 });
 
 for (const operation of ["withRunWorkAdmission", "withRunProducerEvidence"] as const) {

@@ -1,19 +1,10 @@
 /**
  * Run-owned execution session evidence.
- * Zones: execution manifest session discovery, canonical containment, rich turn correlation
- * Owns reusable agent-turn loading; Trace and TUI projection stay in their adapters.
+ * Zones: manifest selection, checked session observations, exact turn correlation
+ * Owns the recorded session bindings; Trace and TUI projection stay in their adapters.
  */
+import { type ExecutionTextReading } from "./execution-files.ts";
 import * as SessionEvidence from "./session-evidence.ts";
-export interface ExecutionTurnItem extends SessionEvidence.SessionEvidenceTurn {
-    commandId: string;
-    diagnostics: string[];
-    promptBytes?: number;
-    promptFile?: string;
-    recipeContext?: unknown;
-    sessionFile: string;
-    sessionTruncated: boolean;
-    stage?: string;
-}
 export declare const EXECUTION_CHRONOLOGY: unique symbol;
 export interface ExecutionChronologyEntry extends SessionEvidence.SessionChronologyEntry {
     commandId: string;
@@ -27,9 +18,32 @@ export type ExecutionChronology = Readonly<{
     state: "available";
 } | {
     state: "unavailable";
-    reason: SessionEvidence.SessionChronologyReason | "source_changed" | "namespace_unavailable";
+    reason: SessionEvidence.SessionChronologyReason | "source_unavailable" | "source_changed" | "namespace_unavailable";
 })>;
-export type ExecutionTurnCollection = ExecutionTurnItem[] & {
-    readonly [EXECUTION_CHRONOLOGY]?: ExecutionChronology;
-};
-export declare function readExecutionTurns(stateDir: string): ExecutionTurnCollection;
+export type RecordedAgentTurnReading = ReturnType<typeof SessionEvidence.projectRecordedAgentTurn> | Readonly<{
+    state: "unavailable";
+    reason: "privacy_unavailable" | Extract<ExecutionTextReading, {
+        availability: "unavailable";
+    }>["reason"];
+}>;
+type RecordedExecutionAgentReading = Readonly<{
+    state: "absent" | "unavailable";
+} | {
+    state: "observed";
+    recordedFiles: number;
+    observedFiles: number;
+    assistantTurns: number;
+    turns: readonly Readonly<ExecutionChronologyEntry>[];
+    [EXECUTION_CHRONOLOGY]?: ExecutionChronology;
+    readTurn(turn: Readonly<ExecutionChronologyEntry>, policy: SessionEvidence.RecordedTurnProjectionPolicy): RecordedAgentTurnReading | undefined;
+}>;
+type RecordedSessionPrivacy = Readonly<{
+    unchanged(): boolean;
+    metadataUnredacted(selected: object): boolean;
+}>;
+/** Captures only recorded v3 assistant metadata; the final observation rechecks stamps without reopening session bodies. */
+export declare function observeRecordedExecutionAgents(stateDir: string, expected: {
+    run: string;
+    run_instance_id: string;
+}, isCurrent: () => boolean, observePrivacy: () => RecordedSessionPrivacy | undefined): () => RecordedExecutionAgentReading;
+export {};

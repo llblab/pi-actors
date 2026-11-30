@@ -10,7 +10,6 @@ export interface RegisterToolInput {
     name?: string;
     description?: string;
     async?: boolean;
-    expose?: boolean;
     template?: CommandTemplates.CommandTemplateValue | null;
     from?: string;
     defaults?: Record<string, unknown>;
@@ -27,7 +26,6 @@ export interface RegisterToolResultDetails {
     callable_now?: boolean;
     defaults?: Record<string, string>;
     host_registered?: boolean;
-    kind?: "retained_recipe";
     recipe?: string;
     result?: "retained";
     next_actions?: string[];

@@ -14,7 +14,6 @@ import * as Paths from "./paths.ts";
 import type { RecipeResolutionContext } from "./recipes-context.ts";
 import * as RecipesDiscovery from "./recipes-discovery.ts";
 import * as RecipesReferences from "./recipes-references.ts";
-import * as RecipesUsage from "./recipes-usage.ts";
 import * as ToolsLocal from "./tools-local.ts";
 import * as ToolsResponse from "./tools-response.ts";
 
@@ -229,7 +228,7 @@ export function createAutoToolsRuntime(
       lines.push(...other.map((warning) => `• ${warning}`));
       groups[groups.length] = ["other_diagnostics", start, lines.length];
     }
-    lines.push("Next: actors_inspect target=recipes view=doctor");
+    lines.push("Next: fix or remove the listed Recipe files.");
     // Preserve the original layout join/coercion and its faults before projecting owned warning slots.
     void `${lines.join("\n")}\n`;
     let text = ToolsResponse.formatMarkdownField("report", "pi-actors recipe registry warning");
@@ -241,7 +240,7 @@ export function createAutoToolsRuntime(
           : "  - warning:\n    - result: unavailable\n    - reason: malformed_selected_text");
       }
     }
-    return text + "\n" + ToolsResponse.formatMarkdownField("instruction", "Next: actors_inspect target=recipes view=doctor") + "\n";
+    return text + "\n" + ToolsResponse.formatMarkdownField("instruction", "Next: fix or remove the listed Recipe files.") + "\n";
   }
   function loadTools(
     ctx: RuntimeContext,
@@ -252,7 +251,7 @@ export function createAutoToolsRuntime(
       {
         root: recipeRoot,
         defaultTool: true,
-        mutableUsage: true,
+        userRegistry: true,
         resolutionContext,
       },
     ]);
@@ -300,9 +299,6 @@ export function createAutoToolsRuntime(
     getToolStatus: (name) => {
       const cfg = tools.get(name);
       if (!cfg || getToolNameBlocker(name)) return undefined;
-      const usage = cfg.sourcePath
-        ? RecipesUsage.readRecipeUsage(cfg.sourcePath)
-        : undefined;
       const activation = activationFor(name);
       const args = RecipesDiscovery.summarizeRegisteredToolArgs(cfg);
       return {
@@ -319,13 +315,7 @@ export function createAutoToolsRuntime(
         optional_args: args.optional,
         next_actions: activation.callable_now
           ? [`call tool ${name}`]
-          : [
-              `actors_tool_register name=${name} update=true`,
-              `actors_inspect target=tool:${name} view=status`,
-            ],
-        ...(usage?.launch_kind ? { launch_kind: usage.launch_kind } : {}),
-        spawn_calls: Number(usage?.spawn_calls ?? 0),
-        tool_calls: Number(usage?.tool_calls ?? 0),
+          : [`actors_tool_register name=${name} update=true`],
       };
     },
     getToolNameBlocker,

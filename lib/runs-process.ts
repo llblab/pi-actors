@@ -1,7 +1,7 @@
 /**
  * Async run process identity helpers.
  * Owns: cross-platform liveness, stable runner identity, and single-process exit observations.
- * Excludes: stop claims, signal dispatch, descendant/group cleanup, and lifecycle finalization.
+ * Excludes: signal dispatch, descendant/group cleanup, and lifecycle finalization.
  */
 
 import { spawnSync, type ChildProcess } from "node:child_process";
@@ -47,16 +47,6 @@ export function readProcessLiveness(
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code === "ESRCH" ? "dead" : "unknown";
   }
-}
-
-/** POSIX group presence only: neither ownership, membership completeness, nor whole-Run stop proof. */
-export function readProcessGroupLiveness(
-  processGroupId: number,
-  runtimePlatform: NodeJS.Platform = platform(),
-  probe: ProcessLivenessProbe = process.kill.bind(process),
-): ProcessLiveness {
-  if (runtimePlatform !== "linux" && runtimePlatform !== "darwin") return "unknown";
-  return readProcessLiveness(processGroupId, (validatedId, signal) => probe(-validatedId, signal));
 }
 
 /** Unknown liveness must retain active-state guards, never authorize state reuse. */
@@ -127,40 +117,6 @@ function decodeWindowsIdentity(value: unknown): RunProcessIdentity | undefined {
   return { command: `${executable}\n${commandLine}`.trim(), platform: "win32", start_time: row.CreationDate };
 }
 
-export const WINDOWS_IDENTITY_QUERY_PID_LIMIT = 64;
-const WINDOWS_IDENTITY_QUERY_MAX_BYTES = 1024 * 1024;
-
-/** One bounded, complete CIM observation; undefined means query failure, never process absence. */
-export function readWindowsProcessIdentities(pids: readonly number[]): Map<number, RunProcessIdentity> | undefined {
-  if (!pids.length || pids.length > WINDOWS_IDENTITY_QUERY_PID_LIMIT || new Set(pids).size !== pids.length ||
-    pids.some(pid => !Number.isSafeInteger(pid) || pid <= 0)) return undefined;
-  // 64 safe integers (at most 16 digits) keep this ASCII command below 4096 characters,
-  // independently of native output. No shell, encoded command, or widened process scan.
-  const command = ['$ErrorActionPreference = "Stop";',
-    `$p = Get-CimInstance Win32_Process -Property ProcessId,CreationDate,ExecutablePath,CommandLine -Filter "${pids.map(pid => `ProcessId = ${pid}`).join(" OR ")}";`,
-    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false, $true); ConvertTo-Json -InputObject @($p | Select-Object ProcessId,CreationDate,ExecutablePath,CommandLine) -Compress"].join(" ");
-  if (command.length > 4096) return undefined;
-  try {
-    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command],
-      { encoding: "utf8", windowsHide: true, maxBuffer: WINDOWS_IDENTITY_QUERY_MAX_BYTES });
-    if (result.error || result.signal || result.status !== 0 || typeof result.stdout !== "string" ||
-      result.stdout.length > WINDOWS_IDENTITY_QUERY_MAX_BYTES || Buffer.byteLength(result.stdout) > WINDOWS_IDENTITY_QUERY_MAX_BYTES) return undefined;
-    // Parse the entire bounded output, not a clipped prefix. Every row must correlate exactly once.
-    const rows: unknown = JSON.parse(result.stdout);
-    if (!Array.isArray(rows) || rows.length > pids.length) return undefined;
-    const selected = new Set(pids); const identities = new Map<number, RunProcessIdentity>();
-    for (const row of rows) {
-      if (!row || typeof row !== "object" || Array.isArray(row)) return undefined;
-      const pid = (row as Record<string, unknown>).ProcessId;
-      if (typeof pid !== "number" || !selected.has(pid) || identities.has(pid)) return undefined;
-      const identity = decodeWindowsIdentity(row);
-      if (!identity) return undefined;
-      identities.set(pid, identity);
-    }
-    return identities;
-  } catch { return undefined; }
-}
-
 export function readProcessIdentity(
   pid: number,
   runtimePlatform: NodeJS.Platform = platform(),
@@ -229,16 +185,6 @@ export function captureSpawnedRunProcessIdentity(
   );
 }
 
-/** Immediate managed-native callback only; this observation is not complete membership or termination authority. */
-export function captureSpawnedNativeProcessIdentity(
-  child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">,
-  deps: SpawnIdentityCaptureDeps = {},
-): RunProcessIdentity | undefined {
-  const runtimePlatform = deps.runtimePlatform ?? platform();
-  if (!["linux", "darwin", "win32"].includes(runtimePlatform)) return undefined;
-  return captureFreshProcessIdentity(child, deps, (current) => current, () => true);
-}
-
 function captureFreshProcessIdentity(
   child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">,
   deps: SpawnIdentityCaptureDeps,
@@ -293,58 +239,4 @@ export function verifyRunProcessIdentity(
     current.command === expected.command &&
     current.cwd === expected.cwd;
   return { status: valid ? "valid" : "owner_mismatch", valid };
-}
-
-export interface RunProcessExitObservation {
-  status: "exited" | "running" | "unproven";
-  process_identity_status: RunProcessIdentityStatus;
-}
-
-export interface RunProcessExitDeps {
-  probe?: ProcessLivenessProbe;
-  readIdentity?: ProcessIdentityReader;
-  runtimePlatform?: NodeJS.Platform;
-}
-
-/** Observes one captured process only; signal dispatch and descendant cleanup are separate facts. */
-export function observeRunProcessExit(
-  pid: number,
-  expected: RunProcessIdentity | undefined,
-  deps: RunProcessExitDeps = {},
-): RunProcessExitObservation {
-  const runtimePlatform = deps.runtimePlatform ?? platform();
-  if (!expected || expected.platform !== runtimePlatform ||
-    typeof expected.command !== "string" || !expected.command ||
-    typeof expected.start_time !== "string" || !expected.start_time ||
-    (expected.cwd !== undefined && typeof expected.cwd !== "string")) {
-    return { status: "unproven", process_identity_status: "unsupported_proof" };
-  }
-  const liveness = readProcessLiveness(pid, deps.probe);
-  if (liveness === "unknown") {
-    return { status: "unproven", process_identity_status: "unsupported_proof" };
-  }
-  const identity = verifyRunProcessIdentity(
-    pid,
-    expected,
-    runtimePlatform,
-    deps.readIdentity ?? readProcessIdentity,
-    () => liveness === "alive",
-  );
-  return {
-    status: identity.status === "dead_pid" ? "exited" : identity.valid ? "running" : "unproven",
-    process_identity_status: identity.status,
-  };
-}
-
-export function isWithinRunnerIdentityGrace(
-  meta: Record<string, unknown>,
-  graceMs: number,
-): boolean {
-  const createdAt =
-    typeof meta.createdAt === "string" ? Date.parse(meta.createdAt) : NaN;
-  return (
-    Number.isFinite(createdAt) &&
-    Date.now() - createdAt >= 0 &&
-    Date.now() - createdAt <= graceMs
-  );
 }

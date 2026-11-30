@@ -1,6 +1,6 @@
 {
   "name": "@llblab/pi-actors",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": false,
   "description": "Local Actor Kernel for Pi",
   "keywords": [
@@ -29,7 +29,7 @@
     "conformance": "node scripts/conformance.mjs",
     "test": "node --import ./tests/test-environment.mjs --experimental-strip-types --test --test-concurrency=1 tests/*.test.ts",
     "test:shard": "node .github/scripts/test-shards.mjs",
-    "test:preservation": "node --import ./tests/test-environment.mjs --experimental-strip-types --test --test-concurrency=1 tests/async-runs.test.ts tests/runs-retention.test.ts tests/observability.test.ts tests/session-evidence.test.ts tests/inspector.test.ts tests/inspector-overlay.test.ts tests/review-control.test.ts",
+    "test:preservation": "node --import ./tests/test-environment.mjs --experimental-strip-types --test --test-concurrency=1 tests/async-runs.test.ts tests/runs-retention.test.ts tests/observability.test.ts tests/session-evidence.test.ts tests/inspector.test.ts tests/inspector-overlay.test.ts",
     "pack:dry": "npm pack --dry-run",
     "recipes:qa": "node skills/actors/scripts/validate-recipe.mjs skills --skills --qa --summary",
     "validate:preflight": "npx tsc --noEmit && npm run recipes:qa && npm run build:check && npm run check",
@@ -50,8 +50,7 @@
     "AGENTS.md",
     "BACKLOG.md",
     "CHANGELOG.md",
-    "docs",
-    "fixtures"
+    "docs"
   ],
   "pi": {
     "extensions": [

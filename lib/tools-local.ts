@@ -4,33 +4,22 @@
  * Owns wrapping saved local capabilities as executable pi tools
  */
 
-import * as AsyncRuns from "./async-runs.ts";
+import type * as AsyncRuns from "./async-runs.ts";
 import * as CommandTemplates from "./command-templates.ts";
 import * as Limits from "./limits.ts";
 import * as ModelContext from "./model-context.ts";
 import type { RegisteredTool } from "./config.ts";
 import * as Execution from "./execution.ts";
 import * as Prompts from "./prompts.ts";
-import type * as RecipeResolution from "./recipes-context.ts";
+import * as RecipesContext from "./recipes-context.ts";
 import * as RecipesReferences from "./recipes-references.ts";
-import * as RecipesUsage from "./recipes-usage.ts";
 import * as Schema from "./schema.ts";
 import * as ToolsResponse from "./tools-response.ts";
-import { readRunFileNavigationForContext } from "./tools-access.ts";
+import { forwardToolRunRequest, launchToolRun, readRunFileNavigationForContext, type ToolRunLaunchContext } from "./tools-access.ts";
 
 type JsonSchema = Schema.JsonSchema;
 
-export interface RuntimeToolContext extends ModelContext.CurrentModelContext {
-  recipeResolutionContext?: RecipeResolution.RecipeResolutionContext;
-  cwd: string;
-  /** Kernel-injected only; never sourced from tool input/actor values. */
-  onSupervisionClockCaptured?: AsyncRuns.AsyncRunStartOptions["onSupervisionClockCaptured"];
-  sessionManager?: { getSessionId?: () => string };
-}
-
-function getRunOwnerId(ctx: RuntimeToolContext): string | undefined {
-  return ctx.sessionManager?.getSessionId?.();
-}
+export type RuntimeToolContext = ToolRunLaunchContext;
 
 function typedArgSchema(
   arg: string,
@@ -233,14 +222,16 @@ export function createRuntimeToolDefinition(
         return exec(...args);
       };
       try {
-        if (
-          cfg.sourcePath &&
-          !RecipesUsage.recordRecipeLaunch(cfg.sourcePath, new Date(), "tool")
-        ) {
-          throw new Error(
-            `Recipe launch rejected because its source changed during activation: ${cfg.sourcePath}. Reload recipe tools and retry.`,
-          );
-        }
+        const requireReadableSource = () => {
+          if (!cfg.sourcePath) return;
+          const source = RecipesReferences.readRawRecipeConfig(cfg.sourcePath);
+          if (!source || Array.isArray(source)) {
+            throw new Error(
+              `Recipe launch rejected because its source is missing or invalid: ${cfg.sourcePath}. Reload recipe tools after correcting the source.`,
+            );
+          }
+        };
+        if (!isAsyncRecipe) requireReadableSource();
         if (isAsyncRecipe) {
           const input = params as Record<string, unknown>;
           const { run_id, transport_context, ...values } = input;
@@ -261,7 +252,7 @@ export function createRuntimeToolDefinition(
               ? {
                   transport_context: transport_context as Record<string, unknown>,
                 } : {}),
-            ownerId: getRunOwnerId(ctx),
+            ownerId: ctx.sessionManager?.getSessionId?.(),
             run_id: runId,
             tool: cfg.name,
             policy_values: ModelContext.withCurrentModelValues(
@@ -271,11 +262,10 @@ export function createRuntimeToolDefinition(
             values: resolveRecipeToolValues(cfg, values, ctx),
           };
           dispatchEntered = true;
-          const meta = AsyncRuns.startRun(
-            startParams,
-            ctx.cwd,
-            { skillContext: ctx.recipeResolutionContext?.activeSkills, onSupervisionClockCaptured: ctx.onSupervisionClockCaptured },
-          );
+          const forwarded = forwardToolRunRequest(startParams, ctx, values);
+          if (forwarded) return ToolsResponse.nestedLaunchResult(forwarded);
+          requireReadableSource();
+          const meta = launchToolRun(startParams, ctx);
           const details = { ...meta, file_navigation: readRunFileNavigationForContext(meta, ctx) };
           return {
             content: [
@@ -287,6 +277,9 @@ export function createRuntimeToolDefinition(
             details,
           };
         }
+        const current = ModelContext.withCurrentModelValues({}, ctx);
+        const inheriting: typeof execute = (command, args, options) =>
+          execute(command, RecipesContext.inheritPiModelArgs(command, args, current), options);
         if (isRecipe && recipeTemplate) {
           return await Execution.executeRegisteredTool(
             { ...cfg, template: recipeTemplate },
@@ -295,7 +288,7 @@ export function createRuntimeToolDefinition(
               params as Record<string, unknown>,
               ctx,
             ),
-            execute,
+            inheriting,
             ctx.cwd,
             signal,
           );
@@ -309,7 +302,7 @@ export function createRuntimeToolDefinition(
             ),
             cfg.argTypes,
           ),
-          execute,
+          inheriting,
           ctx.cwd,
           signal,
         );

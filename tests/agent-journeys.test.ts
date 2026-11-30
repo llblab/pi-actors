@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import type { CommandTemplateExecResult } from "../lib/command-templates.ts";
@@ -11,12 +12,11 @@ import {
 } from "../lib/recipes-context.ts";
 import {
   createActiveSkillRecipeContext,
-  inventoryActiveSkillRecipeComponents,
 } from "../lib/recipes-references.ts";
 import { executeRegisterTool } from "../lib/registry.ts";
 import { createAutoToolsRuntime } from "../lib/runtime.ts";
 import { createSpawnToolDefinition } from "../lib/tools-spawn.ts";
-import { createInspectToolDefinition } from "../lib/tools-inspect.ts";
+import { fixtureFlatLaunchContext } from "./fixtures/flat-launch.ts";
 import { bindFixtureBirth, captureFixtureBirths, joinFixtureRunners, requireFreshFixtureAbsence, throwFixtureErrors, type FixtureBirth } from "./fixtures/runner-completion.ts";
 
 const exec = async (): Promise<CommandTemplateExecResult> => ({
@@ -25,14 +25,6 @@ const exec = async (): Promise<CommandTemplateExecResult> => ({
   stderr: "",
   stdout: "ok",
 });
-
-async function waitForFile(path: string): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (existsSync(path)) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  throw new Error(`Timed out waiting for ${path}`);
-}
 
 async function journeyFixture() {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-agent-journey-"));
@@ -78,12 +70,16 @@ async function journeyFixture() {
   };
 }
 
-test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable paths", async () => {
+test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable paths", async t => {
   const fixture = await journeyFixture();
   const oneOffRun = `journey-one-off-${process.pid}-${Date.now()}`;
   const toolRun = `journey-tool-${process.pid}-${Date.now()}`;
-  let oneOffState = "";
-  let toolState = "";
+  const launchRoot = join(fixture.root, "runs-flat");
+  const launch = { ...fixtureFlatLaunchContext(launchRoot, "agent-journey"), cwd: fixture.root, recipeResolutionContext: fixture.context };
+  const capture = captureFixtureBirths(t), entries: { birth: FixtureBirth; path: string }[] = [];
+  const errors: unknown[] = [];
+  const retain = (meta: { state_dir: string; pid: number }) =>
+    entries.push({ path: join(meta.state_dir, "result.json"), birth: bindFixtureBirth(capture.births, meta.pid) });
   try {
     // Journey A: the maintained capability is spawned once; no persistent tool appears.
     const spawn = createSpawnToolDefinition();
@@ -96,25 +92,19 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
       },
       undefined,
       undefined,
-      { cwd: fixture.root, recipeResolutionContext: fixture.context },
+      launch,
     );
-    oneOffState = String(oneOff.details.state_dir);
+    retain(oneOff.details);
     assert.equal(oneOff.details.launch_kind, "spawn");
     assert.equal(
       oneOff.details.recipe_file,
       join(fixture.media, "recipes", "playback.json"),
     );
     assert.deepEqual(await readdir(fixture.recipeRoot), []);
-    await waitForFile(join(oneOffState, "result.json"));
+    await joinFixtureRunners(entries);
 
     // Journeys B and C: exact valid resolution survives unrelated catalog damage,
     // registration activates the compact specialization, and the generated tool is called.
-    const inventory = inventoryActiveSkillRecipeComponents(fixture.skillContext);
-    assert.equal(inventory.partial, true);
-    assert.equal(
-      inventory.components.some((component) => component.identity === "music-player/playback"),
-      true,
-    );
     const staleBefore = await readFile(fixture.stalePath, "utf8");
     const definitions = new Map<string, any>();
     let activeTools: string[] = [];
@@ -165,12 +155,12 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
       { command: "status", run_id: toolRun },
       undefined,
       undefined,
-      { cwd: fixture.root },
+      launch,
     );
-    toolState = String(invocation.details.state_dir);
+    retain(invocation.details);
     assert.equal(invocation.details.launch_kind, "tool");
-    await waitForFile(join(toolState, "result.json"));
-    assert.equal(runtime.getToolStatus("music_player")?.tool_calls, 1);
+
+    assert.equal(runtime.getToolStatus("music_player")?.callable_now, true);
     assert.equal(await readFile(fixture.stalePath, "utf8"), staleBefore);
 
     // Journey D: inactive ownership stops at a focused public diagnostic.
@@ -185,9 +175,9 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
         { recipe: "music-player/playback", values: { source: "~/Music/1MIX" } },
         undefined,
         undefined,
-        { cwd: fixture.root, recipeResolutionContext: inactive },
+        { ...fixtureFlatLaunchContext(launchRoot, "agent-journey-inactive", fixture.root), recipeResolutionContext: inactive },
       ),
-      /Owning Skill "music-player" is not active.*Next: activate Skill music-player.*actors_inspect target=recipes view=doctor identity=music-player\/playback/s,
+      /Owning Skill "music-player" is not active.*Activate Skill music-player\./s,
     );
     await assert.rejects(
       executeRegisterTool(
@@ -207,102 +197,92 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
           },
         },
       ),
-      /music-player\/playback.*validation failed.*Owning Skill \\"music-player\\" is not active.*instruction: "actors_inspect target=recipes view=doctor identity=music-player\/playback/s,
+      /music-player\/playback.*validation failed.*Owning Skill \\"music-player\\" is not active/s,
     );
     assert.equal(existsSync(join(fixture.recipeRoot, "inactive_playback.json")), false);
-  } finally {
-    await rm(oneOffState, { force: true, recursive: true });
-    await rm(toolState, { force: true, recursive: true });
-    await rm(fixture.root, { force: true, recursive: true });
-  }
-});
-
-test("Retained agent journey saves, discovers, spawns, exposes and withdraws without erasing the source", async t => {
-  const root = await mkdtemp(join(tmpdir(), "pi-actors-retained-journey-"));
-  const recipeRoot = join(root, "recipes"), definitions = new Map<string, any>();
-  const capture = captureFixtureBirths(t), entries: { birth: FixtureBirth; path: string }[] = [];
-  const errors: unknown[] = [], states: string[] = [];
-  let active: string[] = [];
-  // Foreground execution uses the existing fake port; detached paths join actual runner births and close.
-  const runtime = createAutoToolsRuntime({ configPath: join(root, "config.json"), recipeRoot, exec,
-    reservedToolNames: new Set(), getActiveTools: () => active, getAllTools: () => [...definitions.values()],
-    setActiveTools: names => { active = names; }, registerTool: definition => definitions.set(definition.name, definition) });
-  const deps = { configPath: join(root, "config.json"), recipeRoot, getTools: runtime.getTools,
-    getToolNameBlocker: runtime.getToolNameBlocker, getActiveTools: () => active,
-    setActiveTools: (names: string[]) => { active = names; }, reservedToolNames: new Set<string>(),
-    registerRuntimeTool: runtime.registerRuntimeTool, notify: () => undefined };
-  const context = { cwd: root, sessionManager: { getSessionId: () => "retained-journey" } };
-  const inspect = createInspectToolDefinition({ recipeRoot }), spawn = createSpawnToolDefinition();
-  const retainRun = (meta: Record<string, any>) => {
-    states.push(meta.state_dir);
-    entries.push({ birth: bindFixtureBirth(capture.births, meta.pid), path: join(meta.state_dir, "result.json") });
-  };
-  try {
-    for (const async of [false, true]) {
-      const name = async ? "retained_async" : "retained_sync";
-      const saved = await executeRegisterTool({ name, description: "Retained journey", async, expose: false,
-        template: `${JSON.stringify(process.execPath)} -e "console.log('retained-result')"` }, context, deps);
-      const path = saved.details.recipe!, before = await readFile(path, "utf8");
-      assert.equal(definitions.has(name), false);
-      assert.equal(active.includes(name), false);
-      const inventory = await inspect.execute("retained-inventory", { target: "recipes", view: "summary" }, undefined, undefined, context);
-      assert.equal(inventory.details.retained.find((row: Record<string, unknown>) => row.id === name).path, path);
-      const reuse = await spawn.execute("retained-reuse", { recipe: path, as: `run:retained-reuse-${process.pid}-${name}` }, undefined, undefined, context);
-      retainRun(reuse.details);
-      assert.equal(reuse.details.launch_kind, "spawn");
-      const exposed = await executeRegisterTool({ name, from: path }, context, deps);
-      assert.equal(exposed.details.callable_now, true);
-      assert.deepEqual(JSON.parse(await readFile(join(recipeRoot, name + ".json"), "utf8")), { template: path });
-      const call = await definitions.get(name).execute("retained-tool", async ? { run_id: `retained-tool-${process.pid}` } : {}, undefined, undefined, context);
-      if (async) retainRun(call.details);
-      assert.equal(call.details.launch_kind, "tool");
-      await executeRegisterTool({ name, template: null }, context, deps);
-      assert.equal(active.includes(name), false);
-      assert.equal(runtime.getTools().has(name), false);
-      assert.equal(await readFile(path, "utf8"), before);
-    }
   } catch (error) { errors.push(error); }
   finally {
     let settled = false;
     try {
       assert.equal(entries.length, capture.births.length, "Unbound runner; retain fixture roots");
       await joinFixtureRunners(entries);
-      for (const { birth } of entries) requireFreshFixtureAbsence(birth);
       settled = true;
     } catch (error) { errors.push(error); }
     try { capture.restore(); } catch (error) { errors.push(error); }
-    if (settled) {
-      try {
-        for (const { birth } of entries) requireFreshFixtureAbsence(birth);
-        for (const state of states) await rm(state, { recursive: true, force: true });
-        await rm(root, { recursive: true, force: true });
-      } catch (error) { errors.push(error); }
-    }
+    if (settled) try {
+      for (const { birth } of entries) requireFreshFixtureAbsence(birth);
+      await rm(fixture.root, { force: true, recursive: true });
+    } catch (error) { errors.push(error); }
   }
   throwFixtureErrors(errors);
 });
 
-test("Capability memory guidance separates execution, retention and exposure without advertising future operations", () => {
+test("Recipe authoring example saves the message with evidence and refuses overwrite", { timeout: 10_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-authoring-")));
+  const actors = fileURLToPath(new URL("../skills/actors/", import.meta.url));
+  const capture = captureFixtureBirths(t), entries: { birth: FixtureBirth; path: string }[] = [];
+  const errors: unknown[] = [];
+  try {
+    const guide = await readFile(join(actors, "references", "recipes.md"), "utf8");
+    const recipe = /\x60\x60\x60json\r?\n([\s\S]+?)\r?\n\x60\x60\x60/.exec(guide)?.[1];
+    const invocation = /^actors_spawn recipe=(\.\/save-message\.json) values=({[^\r\n]*})\r?$/m.exec(guide);
+    assert.ok(recipe && invocation, "Replay the guide's actual example, not a second definition");
+    await writeFile(join(root, invocation[1]), recipe);
+    const values = JSON.parse(invocation[2]);
+    const owner = "authoring-journey";
+    const context = { ...fixtureFlatLaunchContext(join(root, "runs"), owner, root),
+      recipeResolutionContext: createRecipeResolutionContext(owner, root, createActiveSkillRecipeContext([{ name: "actors", baseDir: actors }])) };
+    const spawn = createSpawnToolDefinition();
+    const recipePath = invocation[1];
+    async function launch(id: string, expectedCode: number, inputs = values) {
+      const receipt = await spawn.execute(id, { recipe: recipePath, values: inputs }, undefined, undefined, context);
+      const path = join(receipt.details.state_dir, "result.json");
+      const entry = { path, birth: bindFixtureBirth(capture.births, receipt.details.pid) };
+      entries.push(entry);
+      await entry.birth.closed;
+      assert.deepEqual(entry.birth.close, { code: expectedCode, signal: null }, "original runner close");
+      requireFreshFixtureAbsence(entry.birth);
+      const result = JSON.parse(await readFile(path, "utf8"));
+      assert.equal(result.run_instance_id, receipt.details.run_instance_id);
+      assert.equal(result.terminal_acceptance, "natural");
+      assert.equal(result.code, expectedCode, "accepted Recipe outcome");
+      return receipt.details.state_dir;
+    }
+    await launch("first", 0);
+    const target = join(root, values.report);
+    const expected = "Hello from a Recipe.\nACTOR_EVIDENCE_REF: steps.json#command-001";
+    assert.equal(await readFile(target, "utf8"), expected);
+    const failed = await launch("duplicate", 1, { ...values, text: "Do not overwrite." });
+    assert.match(await readFile(join(failed, "stderr.txt"), "utf8"), /File already exists:/);
+    assert.equal(await readFile(target, "utf8"), expected);
+  } catch (error) { errors.push(error); }
+  finally {
+    try { capture.restore(); } catch (error) { errors.push(error); }
+    if (!errors.length) try {
+      assert.equal(entries.length, capture.births.length);
+      for (const { birth } of entries) requireFreshFixtureAbsence(birth);
+      await rm(root, { force: true, recursive: true });
+    } catch (error) { errors.push(error); }
+    if (errors.length) t.diagnostic(`Recipe authoring fixture retained: ${root}`);
+  }
+  throwFixtureErrors(errors);
+});
+
+test("Capability guidance separates execution mode, Recipe location and tool registration", () => {
   const actors = readFileSync("skills/actors/SKILL.md", "utf8");
   const persistent = readFileSync("skills/actors/references/persistent-tools.md", "utf8");
-  const memory = readFileSync("skills/recipe-memory/SKILL.md", "utf8");
   assert.match(actors, /Sync\/async is an execution contract, not a usefulness or tool-exposure rule/);
   assert.match(persistent, /Both sync and async Recipes can be tools/);
   assert.match(persistent, /async invocation returns a launch receipt and the eventual result arrives separately/);
   assert.match(persistent, /Synchronous tools execute inline; non-singleton async calls launch Run executions, while singleton attachment follows its existing compatibility contract/);
   assert.match(actors, /subagent-backed tool is a capability launcher, not a persisted live subagent/);
-  for (const guidance of [actors, persistent, memory]) {
-    assert.match(guidance, /Automatic retained lifecycle is not implemented/);
-  }
-  assert.match(persistent, /do not invent review actions or bypass unsupported retained mutations/);
-  assert.match(persistent, /`kind: retained_recipe`, `activation: not_requested` receipt/);
+  assert.match(actors, /A file in its `drafts\/` folder \| A draft, not yet a tool/);
+  assert.match(actors, /A valid Recipe file directly in `~\/\.pi\/agent\/recipes\/` \| A persistent tool/);
+  assert.match(actors, /An inline spawn saves its template in `drafts\/` and reports `draft_recipe`/);
+  assert.match(actors, /`actors_tool_register name=<tool> draft=<draft-path>`.*leaves the draft alone/s);
   assert.match(actors, /When tool exposure was requested, stop if registration persists but is not callable/);
-  assert.match(persistent, /Read-only `actors_inspect target=recipes view=summary` reports retained counts/);
-  assert.match(persistent, /A stored definition is not review, activation or Run evidence/);
   assert.match(persistent, /Existing explicit `actors_tool_register` works for both modes/);
-  assert.match(memory, /Structural evidence and launch counts alone do not establish semantic purpose/);
-  assert.match(memory, /Current draft promote\/discard and tool-review behavior are unchanged/);
-  assert.match(memory, /Do not bypass confidentiality or edit review state/);
+  for (const guidance of [actors, persistent]) assert.doesNotMatch(guidance, /retain|expose=false|recipes\/library/i);
 });
 
 test("Music Player routes Telegram control intent to its maintained Generative App", () => {
@@ -319,12 +299,12 @@ test("Music Player routes Telegram control intent to its maintained Generative A
   assert.match(music, /do not re-author it or move playback authority into the view/);
 });
 
-test("Agent Journeys E-G route multi-actor, project, and artifact intent to owning Skills", () => {
+test("Agent Journeys E-G route multi-actor, project, and file intent to owning Skills", () => {
   const prompt = readFileSync("lib/prompts.ts", "utf8");
   const actors = readFileSync("skills/actors/SKILL.md", "utf8");
   const swarm = readFileSync("skills/swarm/SKILL.md", "utf8");
   const project = readFileSync("skills/project-work/SKILL.md", "utf8");
-  const artifacts = readFileSync("skills/artifacts/SKILL.md", "utf8");
+  const composition = readFileSync("skills/actors/references/recipes.md", "utf8");
 
   assert.match(prompt, /multiple actors or subagents.*swarm Skill/s);
   assert.match(actors, /Coordinate several independent actors or subagents.*read the swarm Skill/s);
@@ -334,11 +314,12 @@ test("Agent Journeys E-G route multi-actor, project, and artifact intent to owni
   assert.match(swarm, /Coordinator checkpoints are bounded decision requests, not free-form actor chat/);
 
   assert.match(project, /project-work\/repo-health/);
-  assert.match(project, /project-work\/release-readiness/);
+  assert.match(project, /project-work\/release-readiness.*gathers changelog, package and Skill evidence.*runs the selected validation command/s);
+  assert.match(project, /scoped ship claim without that release prelude, use `swarm\/review-readiness`/);
+  assert.match(swarm, /swarm\/review-readiness.*scope and ship claim are the inputs\. It has no built-in release evidence collection/s);
   assert.match(project, /Readiness only; does not publish/);
 
-  assert.match(artifacts, /Desired outcome/);
-  assert.match(artifacts, /artifacts\/bundle/);
-  assert.match(artifacts, /without committing a filesystem write.*artifacts\/report/s);
-  assert.match(artifacts, /artifacts\/write.*Declared artifact path written/s);
+  assert.match(project, /These workflows write no files.*actors\/file-write/);
+  assert.match(actors, /file-write/);
+  assert.match(composition, /"save": "actors\/file-write"/);
 });

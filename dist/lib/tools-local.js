@@ -3,19 +3,15 @@
  * Zones: user recipe tools, generated schemas, async recipe launch
  * Owns wrapping saved local capabilities as executable pi tools
  */
-import * as AsyncRuns from "./async-runs.js";
 import * as Limits from "./limits.js";
 import * as ModelContext from "./model-context.js";
 import * as Execution from "./execution.js";
 import * as Prompts from "./prompts.js";
+import * as RecipesContext from "./recipes-context.js";
 import * as RecipesReferences from "./recipes-references.js";
-import * as RecipesUsage from "./recipes-usage.js";
 import * as Schema from "./schema.js";
 import * as ToolsResponse from "./tools-response.js";
-import { readRunFileNavigationForContext } from "./tools-access.js";
-function getRunOwnerId(ctx) {
-    return ctx.sessionManager?.getSessionId?.();
-}
+import { forwardToolRunRequest, launchToolRun, readRunFileNavigationForContext } from "./tools-access.js";
 function typedArgSchema(arg, type) {
     const description = !type || type.kind === "string"
         ? `Argument: ${arg}`
@@ -153,10 +149,16 @@ export function createRuntimeToolDefinition(cfg, exec) {
                 return exec(...args);
             };
             try {
-                if (cfg.sourcePath &&
-                    !RecipesUsage.recordRecipeLaunch(cfg.sourcePath, new Date(), "tool")) {
-                    throw new Error(`Recipe launch rejected because its source changed during activation: ${cfg.sourcePath}. Reload recipe tools and retry.`);
-                }
+                const requireReadableSource = () => {
+                    if (!cfg.sourcePath)
+                        return;
+                    const source = RecipesReferences.readRawRecipeConfig(cfg.sourcePath);
+                    if (!source || Array.isArray(source)) {
+                        throw new Error(`Recipe launch rejected because its source is missing or invalid: ${cfg.sourcePath}. Reload recipe tools after correcting the source.`);
+                    }
+                };
+                if (!isAsyncRecipe)
+                    requireReadableSource();
                 if (isAsyncRecipe) {
                     const input = params;
                     const { run_id, transport_context, ...values } = input;
@@ -177,14 +179,18 @@ export function createRuntimeToolDefinition(cfg, exec) {
                             ? {
                                 transport_context: transport_context,
                             } : {}),
-                        ownerId: getRunOwnerId(ctx),
+                        ownerId: ctx.sessionManager?.getSessionId?.(),
                         run_id: runId,
                         tool: cfg.name,
                         policy_values: ModelContext.withCurrentModelValues({ ...(cfg.recipe?.values ?? {}), ...values }, ctx),
                         values: resolveRecipeToolValues(cfg, values, ctx),
                     };
                     dispatchEntered = true;
-                    const meta = AsyncRuns.startRun(startParams, ctx.cwd, { skillContext: ctx.recipeResolutionContext?.activeSkills, onSupervisionClockCaptured: ctx.onSupervisionClockCaptured });
+                    const forwarded = forwardToolRunRequest(startParams, ctx, values);
+                    if (forwarded)
+                        return ToolsResponse.nestedLaunchResult(forwarded);
+                    requireReadableSource();
+                    const meta = launchToolRun(startParams, ctx);
                     const details = { ...meta, file_navigation: readRunFileNavigationForContext(meta, ctx) };
                     return {
                         content: [
@@ -196,10 +202,12 @@ export function createRuntimeToolDefinition(cfg, exec) {
                         details,
                     };
                 }
+                const current = ModelContext.withCurrentModelValues({}, ctx);
+                const inheriting = (command, args, options) => execute(command, RecipesContext.inheritPiModelArgs(command, args, current), options);
                 if (isRecipe && recipeTemplate) {
-                    return await Execution.executeRegisteredTool({ ...cfg, template: recipeTemplate }, resolveRecipeToolValues(cfg, params, ctx), execute, ctx.cwd, signal);
+                    return await Execution.executeRegisteredTool({ ...cfg, template: recipeTemplate }, resolveRecipeToolValues(cfg, params, ctx), inheriting, ctx.cwd, signal);
                 }
-                return await Execution.executeRegisteredTool(cfg, Schema.normalizeRuntimeValues(ModelContext.withCurrentModelValues(params, ctx), cfg.argTypes), execute, ctx.cwd, signal);
+                return await Execution.executeRegisteredTool(cfg, Schema.normalizeRuntimeValues(ModelContext.withCurrentModelValues(params, ctx), cfg.argTypes), inheriting, ctx.cwd, signal);
             }
             catch (error) {
                 // Dispatch entry is not effect/closure proof; matching error text cannot justify argument repair or retry.

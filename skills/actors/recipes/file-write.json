@@ -1,0 +1,15 @@
+{
+  "description": "Write the previous step's output to a file with an explicit create, overwrite or append mode.",
+  "async": false,
+  "args": [
+    "path:path",
+    "mode:enum(create,overwrite,append)"
+  ],
+  "defaults": {
+    "mode": "create"
+  },
+  "template": {
+    "template": "{skill_dir}/scripts/file-write.mjs {path} {mode}",
+    "output": "stdout"
+  }
+}

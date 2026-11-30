@@ -11,7 +11,7 @@ import * as Paths from "./paths.js";
 import * as ToolsResponse from "./tools-response.js";
 export function writeFullOutput(toolName, stream, content) {
     try {
-        const outputRoot = join(Paths.getExtensionTmpDir(), "outputs");
+        const outputRoot = join(Paths.getExtensionTmpDir(), Paths.TOOL_OUTPUT_TEMP_ENTRY);
         mkdirSync(outputRoot, { recursive: true });
         const dir = mkdtempSync(join(outputRoot, "tool-output-"));
         const filePath = join(dir, `${sanitizeFilePart(toolName)}-${sanitizeFilePart(stream)}.txt`);

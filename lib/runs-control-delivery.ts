@@ -21,7 +21,7 @@ import {
   appendRunControlInStateDir,
   updateRunControlStatusInStateDir,
 } from "./runs-controls.ts";
-import { readJsonFileResilient } from "./state-readers.ts";
+import { observeOptionalStateJson, readJsonFileResilient } from "./state-readers.ts";
 
 export interface RunControlEndpoint {
   path: string;
@@ -60,14 +60,11 @@ export function encodeRunControlWire(wire: {
   return { bytes, payload };
 }
 
-export function readRunControlEndpoint(
-  stateDir: string,
-  runInstanceId: string,
-): RunControlEndpoint | undefined {
-  const endpoint = readJsonFileResilient<Record<string, unknown>>(
-    join(stateDir, "control-endpoint.json"),
-    {},
-  ).value;
+function runControlEndpointFile(stateDir: string): string {
+  return join(stateDir, "endpoint.json");
+}
+
+function decodeRunControlEndpoint(endpoint: Record<string, unknown>, runInstanceId: string): RunControlEndpoint | undefined {
   if (endpoint.run_instance_id !== runInstanceId) return undefined;
   if (
     (endpoint.type === "fifo" || endpoint.type === "named-pipe") &&
@@ -77,6 +74,33 @@ export function readRunControlEndpoint(
     return { path: endpoint.path, type: endpoint.type };
   }
   return undefined;
+}
+
+export function readRunControlEndpoint(stateDir: string, runInstanceId: string): RunControlEndpoint | undefined {
+  return decodeRunControlEndpoint(readJsonFileResilient<Record<string, unknown>>(runControlEndpointFile(stateDir), {}).value, runInstanceId);
+}
+
+const CONTROL_ENDPOINT_OBSERVATION_MAX_BYTES = 16 * 1024;
+const LISTENER_OPEN_RECORD = "listener_open_v1";
+
+/** Called by the service only after opening its transport. This record is not a live probe or delivery authority. */
+export function openedRunControlEndpointRecord(endpoint: RunControlEndpoint, runInstanceId: string) {
+  return { ...endpoint, ready_at: new Date().toISOString(), run_instance_id: runInstanceId, readiness: LISTENER_OPEN_RECORD };
+}
+
+/** Check the size and generation of the endpoint record without probing its target. */
+export function observeRunControlEndpoint(stateDir: string, runInstanceId: string) {
+  const source = observeOptionalStateJson(runControlEndpointFile(stateDir), CONTROL_ENDPOINT_OBSERVATION_MAX_BYTES);
+  if (source.state === "absent") return { state: "absent" as const, unchanged: source.unchanged };
+  const value = source.value;
+  const record = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  const endpoint = record && decodeRunControlEndpoint(record, runInstanceId);
+  if (!endpoint) return { state: "unavailable" as const, unchanged: source.unchanged };
+  const at = record.ready_at;
+  const time = typeof at === "string" ? Date.parse(at) : NaN;
+  const openedAt = record.readiness === LISTENER_OPEN_RECORD && Number.isFinite(time) && new Date(time).toISOString() === at
+    ? at as string : undefined;
+  return { state: "observed" as const, endpoint, ...(openedAt === undefined ? {} : { openedAt }), unchanged: source.unchanged };
 }
 
 function sendToFifo(endpoint: RunControlEndpoint, payload: string): number {

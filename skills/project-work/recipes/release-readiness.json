@@ -5,8 +5,7 @@
     "package": "project-work/package-summary",
     "skill": "project-work/skill-summary",
     "validation": "actors/command-validate",
-    "review": "swarm/subagent-review-coordinator",
-    "artifact": "artifacts/report"
+    "review": "swarm/subagent-review-coordinator"
   },
   "args": [
     "scope:path",
@@ -14,7 +13,6 @@
     "package_json:path",
     "skill:path",
     "validation_command:string",
-    "artifact_path:path",
     "lenses:array",
     "reviewer_model:string",
     "verifier_model:string",
@@ -29,11 +27,9 @@
   ],
   "defaults": {
     "scope": ".",
-    "version": "0.15.0",
     "package_json": "{scope}/package.json",
     "skill": "{scope}/skills/actors/SKILL.md",
     "validation_command": "npm run validate",
-    "artifact_path": "./release-readiness.md",
     "lenses": [
       "release",
       "package contents",
@@ -99,16 +95,6 @@
         "min_successful_reviewers": "{min_successful_reviewers}",
         "merge_policy": "{merge_policy}",
         "output_format": "Markdown sections: Status (complete/degraded/insufficient_data), Release Verdict, Blocking Issues, Package/Docs Risks, Validation Evidence, Publish Notes, Required Follow-up."
-      }
-    },
-    {
-      "name": "artifact",
-      "values": {
-        "input": "Use release readiness review from stdin.",
-        "artifact_path": "{artifact_path}",
-        "artifact_format": "Markdown sections: Release Verdict, Evidence, Risks, Checklist, Next Actions.",
-        "model": "{merger_model}",
-        "tools": "{tools}"
       }
     }
   ]

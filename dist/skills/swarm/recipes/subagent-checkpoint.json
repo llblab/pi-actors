@@ -14,8 +14,9 @@
     "options": "List options considered, recommendation, and risk if the coordinator does not answer.",
     "resume_policy": "Do not claim same-context resume unless the adapter provides a resumable session id; otherwise emit degraded artifact state.",
     "output_format": "Markdown sections: Preserved State, Question, Options, Recommendation, Risk If Guessed, Resume Mode.",
-    "thinking": "off",
-    "tools": ""
+    "thinking": "{current_thinking}",
+    "tools": "",
+    "model": "{current_model}"
   },
   "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Create a bounded coordinator checkpoint. State to preserve: {state}. Question: {question}. Options/risk format: {options}. Resume policy: {resume_policy}. Output format: {output_format}"
 }

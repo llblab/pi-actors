@@ -5,7 +5,7 @@
  */
 import * as Control from "./control.js";
 import * as Limits from "./limits.js";
-const RUNTIME_RUN_ACTIONS = new Set(["archive", "kill", "prune"]);
+const RUNTIME_RUN_ACTIONS = new Set(["kill"]);
 export function normalizeRecipeControl(value) {
     if (value === undefined)
         return undefined;

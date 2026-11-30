@@ -4,6 +4,7 @@
  * Owns the immutable live Recipe environment and compact actor context appended to child-agent prompts.
  */
 
+import { CURRENT_MODEL_VALUE_KEY, CURRENT_THINKING_VALUE_KEY } from "./model-context.ts";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
@@ -222,6 +223,44 @@ export function buildRecipeContextPromptBlock(
     jsonl,
     "```",
   ].join("\n");
+}
+
+/** Options that reopen a conversation, which keeps its own model and thinking level. */
+const PI_RESUMED_SESSION_FLAGS = ["--continue", "--fork", "--resume", "--session", "-c", "-r"];
+const PI_THINKING_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/u;
+
+/**
+ * A Pi print launch that names no model or thinking level runs on the coordinator's current ones.
+ * Anything the command names itself stays as written.
+ */
+export function inheritPiModelArgs(
+  command: string,
+  args: string[],
+  current: Readonly<Record<string, unknown>> | undefined,
+): string[] {
+  if (!isPiCommand(command, args)) return args;
+  let print = false;
+  const prefix = commandName(command) === "pi" ? 0 : 1;
+  const named = new Map<string, string>();
+  for (let index = prefix; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === "--") break;
+    if (!isPiOption(arg)) continue;
+    if (isPiPrintFlag(arg)) print = true;
+    const at = arg.indexOf("=");
+    if (at > 0) named.set(arg.slice(0, at), arg.slice(at + 1));
+    else named.set(arg, piOptionConsumesNextArg(arg) ? args[++index] ?? "" : "");
+  }
+  // File and stdin inputs need policy too; only context injection needs an inline prompt index.
+  if (!print || PI_RESUMED_SESSION_FLAGS.some((flag) => named.has(flag)) || named.has("--models")) return args;
+  const added: string[] = [];
+  const model = current?.[CURRENT_MODEL_VALUE_KEY];
+  if (!named.has("--model") && !named.has("--provider") && typeof model === "string" && model) added.push("--model", model);
+  const thinking = current?.[CURRENT_THINKING_VALUE_KEY];
+  if (!named.has("--thinking") && !PI_THINKING_SUFFIX.test(named.get("--model") ?? "") && typeof thinking === "string" && thinking) {
+    added.push("--thinking", thinking);
+  }
+  return added.length ? [...args.slice(0, prefix), ...added, ...args.slice(prefix)] : args;
 }
 
 export function appendRecipeContextToPiArgs(

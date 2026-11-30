@@ -1,40 +1,53 @@
 /**
  * Ambient run observability runtime.
- * Zones: run watcher lifecycle, terminal reconciliation, status animation, shutdown teardown
- * Owns event-driven run UI/delivery coordination and callback-generation fences; excludes actor execution semantics and public stream activation.
+ * Zones: run watcher lifecycle, terminal reconciliation, owned-session delivery and terminal activity
+ * Owns the Run UI for one admitted session and its callback-generation fences; excludes actor execution semantics and numbered streams.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { Container, Markdown, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 
 import * as AsyncRuns from "./async-runs.ts";
 import * as Limits from "./limits.ts";
 import * as Observability from "./observability.ts";
-import * as Paths from "./paths.ts";
 import * as Pi from "./pi.ts";
 import * as RunDelivery from "./run-delivery.ts";
 import * as RunDeliveryLineage from "./run-delivery-lineage.ts";
+import { observeNamedRunIdentity } from "./runs-identity.ts";
 import * as RunIndex from "./runs-index.ts";
-import { formatLiteralBlock, formatYamlNotice } from "./tools-response.ts";
+import { formatYamlNotice } from "./tools-response.ts";
 
 export interface RunUiRuntime {
   close(): void;
   isCurrentSessionContext(ctx: Pi.ExtensionContext): boolean;
   flushCompletionBatch(ctx: Pi.ExtensionContext): boolean;
+  primeDirectAttention(ctx: Pi.ExtensionContext): void;
   onTurnEnd(event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext): Pi.TurnEndEventResult | undefined;
   projectContext(messages: unknown[], ctx: Pi.ExtensionContext): unknown[];
   shutdown(
     eventReason: string,
-    ownerId: string | undefined,
-    ctx?: Pi.ExtensionContext,
+    ctx: Pi.ExtensionContext,
+    teardown: (options: { trigger: string }) => AsyncRuns.ParentRunTeardownResult,
   ): void;
-  start(ctx: Pi.ExtensionContext, ownerId: string, event?: Pi.SessionStartEvent): void;
+  start(ctx: Pi.ExtensionContext, ownerId: string, direct: DirectCompletionSession): void;
+}
+
+/** Kernel admission, sharing the original launch/shutdown session and physical directory lifetime. */
+interface DirectCompletionSession {
+  readonly root: string;
+  isCurrent(): boolean;
+}
+
+type JournalObservation = ReturnType<typeof RunDelivery.observeDirectRunDeliveryJournal>;
+
+type DeliveryCapture = RunDelivery.RunCompletionBatch | RunDelivery.RunSteerEnvelope;
+function sameDeliveryCapture(left: DeliveryCapture, right: DeliveryCapture): boolean {
+  const capture = ({ phase: _phase, queued_at: _queued, presented_at: _presented, attempts: _attempts,
+    last_error: _error, last_failed_at: _failed, ...facts }: DeliveryCapture) => facts;
+  return isDeepStrictEqual(capture(left), capture(right));
 }
 
 export interface RunUiRuntimeDeps {
-  /** Trusted kernel opt-in for verified fresh creation; never actor data, continuity proof or bootstrap. */
-  completionStreamSessionAdmission?: (ctx: Pi.ExtensionContext, event: Pi.SessionStartEvent) => boolean;
-  captureCompletionBatch?: typeof RunDelivery.admitRunCompletionBatch;
-  animationIntervalMs?: number;
   createRunStateWatcher?: typeof Observability.createRunStateWatcher;
   createRunTerminalReconciliationLoop?:
     typeof Observability.createRunTerminalReconciliationLoop;
@@ -42,9 +55,7 @@ export interface RunUiRuntimeDeps {
   getActiveContext(): Pi.ExtensionContext | undefined;
   notificationDelayMs?: number;
   onCallbackError?: (error: unknown) => void;
-  onRunEvent(): void;
   pi: Pi.ExtensionAPI;
-  teardownRunsOwnedByParent?: typeof AsyncRuns.teardownRunsOwnedByParent;
 }
 
 function formatSteerDiagnosticMessage(eventId: string, stage: "admission" | "delivery", message: string): string {
@@ -73,87 +84,116 @@ export function registerRunCompletionRenderer(pi: Pi.ExtensionAPI): void {
     if (!expanded && view.segments) {
       const component = new Container(), markdownTheme = { ...Pi.getMarkdownTheme(), codeBlockIndent: "" };
       component.addChild(new Spacer(1));
+      const addPiece = (body: boolean, text: string, color: "muted" | "customMessageText") => component.addChild(body
+        ? new Markdown(text, outputPad, 0, markdownTheme, { color: value => theme.fg("customMessageText", value) })
+        : new Text(theme.fg(color, text), outputPad, 0));
       let pieces = 0;
       for (const segment of view.segments) {
         // Only compiler separator/marker chunks drive spacing; whitespace bodies remain Markdown.
         if (segment.kind === "separator" || (segment.kind === "marker" && /^\n+$/u.test(segment.text))) continue;
         if (pieces++) component.addChild(new Spacer(1));
-        const text = stripTerminalSequences(segment.text).replaceAll(/\r\n|\r/gu, "\n");
-        component.addChild(segment.kind === "body"
-          ? new Markdown(text, outputPad, 0, markdownTheme, { color: value => theme.fg("customMessageText", value) })
-          : new Text(theme.fg("muted", text), outputPad, 0));
+        addPiece(segment.kind === "body", stripTerminalSequences(segment.text).replaceAll(/\r\n|\r/gu, "\n"), "muted");
       }
-      component.addChild(new Spacer(1));
-      component.addChild(new Text(theme.fg("muted", "Expand message for technical details."), outputPad, 0));
-      component.addChild(new Spacer(1));
-      return component;
-    }
-    if (!expanded && view.blocks) {
-      const component = new Container(), markdownTheme = { ...Pi.getMarkdownTheme(), codeBlockIndent: "" };
-      component.addChild(new Spacer(1));
-      for (const [index, [kind, start, end]] of view.blocks.entries()) {
-        if (index) component.addChild(new Spacer(1));
-        let text = stripTerminalSequences(message.content.slice(start, end)).replaceAll(/\r\n|\r/gu, "\n");
-        if (kind === "header") {
-          // Only validated compiler headers may hide whole reference rows; body lookalikes stay visible.
-          text = text.split("\n").filter(line => !line.startsWith("references: ") && !line.startsWith("run_files: ")).join("\n").replace(/\n$/u, "");
-        }
-        component.addChild(kind === "body"
-          ? new Markdown(text, outputPad, 0, markdownTheme, { color: value => theme.fg("customMessageText", value) })
-          : new Text(theme.fg(kind === "header" || kind === "marker" ? "muted" : "customMessageText", text), outputPad, 0));
-      }
-      component.addChild(new Spacer(1));
-      component.addChild(new Text(theme.fg("muted", "Expand message for technical details."), outputPad, 0));
       component.addChild(new Spacer(1));
       return component;
     }
     const text = expanded ? message.content : view.text;
-    const label = view.yaml || (view.records && !view.single) ? "" : theme.fg("customMessageLabel", view.single ? "Run result" : "Run Batch") + "\n\n";
-    return new Text(label + theme.fg("customMessageText", stripTerminalSequences(text).replaceAll(/\r\n|\r/gu, "\n"))
-      + (!expanded && view.compact ? "\n\n" + theme.fg("muted", "Expand message for technical details.") : ""), outputPad, 1);
+    return new Text(theme.fg("customMessageText", stripTerminalSequences(text).replaceAll(/\r\n|\r/gu, "\n")), outputPad, 1);
   });
 }
 
 export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
-  if (deps.captureCompletionBatch && deps.completionStreamSessionAdmission) throw new Error("Candidate completion capture cannot use completion streams");
-  const fencedCompletionSession = Boolean(deps.captureCompletionBatch || deps.completionStreamSessionAdmission);
+  let directSession: DirectCompletionSession | undefined;
+  let directAttention: ReturnType<typeof Observability.createDirectRunAttentionState> | undefined;
+  let directSteerSends = new Set<string>();
   let activeContext: Pi.ExtensionContext | undefined;
   let activeOwnerId: string | undefined;
   let sessionTicket: object | undefined;
   let sessionManager: Pi.ExtensionContext["sessionManager"] | undefined;
-  let streamSessionAdmitted = false;
   const contextTickets = new WeakMap<Pi.ExtensionContext, object>();
   const seenManagers = new WeakSet<Pi.ExtensionContext["sessionManager"]>();
-  let animationInterval: NodeJS.Timeout | undefined;
-  let displayRunningSubagents = 0;
-  let displayFrame = 0;
   let deliveryTimeout: NodeJS.Timeout | undefined;
   let notifyTimeout: NodeJS.Timeout | undefined;
   let recoverQueuedSteers = false;
   let running = false;
   let lastWatcherDiagnosticId = 0;
-  const observation = Observability.createRunUiObservationState();
   const deliveryObservation = Observability.createRunUiObservationState();
-  const retirementAttempts = new Set<string>();
+  let watcher: ReturnType<typeof Observability.createRunStateWatcher> | undefined;
+  let reconciliation: ReturnType<typeof Observability.createRunTerminalReconciliationLoop> | undefined;
+  type RunActivityDisplay = { ctx: Pi.ExtensionContext; count: number; frame: number; current(): boolean; timer?: NodeJS.Timeout };
+  let activityDisplay: RunActivityDisplay | undefined;
+  const clearActivity = (display = activityDisplay): void => {
+    if (!display || display !== activityDisplay) return;
+    activityDisplay = undefined;
+    if (display.timer) clearInterval(display.timer);
+    try {
+      if (display.ctx.hasUI && display.ctx.mode === "tui") display.ctx.ui.setStatus("zz-pi-actors-runs", undefined);
+    } catch { /* stale or unavailable terminal UI */ }
+  };
+  const paintActivity = (display: RunActivityDisplay): void => {
+    if (activityDisplay !== display) return;
+    try {
+      if (!display.current()) { clearActivity(display); return; }
+      const shown = Math.min(display.count, 8);
+      const active = display.frame % (shown === 1 ? 2 : shown);
+      const markers = Array.from({ length: shown }, (_, index) => index === active ? "▶" : "▷").join(" ");
+      const ui = display.ctx.ui;
+      if (activityDisplay !== display) return;
+      const status = ui.theme.fg("dim", markers + (display.count > shown ? ` +${display.count - shown}` : ""));
+      if (activityDisplay !== display) return;
+      if (!display.current()) { clearActivity(display); return; }
+      ui.setStatus("zz-pi-actors-runs", status);
+      display.frame = (display.frame + 1) % (shown === 1 ? 2 : shown);
+    } catch { clearActivity(display); } // Rendering cannot stop delivery or teardown.
+  };
+  const showActivity = (ctx: Pi.ExtensionContext, count: number | undefined, current: () => boolean): void => {
+    if (!count || !current()) { clearActivity(); return; }
+    let display = activityDisplay;
+    if (display?.ctx === ctx) {
+      display.current = current;
+      if (display.count === count) return;
+      display.count = count;
+      display.frame = 0;
+    } else {
+      clearActivity();
+      if (!current()) return;
+      const next: RunActivityDisplay = { ctx, count, frame: 0, current };
+      activityDisplay = display = next;
+      next.timer = setInterval(() => paintActivity(next), 1_000);
+      next.timer.unref?.();
+    }
+    paintActivity(display);
+  };
   const steerDiagnostics = new Set<string>();
   const completionDiagnostics = new Set<string>();
+  const notifySteerOnce = (ctx: Pi.ExtensionContext, key: string, message: () => string): void => {
+    if (steerDiagnostics.has(key)) return;
+    steerDiagnostics.add(key);
+    ctx.ui.notify(message(), "warning");
+  };
+  const reportSteerRecovery = (ctx: Pi.ExtensionContext, steer: RunDelivery.RunSteerEnvelope,
+    evidence: ReturnType<typeof Pi.inspectRunSteerSessionEvidence>, phase?: "queued"): void => {
+    const key = `${steer.steer_id}:${evidence.status}:${evidence.reason ?? ""}`;
+    notifySteerOnce(ctx, key, () => formatYamlNotice({ event: steer.event_id, attention: "steer", stage: "recovery",
+      evidence: evidence.status, phase: phase ?? steer.phase, reason: evidence.reason ?? "conflicting session evidence" }));
+  };
 
   const close = (): void => {
     running = false;
-    displayRunningSubagents = 0;
-    displayFrame = 0;
     sessionTicket = undefined;
     sessionManager = undefined;
-    streamSessionAdmitted = false;
+    directSession = undefined;
+    directAttention = undefined;
+    directSteerSends = new Set();
     activeContext = undefined;
     activeOwnerId = undefined;
     try {
-      watcher.close();
+      watcher?.close();
     } catch {
       /* cleanup must not escape a host callback */
     }
     try {
-      reconciliation.close();
+      reconciliation?.close();
     } catch {
       /* cleanup must not escape a host callback */
     }
@@ -164,8 +204,7 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     recoverQueuedSteers = false;
     steerDiagnostics.clear();
     completionDiagnostics.clear();
-    if (animationInterval) clearInterval(animationInterval);
-    animationInterval = undefined;
+    if (!running) clearActivity();
   };
   const stopAfterCallbackFailure = (
     label: string,
@@ -200,129 +239,151 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       if (expectedTicket === sessionTicket) stopAfterCallbackFailure(label, error, ctx);
     }
   };
-  const retireCandidateRuns = (
-    ctx: Pi.ExtensionContext,
-    summary: Observability.RunSummary,
-  ): void => {
-    void Observability.executeRunRetirements(summary, {
-      attempted: retirementAttempts,
-      cancelRun: (candidate) => AsyncRuns.cancelRun(candidate.stateDir),
-      notify: (message, level) => ctx.ui.notify(message, level),
-      sendStop: async (candidate) => AsyncRuns.cancelRun(candidate.stateDir),
-    }).catch((error) =>
-      stopAfterCallbackFailure("Run retirement callback", error, ctx),
-    );
-  };
-  const journal = (ownerId: string): RunDelivery.RunDeliveryJournal =>
-    RunDelivery.readRunDeliveryJournal(
-      Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-      ownerId,
-    );
-  const finishPresentedBatch = (
-    ownerId: string,
-    batch: RunDelivery.RunCompletionBatch,
-  ): boolean => {
-    if (batch.phase !== "presented") return false;
-    for (const member of batch.members) {
-      AsyncRuns.markRunTerminalNotificationHandled(
-        member.state_dir,
-        member.status,
-        member.run_instance_id,
-      );
-    }
-    return RunDelivery.finalizeRunCompletionBatch({
-      batchId: batch.batch_id,
-      ownerId,
-      tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-    });
-  };
-  const recoverPresentedBatch = (ownerId: string): void => {
-    const batch = journal(ownerId).completion_batch;
-    if (batch?.phase === "presented") finishPresentedBatch(ownerId, batch);
-  };
-  const finishPresentedSteer = (
-    ownerId: string,
-    steer: RunDelivery.RunSteerEnvelope,
-  ): boolean => {
-    if (steer.phase !== "presented") return false;
-    AsyncRuns.markRunSteerPresentationHandled(
-      steer.state_dir,
-      steer.run_instance_id,
-      steer.event_id,
-      steer.steer_id,
-    );
-    return RunDelivery.finalizeRunSteer({
-      ownerId,
-      steerId: steer.steer_id,
-      tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-    });
-  };
-  const recoverPresentedSteers = (ownerId: string): void => {
-    for (const steer of journal(ownerId).steers) {
-      if (steer.phase === "presented") finishPresentedSteer(ownerId, steer);
-    }
-  };
-  const admitSteerEvents = (
-    ctx: Pi.ExtensionContext,
-    ownerId: string,
-    events: Observability.RunAttentionEvent[],
-  ): void => {
-    for (const event of events.filter(Observability.isRunSteerAttentionEvent)) {
-      if (!event.runInstanceId) {
-        Observability.retryRunAttentionEvent(observation, event);
-        const key = `${event.stateDir}:${event.id}:missing_generation`;
-        if (!steerDiagnostics.has(key)) {
-          steerDiagnostics.add(key);
-          ctx.ui.notify(
-            formatSteerDiagnosticMessage(event.id, "admission", "Run generation unavailable."),
-            "warning",
-          );
-        }
-        continue;
-      }
+  const observeDirectScope = (ownerId: string) => {
+    const scope = directSession, ctx = activeContext;
+    if (!scope || !ctx) return undefined;
+    const current = () => {
       try {
-        if (journal(ownerId).steers.some(steer => steer.run === event.run && steer.state_dir === event.stateDir &&
-          steer.run_instance_id === event.runInstanceId && steer.event_id === event.id)) continue;
-        RunDelivery.admitRunSteerEnvelope({
-          content: Observability.formatRunSteerMessage(event),
-          eventId: event.id,
-          kind: event.kind,
-          level: event.level,
-          occurredAt: event.ts,
-          ownerId,
-          run: event.run,
-          runInstanceId: event.runInstanceId,
-          stateDir: event.stateDir,
-          tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-        });
-      } catch (error) {
-        Observability.retryRunAttentionEvent(observation, event);
-        const message = error instanceof Error ? error.message : String(error);
-        const key = `${event.stateDir}:${event.id}:${message}`;
-        if (!steerDiagnostics.has(key)) {
-          steerDiagnostics.add(key);
-          ctx.ui.notify(
-            formatSteerDiagnosticMessage(event.id, "admission", message),
-            "warning",
-          );
-        }
-      }
+        if (directSession !== scope || ownerId !== activeOwnerId || !isCurrentOwner(ctx)) return false;
+        const lineage = RunDeliveryLineage.inheritedRunDeliveryLineage(ownerId);
+        return lineage?.delivery_owner_id === ownerId && !lineage.delivery_parent && scope.isCurrent() &&
+          directSession === scope && isCurrentOwner(ctx);
+      } catch { return false; }
+    };
+    return current() ? { root: scope.root, current } : undefined;
+  };
+  const observeActivityScope = (ctx: Pi.ExtensionContext, ownerId: string): ReturnType<typeof observeDirectScope> => {
+    try {
+      if (!ctx.hasUI || ctx.mode !== "tui") return undefined;
+      const scope = observeDirectScope(ownerId);
+      return scope && { root: scope.root, current: () => ctx.hasUI && ctx.mode === "tui" && scope.current() };
+    } catch { return undefined; }
+  };
+  const refreshActivity = (ctx: Pi.ExtensionContext, ownerId: string, ticket: object | undefined,
+    scope: ReturnType<typeof observeActivityScope>, sampledCount?: number): void => {
+    if (ticket !== sessionTicket) return;
+    if (!scope) { clearActivity(); return; }
+    try {
+      const count = sampledCount ?? Observability.readDirectRunActivity(scope.root, ownerId, scope.current);
+      if (ticket === sessionTicket) showActivity(ctx, count, scope.current);
+    } catch { if (ticket === sessionTicket) clearActivity(); }
+  };
+  const observeDirectAttention = (ctx: Pi.ExtensionContext, ownerId: string, mode: "prime" | "both" | "steer"): void => {
+    const state = directAttention, scope = observeDirectScope(ownerId);
+    if (!state || !scope || !isCurrentOwner(ctx)) return;
+    const current = () => directAttention === state && isCurrentOwner(ctx) && scope.current();
+    const sink = Pi.createNotificationSink(deps.pi, ctx);
+    Observability.observeDirectRunAttention(state, scope.root, ownerId, current, mode === "prime" ? undefined : {
+      ...(mode === "both" ? { ordinary: (event, unchanged) => Observability.deliverRunAttentionNotifications([event], sink, unchanged) } : {}),
+      steer: (event, unchanged) => admitDirectSteerEvent(ctx, ownerId, scope.root, event, unchanged),
+    });
+  };
+  const directJournal = (ownerId: string): JournalObservation | undefined => {
+    const scope = observeDirectScope(ownerId);
+    if (!scope) return undefined;
+    try { return RunDelivery.observeDirectOrdinaryRunDeliveryJournal(scope.root, ownerId, scope.current); }
+    catch { return undefined; }
+  };
+  const admitDirectSteerEvent = (ctx: Pi.ExtensionContext, ownerId: string, root: string,
+    event: Observability.RunAttentionEvent, unchanged: () => boolean): void => {
+    const read = directJournal(ownerId), generation = event.runInstanceId;
+    if (!read || !generation) return;
+    const steerId = RunDelivery.getRunSteerDeliveryId({ stateDir: event.stateDir, runInstanceId: generation, eventId: event.id });
+    if (read.journal.steers.some(steer => steer.steer_id === steerId ||
+          (steer.state_dir === event.stateDir && steer.run_instance_id !== generation)) ||
+        read.journal.receipts.some(receipt => receipt.kind === "urgent_steer" && receipt.delivery_id === steerId)) return;
+    const current = () => isCurrentOwner(ctx) && unchanged() && read.unchanged();
+    if (!current()) return;
+    try {
+      RunDelivery.admitDirectRunSteerEnvelope({ content: Observability.formatRunSteerMessage(event), eventId: event.id,
+        kind: event.kind, level: event.level, occurredAt: event.ts, ownerId, run: event.run, runInstanceId: generation,
+        stateDir: event.stateDir, tempDir: root }, current);
+    } catch (error) {
+      if (!isCurrentOwner(ctx) || !unchanged()) return;
+      const message = error instanceof Error ? error.message : String(error), key = `${steerId}:admission:${message}`;
+      notifySteerOnce(ctx, key, () => formatSteerDiagnosticMessage(event.id, "admission", message));
     }
   };
-  const admitCompletionTransitions = (
+  const directSteerTransition = (ownerId: string, read: JournalObservation, steer: RunDelivery.RunSteerEnvelope,
+    transition: Parameters<typeof RunDelivery.advanceDirectRunSteer>[1], additional?: () => boolean): boolean => {
+    const scope = directSession;
+    const current = () => read.unchanged() && (!additional || additional()) && read.unchanged();
+    return Boolean(scope && current() && RunDelivery.advanceDirectRunSteer({ ownerId, tempDir: scope.root, steerId: steer.steer_id }, transition, current));
+  };
+  const readDirectSteerPhase = (ownerId: string, expected: RunDelivery.RunSteerEnvelope, phase: RunDelivery.RunSteerEnvelope["phase"]) => {
+    const read = directJournal(ownerId);
+    const steer = read?.journal.steers.find(item => item.steer_id === expected.steer_id);
+    return read && steer?.phase === phase && sameDeliveryCapture(steer, expected) ? { read, steer } : undefined;
+  };
+  const directSteerIdentity = (ownerId: string, steer: RunDelivery.RunSteerEnvelope) => {
+    const identity = observeNamedRunIdentity(steer.state_dir, steer.run, ownerId);
+    return identity.state === "available" && identity.identity.run_instance_id === steer.run_instance_id ? identity : undefined;
+  };
+  const finishDirectSteer = (ctx: Pi.ExtensionContext, ownerId: string, read: JournalObservation, steer: RunDelivery.RunSteerEnvelope): boolean => {
+    const current = () => isCurrentOwner(ctx) && read.unchanged();
+    if (steer.phase !== "presented" || !current()) return false;
+    const identity = directSteerIdentity(ownerId, steer);
+    if (identity) {
+      try {
+        if (!AsyncRuns.markRunSteerPresentationHandled(steer.state_dir, steer.run_instance_id, steer.event_id, steer.steer_id,
+          { run: steer.run, ownerId, isCurrent: () => current() && identity.unchanged() && current() })) return false;
+      } catch (error) {
+        if (current()) {
+          const message = error instanceof Error ? error.message : String(error), key = `${steer.steer_id}:marker:${message}`;
+          notifySteerOnce(ctx, key, () => formatYamlNotice({ event: steer.event_id, attention: "steer", stage: "presentation recording",
+            phase: "presented", result: "Trace acknowledgement unconfirmed" }));
+        }
+        return false;
+      }
+    }
+    return directSteerTransition(ownerId, read, steer, { kind: "finalize" }, current);
+  };
+  const directTransition = (ownerId: string, read: JournalObservation, transition: Parameters<typeof RunDelivery.advanceDirectRunCompletionBatch>[1]): boolean => {
+    const scope = directSession, batch = read.journal.completion_batch;
+    if (!scope || !batch || !read.unchanged()) return false;
+    return RunDelivery.advanceDirectRunCompletionBatch({ batchId: batch.batch_id, ownerId, tempDir: scope.root }, transition, read.unchanged);
+  };
+  const acceptDirectBatch = (ownerId: string, observed: JournalObservation): boolean => {
+    const expected = observed.journal.completion_batch;
+    if (!expected || !observed.unchanged()) return false;
+    let read = observed;
+    for (const [from, to] of [["pending", "queued"], ["queued", "presented"]] as const) {
+      if (read.journal.completion_batch?.phase !== from) continue;
+      if (!directTransition(ownerId, read, { kind: to })) return false;
+      const next = directJournal(ownerId), batch = next?.journal.completion_batch;
+      if (!next || !batch || batch.phase !== to || !sameDeliveryCapture(batch, expected)) return false;
+      read = next;
+    }
+    if (read.journal.completion_batch?.phase !== "presented") return false;
+    for (const member of expected.members) {
+      if (!read.unchanged()) return false;
+      const identity = observeNamedRunIdentity(member.state_dir, member.run, ownerId);
+      if (identity.state !== "available" || identity.identity.run_instance_id !== member.run_instance_id) continue;
+      AsyncRuns.markRunTerminalNotificationHandled(member.state_dir, member.status, member.run_instance_id, {
+        ownerId, isCurrent: () => read.unchanged() && identity.unchanged() && read.unchanged(),
+      });
+    }
+    return directTransition(ownerId, read, { kind: "finalize" });
+  };
+  const reportCompletionRecovery = (ctx: Pi.ExtensionContext, batchId: string, evidence: { status: string; reason?: string }): void => {
+    const key = `${batchId}:${evidence.status}:${evidence.reason ?? ""}`;
+    if (completionDiagnostics.has(key)) return;
+    completionDiagnostics.add(key);
+    ctx.ui.notify("\n" + formatYamlNotice({ batch: batchId, stage: "completion recovery",
+      evidence: evidence.status, phase: "pending", reason: evidence.reason ?? "conflicting session evidence" }), "warning");
+  };
+  const captureDirectCompletion = (
     ctx: Pi.ExtensionContext,
     ownerId: string,
-    snapshot: Observability.RunUiSnapshot,
-  ): boolean => {
-    const existing = journal(ownerId).completion_batch;
-    if (existing) return true;
-    const members = Observability.collectRunCompletionBatchMembers(
-      snapshot.transitions,
-      snapshot.summary.runs,
-    ).slice(0, Limits.RUN_DELIVERY_BATCH_MAX_MEMBERS);
-    if (members.length === 0 || !isCurrentOwner(ctx)) return false;
+    read: JournalObservation,
+    selection: NonNullable<ReturnType<typeof Observability.readDirectRunDeliverySnapshot>>,
+  ): RunDelivery.RunCompletionBatch | undefined => {
+    const scope = directSession, snapshot = selection.snapshot;
+    if (!scope || !read.unchanged() || !isCurrentOwner(ctx)) return undefined;
+    const members = Observability.collectRunCompletionBatchMembers(snapshot.transitions).slice(0, Limits.RUN_DELIVERY_BATCH_MAX_MEMBERS);
+    if (members.length === 0 || !isCurrentOwner(ctx) || !read.unchanged() || !selection.unchanged(members)) return undefined;
     const fileNavigation: RunDelivery.RunCompletionFileNavigation[] = [];
-    for (const member of RunDelivery.orderRunCompletionMembers(members, true)) {
+    for (const member of members) {
       let locations: Readonly<RunIndex.RunDirectoryNavigation>;
       try {
         const observed = snapshot.summary.runs.find(run => run.run === member.run && run.runInstanceId === member.run_instance_id && run.stateDir === member.state_dir);
@@ -333,60 +394,38 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       fileNavigation.push({ member_index: members.indexOf(member), locations });
       if (Buffer.byteLength(JSON.stringify(fileNavigation), "utf8") > Limits.RUN_DELIVERY_MODEL_MAX_BYTES) { fileNavigation.pop(); break; }
     }
-    if (!isCurrentOwner(ctx)) return false;
-    if (!canUseCompletionSession(ctx, ownerId)) return false;
-    const capture = deps.completionStreamSessionAdmission ? RunDelivery.captureRunCompletionStreamBatch : deps.captureCompletionBatch ?? RunDelivery.admitRunCompletionBatch;
-    capture({
-      members,
-      fileNavigation,
-      ownerId,
-      tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-    });
-    return true;
+    const current = () => directSession === scope && isCurrentOwner(ctx) &&
+      read.unchanged() && selection.unchanged(members) && read.unchanged();
+    if (!current()) return undefined;
+    return RunDelivery.admitDirectRunCompletionBatch({ members, fileNavigation, ownerId, tempDir: scope.root }, current);
   };
-  const acceptCompletionBatch = (ownerId: string, batchId: string): boolean => {
-    const input = { batchId, ownerId, tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir };
-    if (!RunDelivery.markRunCompletionBatchQueued(input)) return false;
-    if (!RunDelivery.markRunCompletionBatchPresented(input)) return false;
-    const accepted = journal(ownerId).completion_batch;
-    return accepted ? finishPresentedBatch(ownerId, accepted) : false;
-  };
-  const reconcileCompletionBatch = (ctx: Pi.ExtensionContext, ownerId: string): boolean => {
-    const batch = journal(ownerId).completion_batch;
-    if (!batch) return false;
-    if (batch.phase === "pending") {
-      // Returning boundary drafts is not acceptance: prove the exact entry before acknowledging it.
-      const evidence = Pi.inspectRunCompletionBatchSessionEvidence(ctx, {
-        batchId: batch.batch_id,
-        content: RunDelivery.formatRunCompletionBatchMessage(batch),
-      });
-      if (evidence.status === "absent") return false;
-      if (evidence.status !== "present") {
-        const key = `${batch.batch_id}:${evidence.status}:${evidence.reason ?? ""}`;
-        if (!completionDiagnostics.has(key)) {
-          completionDiagnostics.add(key);
-          ctx.ui.notify("\n" + formatYamlNotice({ batch: batch.batch_id, stage: "completion recovery",
-            evidence: evidence.status, phase: "pending", reason: evidence.reason ?? "conflicting session evidence" }), "warning");
-        }
-        return true;
-      }
+  /** Null means an existing delivery or uncertain proof blocks new work; undefined means no ready batch. */
+  const selectDirectCompletion = (ctx: Pi.ExtensionContext, ownerId: string): JournalObservation | null | undefined => {
+    const scope = directSession, read = directJournal(ownerId);
+    if (!scope || !read) return undefined;
+    if (!isCurrentOwner(ctx) || read.journal.steers.length) return null;
+    const batch = read.journal.completion_batch;
+    if (!batch) {
+      const selection = Observability.readDirectRunDeliverySnapshot(deliveryObservation, scope.root, ownerId, read.unchanged);
+      if (!selection) return undefined;
+      const captured = captureDirectCompletion(ctx, ownerId, read, selection);
+      Observability.pruneRunUiObservationState(deliveryObservation, selection.snapshot);
+      if (!captured) return undefined;
+      const next = directJournal(ownerId), selected = next?.journal.completion_batch;
+      return next && !next.journal.steers.length && selected?.phase === "pending" && sameDeliveryCapture(captured, selected) ? next : null;
     }
-    if (fencedCompletionSession && !canUseCompletionSession(ctx, ownerId)) return true;
-    return !acceptCompletionBatch(ownerId, batch.batch_id);
-  };
-  const pendingCompletionBatch = (ctx: Pi.ExtensionContext, ownerId: string): RunDelivery.RunCompletionBatch | undefined => {
-    const existing = journal(ownerId).completion_batch;
-    if (existing) return existing;
-    const snapshot = Observability.readRunDeliverySnapshot(deliveryObservation, ownerId);
-    admitCompletionTransitions(ctx, ownerId, snapshot);
-    Observability.pruneRunUiObservationState(deliveryObservation, snapshot);
-    return journal(ownerId).completion_batch;
+    if (batch.phase === "pending") {
+      const evidence = Pi.inspectRunCompletionBatchSessionEvidence(ctx, { batchId: batch.batch_id,
+        content: RunDelivery.formatRunCompletionBatchMessage(batch) });
+      if (!isCurrentOwner(ctx) || !read.unchanged()) return null;
+      if (evidence.status === "absent") return read;
+      if (evidence.status !== "present") { reportCompletionRecovery(ctx, batch.batch_id, evidence); return null; }
+    }
+    acceptDirectBatch(ownerId, read);
+    return null;
   };
   const isCurrentOwner = (ctx: Pi.ExtensionContext): boolean => {
     if (!running || !activeOwnerId) return false;
-    if (!fencedCompletionSession) {
-      try { return Pi.getSessionId(ctx) === activeOwnerId; } catch { return false; }
-    }
     const ticket = sessionTicket, ownerId = activeOwnerId, known = contextTickets.get(ctx);
     if (!ticket || (known && known !== ticket)) return false;
     try {
@@ -397,82 +436,86 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       return true;
     } catch { return false; }
   };
-  const canUseCompletionSession = (ctx: Pi.ExtensionContext, ownerId: string): boolean => {
-    if (deps.captureCompletionBatch && !isCurrentOwner(ctx)) return false;
-    if (!deps.completionStreamSessionAdmission) return !journal(ownerId).completion_stream;
-    if (!isCurrentOwner(ctx)) return false;
-    const ticket = sessionTicket, state = journal(ownerId).completion_stream;
-    // No metadata is not disconnected. The opt-in path never bootstraps or falls back to local indices.
-    return streamSessionAdmitted && Boolean(state) && ticket === sessionTicket && isCurrentOwner(ctx);
-  };
   const isIdle = (ctx: Pi.ExtensionContext): boolean =>
     typeof ctx.isIdle !== "function" || ctx.isIdle();
   const isDeliveryRoot = (ownerId: string): boolean => {
     const inheritedOwner = RunDeliveryLineage.getProcessDeliveryOwnerId();
     return inheritedOwner === undefined || inheritedOwner === ownerId;
   };
-  let flushCompletionBatch = (_ctx: Pi.ExtensionContext): boolean => false;
-  const flushSteers = (ctx: Pi.ExtensionContext, ownerId: string): boolean => {
-    const recovering = recoverQueuedSteers;
-    for (const steer of journal(ownerId).steers) {
-      if (steer.phase === "presented") {
-        finishPresentedSteer(ownerId, steer);
-        continue;
-      }
-      let phase = steer.phase;
-      if (phase === "queued") {
-        if (!recovering) continue;
-        const evidence = Pi.inspectRunSteerSessionEvidence(ctx, {
-          content: steer.content,
-          eventId: steer.event_id,
-          steerId: steer.steer_id,
-        });
-        if (evidence.status === "present") continue;
-        if (evidence.status !== "absent") {
-          const key = `${steer.steer_id}:${evidence.status}:${evidence.reason ?? ""}`;
-          if (!steerDiagnostics.has(key)) {
-            steerDiagnostics.add(key);
-            ctx.ui.notify(formatYamlNotice({ event: steer.event_id, attention: "steer", stage: "recovery",
-              evidence: evidence.status, phase: "queued", reason: evidence.reason ?? "conflicting session evidence" }), "warning");
-          }
-          continue;
-        }
-        if (!RunDelivery.resetRunSteerPending({
-          ownerId,
-          steerId: steer.steer_id,
-          tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-        })) continue;
-        phase = "pending";
-      }
-      if (phase !== "pending") continue;
-      try {
-        Pi.sendRunSteer(deps.pi, {
-          content: steer.content,
-          eventId: steer.event_id,
-          steerId: steer.steer_id,
-        });
-      } catch (error) {
-        RunDelivery.recordRunSteerDeliveryFailure({
-          error,
-          ownerId,
-          steerId: steer.steer_id,
-          tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-        });
-        const message = error instanceof Error ? error.message : String(error);
-        ctx.ui.notify(
-          formatSteerDiagnosticMessage(steer.event_id, "delivery", message),
-          "error",
-        );
-        continue;
-      }
-      RunDelivery.markRunSteerQueued({
-        ownerId,
-        steerId: steer.steer_id,
-        tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-      });
-    }
+  const flushDirectSteers = (ctx: Pi.ExtensionContext, ownerId: string): boolean => {
+    const initial = directJournal(ownerId);
+    if (!initial) return false;
+    const recovery = recoverQueuedSteers, submitted = directSteerSends;
     recoverQueuedSteers = false;
-    return journal(ownerId).steers.length > 0;
+    const ids = new Set(initial.journal.steers.map(steer => steer.steer_id));
+    for (const id of submitted) if (!ids.has(id)) submitted.delete(id);
+    for (const expected of initial.journal.steers) {
+      const selected = readDirectSteerPhase(ownerId, expected, expected.phase);
+      if (!selected || !isCurrentOwner(ctx)) continue;
+      let { read, steer } = selected;
+      if (steer.phase === "presented") { finishDirectSteer(ctx, ownerId, read, steer); continue; }
+      if (submitted.has(steer.steer_id) || (steer.phase === "queued" && !recovery)) continue;
+      const identity = directSteerIdentity(ownerId, steer);
+      if (identity?.direct_attention !== "normal") continue;
+      const current = () => isCurrentOwner(ctx) && read.unchanged() && identity.unchanged() && read.unchanged();
+      if (!current()) continue;
+      const evidence = Pi.inspectRunSteerSessionEvidence(ctx, { content: steer.content, eventId: steer.event_id, steerId: steer.steer_id }, true);
+      if (!current()) continue;
+      if (evidence.status !== "absent") {
+        if (evidence.status !== "present") reportSteerRecovery(ctx, steer, evidence);
+        continue;
+      }
+      // Do not use an empty durable branch as absence from the host's pending input queue.
+      if ((steer.phase === "queued" || steer.attempts) && ctx.hasPendingMessages?.() !== false) continue;
+      if (steer.phase === "queued") {
+        if (!current() || !directSteerTransition(ownerId, read, steer, { kind: "pending" }, current)) continue;
+        const next = readDirectSteerPhase(ownerId, steer, "pending");
+        if (!next) continue;
+        ({ read, steer } = next);
+      }
+      if (!current() || submitted.has(steer.steer_id)) continue;
+      submitted.add(steer.steer_id);
+      try { Pi.sendRunSteer(deps.pi, { content: steer.content, eventId: steer.event_id, steerId: steer.steer_id }); }
+      catch (error) {
+        if (!current()) continue;
+        if (directSteerTransition(ownerId, read, steer, { kind: "failure", error }, current)) submitted.delete(steer.steer_id);
+        if (isCurrentOwner(ctx)) ctx.ui.notify(formatSteerDiagnosticMessage(steer.event_id, "delivery",
+          error instanceof Error ? error.message : String(error)), "error");
+        continue;
+      }
+      if (current()) directSteerTransition(ownerId, read, steer, { kind: "queued" }, current);
+    }
+    const remaining = directJournal(ownerId);
+    return !remaining || remaining.journal.steers.length > 0;
+  };
+  const projectDirectSteerContext = (messages: unknown[], ctx: Pi.ExtensionContext, ownerId: string): unknown[] => {
+    // Retry duplicates collapse even after their envelope has left the journal.
+    const projected = Pi.dedupeRunSteerContext(messages);
+    let context = projected.messages;
+    const initial = directJournal(ownerId);
+    if (!initial?.journal.steers.length) return context;
+    for (const expected of initial.journal.steers) {
+      const selected = readDirectSteerPhase(ownerId, expected, expected.phase);
+      if (!selected || !isCurrentOwner(ctx)) return messages;
+      let { read, steer } = selected;
+      const present = projected.steers.get(steer.steer_id);
+      const identity = directSteerIdentity(ownerId, steer);
+      if (present?.eventId !== steer.event_id || present.content !== steer.content || identity?.direct_attention !== "normal") {
+        context = Pi.removeRunSteerFromContext(context, steer.steer_id);
+        continue;
+      }
+      const current = () => isCurrentOwner(ctx) && identity.unchanged() && read.unchanged();
+      if (!current()) return messages;
+      for (const [from, to] of [["pending", "queued"], ["queued", "presented"]] as const) {
+        if (steer.phase !== from) continue;
+        if (!directSteerTransition(ownerId, read, steer, { kind: to }, current)) break;
+        const next = readDirectSteerPhase(ownerId, steer, to);
+        if (!next) return messages;
+        ({ read, steer } = next);
+      }
+      if (current()) finishDirectSteer(ctx, ownerId, read, steer);
+    }
+    return isCurrentOwner(ctx) ? context : messages;
   };
   const scheduleCompletionFlush = (): void => {
     if (!running) return;
@@ -487,62 +530,28 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     }, deps.deliveryDebounceMs ?? 100);
     deliveryTimeout.unref?.();
   };
-  const update = (
-    ctx: Pi.ExtensionContext,
-    ownerId: string,
-    notify = false,
-    terminalOnly = false,
-  ): boolean => {
-    // Derive both projections before any UI/retirement callback. The subsequent
-    // flush still observes afresh; these facts only drive display/candidate scheduling.
-    const ticket = sessionTicket;
-    const pair = notify && isDeliveryRoot(ownerId)
-      ? Observability.readRunUiAndDeliverySnapshots(observation, deliveryObservation, ownerId)
-      : undefined;
-    const snapshot = pair?.ui ?? Observability.readRunUiSnapshot(observation, ownerId);
-    if (ticket !== sessionTicket || (fencedCompletionSession && !isCurrentOwner(ctx))) return false;
-    // Animation retains display data only; all admission paths continue observing independently.
-    displayRunningSubagents = snapshot.summary.runningSubagents;
-    displayFrame = 0;
-    const status = snapshot.status && ctx.mode === "tui" ? ctx.ui.theme.fg("dim", snapshot.status) : snapshot.status;
-    if (ticket !== sessionTicket) return false;
-    ctx.ui.setStatus("zz-pi-actors-runs", status);
-    if (ticket !== sessionTicket) return false;
-    if (!notify || (fencedCompletionSession && !isCurrentOwner(ctx))) return false;
-    const sink = Pi.createNotificationSink(deps.pi, ctx);
-    retireCandidateRuns(ctx, snapshot.summary);
-    const deliverySnapshot = pair?.delivery;
-    const hasCompletionCandidates = deliverySnapshot
-      ? Observability.hasRunCompletionBatchMembers(
-          deliverySnapshot.transitions,
-          deliverySnapshot.summary.runs,
-        )
-      : false;
-    const hasCompletionBatch = isDeliveryRoot(ownerId) &&
-      Boolean(journal(ownerId).completion_batch);
-    admitSteerEvents(ctx, ownerId, snapshot.attentionEvents);
-    Observability.pruneRunUiObservationState(observation, snapshot);
-    if (deliverySnapshot) {
-      Observability.pruneRunUiObservationState(
-        deliveryObservation,
-        deliverySnapshot,
-      );
-    }
-    if (!terminalOnly) {
-      Observability.deliverRunAttentionNotifications(
-        snapshot.attentionEvents.filter((event) =>
-          !Observability.isRunSteerAttentionEvent(event)),
-        sink,
-      );
-    }
-    const hasSteers = flushSteers(ctx, ownerId);
-    if ((hasCompletionBatch || hasCompletionCandidates) && isIdle(ctx)) {
-      scheduleCompletionFlush();
-    }
-    return hasCompletionBatch || hasCompletionCandidates || hasSteers;
+  const update = (ctx: Pi.ExtensionContext, ownerId: string, prime = false): void => {
+    const ticket = sessionTicket, scope = directSession;
+    if (!scope || !isCurrentOwner(ctx) || !isDeliveryRoot(ownerId)) return;
+    const activityScope = observeActivityScope(ctx, ownerId);
+    const read = directJournal(ownerId);
+    const projected = read && !read.journal.completion_batch ?
+      Observability.readDirectRunDeliverySnapshot(deliveryObservation, scope.root, ownerId, read.unchanged, !!activityScope) : undefined;
+    const snapshot = projected?.snapshot;
+    const pending = Boolean(read?.journal.completion_batch) || Boolean(snapshot &&
+      Observability.hasRunCompletionBatchMembers(snapshot.transitions));
+    if (snapshot) Observability.pruneRunUiObservationState(deliveryObservation, snapshot);
+    if (ticket !== sessionTicket) return;
+    observeDirectAttention(ctx, ownerId, prime ? "prime" : "both");
+    if (ticket !== sessionTicket || !isCurrentOwner(ctx)) return;
+    const hasSteers = flushDirectSteers(ctx, ownerId);
+    if (!hasSteers && pending && ticket === sessionTicket && read?.unchanged() && isIdle(ctx)) scheduleCompletionFlush();
+    refreshActivity(ctx, ownerId, ticket, activityScope, projected?.runningCount);
   };
   const reportDiagnostics = (ctx: Pi.ExtensionContext): void => {
-    for (const diagnostic of watcher.getDiagnostics()) {
+    const ticket = sessionTicket;
+    for (const diagnostic of watcher?.getDiagnostics() ?? []) {
+      if (ticket !== sessionTicket || !activeOwnerId || !observeDirectScope(activeOwnerId)) return;
       if (diagnostic.id <= lastWatcherDiagnosticId) continue;
       lastWatcherDiagnosticId = diagnostic.id;
       ctx.ui.notify(
@@ -551,25 +560,31 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       );
     }
   };
-  const scheduleUpdate = (ticket: object | undefined): void => {
-    if (ticket !== sessionTicket || !running) return;
+  const scheduleUpdate = (ticket: object | undefined, sourceCurrent?: () => boolean): void => {
+    if (ticket !== sessionTicket || !running || (sourceCurrent && !sourceCurrent()) || ticket !== sessionTicket) return;
     if (notifyTimeout) clearTimeout(notifyTimeout);
     notifyTimeout = setTimeout(() => {
       if (ticket !== sessionTicket) return;
       runActiveCallback("Run watcher callback", (ctx, ownerId) => {
-        watcher.refresh();
-        const completionDeferred = update(ctx, ownerId, true);
+        if (sourceCurrent && !sourceCurrent()) return;
         if (ticket !== sessionTicket) return;
-        if (!completionDeferred) deps.onRunEvent();
+        watcher?.refresh();
+        if (ticket !== sessionTicket || (sourceCurrent && !sourceCurrent())) return;
+        update(ctx, ownerId);
+        if (ticket !== sessionTicket) return;
         if (ticket === sessionTicket) reportDiagnostics(ctx);
       }, ticket);
     }, deps.notificationDelayMs ?? 50);
     notifyTimeout.unref?.();
   };
-  const createWatcher = (ticket: object | undefined) => (deps.createRunStateWatcher ?? Observability.createRunStateWatcher)({
-    stateRoot: Paths.EXTENSION_RUNTIME_PATHS.runStateRoot,
-    onChange: () => scheduleUpdate(ticket),
-  });
+  const createWatcher = (ticket: object | undefined, direct: DirectCompletionSession, ownerId: string) => {
+    const current = () => ticket === sessionTicket && directSession === direct &&
+      !!observeDirectScope(ownerId) && ticket === sessionTicket;
+    return (deps.createRunStateWatcher ?? Observability.createRunStateWatcher)({
+      direct: { root: direct.root, ownerId, isCurrent: current,
+        onChange: (isCurrent: () => boolean) => scheduleUpdate(ticket, isCurrent) },
+    });
+  };
   const createReconciliation = (ticket: object | undefined) => (
     deps.createRunTerminalReconciliationLoop ??
     Observability.createRunTerminalReconciliationLoop
@@ -584,134 +599,98 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     },
     reconcile: () => {
       runActiveCallback("terminal reconciliation callback", (ctx, ownerId) => {
-        update(ctx, ownerId, true);
-        reportDiagnostics(ctx);
+        update(ctx, ownerId);
+        if (ticket === sessionTicket) reportDiagnostics(ctx);
       }, ticket);
     },
     refreshWatcher: () => {
-      if (ticket === sessionTicket && running) watcher.refresh();
+      if (ticket === sessionTicket && running) watcher?.refresh();
     },
   });
-  let watcher = createWatcher(undefined);
-  let reconciliation = createReconciliation(undefined);
 
-  flushCompletionBatch = (ctx: Pi.ExtensionContext): boolean => {
+  function flushCompletionBatch(ctx: Pi.ExtensionContext): boolean {
     const ownerId = activeOwnerId;
-    if (!ownerId || !isCurrentOwner(ctx)) return false;
-    if (flushSteers(ctx, ownerId)) return true;
-    if (!isDeliveryRoot(ownerId)) return false;
-    if (!canUseCompletionSession(ctx, ownerId)) return true;
-    if (reconcileCompletionBatch(ctx, ownerId)) return true;
-    const batch = pendingCompletionBatch(ctx, ownerId);
-    if (!batch) return false;
+    if (!ownerId || !isCurrentOwner(ctx) || !isDeliveryRoot(ownerId)) return false;
+    const ticket = sessionTicket;
+    observeDirectAttention(ctx, ownerId, "steer");
+    if (ticket !== sessionTicket || !isCurrentOwner(ctx) || flushDirectSteers(ctx, ownerId) || ticket !== sessionTicket) return true;
+    const read = selectDirectCompletion(ctx, ownerId);
+    const batch = read?.journal.completion_batch;
+    if (!read || !batch) return read === null;
     if (!isIdle(ctx)) return true;
     const projected = RunDelivery.projectRunCompletionBatchPresentation(batch);
-    if (!isIdle(ctx) || !isCurrentOwner(ctx)) return true;
-    try {
-      Pi.sendRunCompletionBatch(deps.pi, batch.batch_id, projected.content, projected.presentation);
-    } catch (error) {
-      if (fencedCompletionSession && !isCurrentOwner(ctx)) throw error;
-      RunDelivery.recordRunCompletionBatchDeliveryFailure({
-        batchId: batch.batch_id,
-        error,
-        ownerId,
-        tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-      });
+    if (!isIdle(ctx) || !isCurrentOwner(ctx) || !read.unchanged()) return true;
+    try { Pi.sendRunCompletionBatch(deps.pi, batch.batch_id, projected.content, projected.presentation); }
+    catch (error) {
+      if (isCurrentOwner(ctx) && read.unchanged()) {
+        try { directTransition(ownerId, read, { kind: "failure", error }); }
+        catch (recordError) { throw new AggregateError([error, recordError], "Direct completion send and failure recording failed", { cause: error }); }
+      }
       throw error;
     }
-    if (fencedCompletionSession && !canUseCompletionSession(ctx, ownerId)) return true;
-    if (!acceptCompletionBatch(ownerId, batch.batch_id)) {
-      throw new Error("Completion batch changed before durable acceptance");
-    }
+    if (isCurrentOwner(ctx) && read.unchanged()) acceptDirectBatch(ownerId, read);
     return true;
-  };
-
+  }
   return {
     close,
     isCurrentSessionContext: isCurrentOwner,
     flushCompletionBatch,
-    onTurnEnd(event, ctx) {
+    primeDirectAttention(ctx) {
       const ownerId = activeOwnerId;
+      if (!directSession || !ownerId || !isCurrentOwner(ctx)) return;
+      const ticket = sessionTicket;
+      observeDirectAttention(ctx, ownerId, "prime");
+      if (ticket === sessionTicket && isCurrentOwner(ctx)) watcher?.refresh();
+      if (ticket === sessionTicket) refreshActivity(ctx, ownerId, ticket, observeActivityScope(ctx, ownerId));
+    },
+    onTurnEnd(event, ctx) {
+      const ownerId = activeOwnerId, direct = directSession;
       if (
         !ownerId || !isCurrentOwner(ctx) || !isDeliveryRoot(ownerId) ||
         event.outcome !== "completed" || isIdle(ctx) || ctx.signal?.aborted ||
-        ctx.hasPendingMessages?.() || event.context.pendingMessages.length > 0
+        ctx.hasPendingMessages?.() || event.context.pendingMessages.length > 0 || direct !== directSession
       ) return undefined;
-      if (flushSteers(ctx, ownerId) || !canUseCompletionSession(ctx, ownerId) || reconcileCompletionBatch(ctx, ownerId)) return undefined;
-      const batch = pendingCompletionBatch(ctx, ownerId);
-      if (!batch || !isCurrentOwner(ctx)) return undefined;
+      const ticket = sessionTicket;
+      observeDirectAttention(ctx, ownerId, "steer");
+      if (ticket !== sessionTicket || !isCurrentOwner(ctx) || flushDirectSteers(ctx, ownerId) || ticket !== sessionTicket) return undefined;
+      const read = selectDirectCompletion(ctx, ownerId), batch = read?.journal.completion_batch;
+      if (!read || !batch) return undefined;
       const projected = RunDelivery.projectRunCompletionBatchPresentation(batch);
       const entry = Pi.createRunCompletionBatchEntry(batch.batch_id, projected.content, projected.presentation);
-      if (!canUseCompletionSession(ctx, ownerId)) return undefined;
-      return { entries: [...event.entries, entry], continue: true };
+      return isCurrentOwner(ctx) && read.unchanged() ? { entries: [...event.entries, entry], continue: true } : undefined;
     },
     projectContext(messages, ctx) {
       const ownerId = activeOwnerId;
-      if (!ownerId || !isCurrentOwner(ctx)) return messages;
-      const steerContext = Pi.dedupeRunSteerContext(messages);
-      let contextMessages = steerContext.messages;
-      for (const steer of journal(ownerId).steers) {
-        const presented = steerContext.steers.get(steer.steer_id);
-        if (
-          !presented ||
-          presented.eventId !== steer.event_id ||
-          presented.content !== steer.content
-        ) {
-          contextMessages = Pi.removeRunSteerFromContext(
-            contextMessages,
-            steer.steer_id,
-          );
-          continue;
-        }
-        if (!RunDelivery.markRunSteerQueued({
-          ownerId,
-          steerId: steer.steer_id,
-          tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-        })) continue;
-        if (!RunDelivery.markRunSteerPresented({
-          ownerId,
-          steerId: steer.steer_id,
-          tempDir: Paths.EXTENSION_RUNTIME_PATHS.tempDir,
-        })) continue;
-        const durable = journal(ownerId).steers.find((item) =>
-          item.steer_id === steer.steer_id);
-        if (durable) finishPresentedSteer(ownerId, durable);
+      if (!ownerId || !isCurrentOwner(ctx) || !isDeliveryRoot(ownerId)) return messages;
+      const ticket = sessionTicket;
+      const context = projectDirectSteerContext(messages, ctx, ownerId);
+      if (ticket !== sessionTicket || !isCurrentOwner(ctx)) return messages;
+      const projected = Pi.dedupeRunCompletionBatchContext(context);
+      const read = directJournal(ownerId), batch = read?.journal.completion_batch;
+      if (!read || !batch) return projected.messages;
+      if (!isCurrentOwner(ctx) || !read.unchanged()) return context;
+      if (projected.batches.get(batch.batch_id) !== RunDelivery.formatRunCompletionBatchMessage(batch)) {
+        return Pi.removeRunCompletionBatchFromContext(projected.messages, batch.batch_id);
       }
-      if (!canUseCompletionSession(ctx, ownerId)) return contextMessages;
-      const projected = Pi.dedupeRunCompletionBatchContext(contextMessages);
-      const batch = journal(ownerId).completion_batch;
-      if (!batch) return projected.messages;
-      const content = projected.batches.get(batch.batch_id);
-      if (content !== RunDelivery.formatRunCompletionBatchMessage(batch)) {
-        return Pi.removeRunCompletionBatchFromContext(
-          projected.messages,
-          batch.batch_id,
-        );
-      }
-      if (!fencedCompletionSession || canUseCompletionSession(ctx, ownerId)) acceptCompletionBatch(ownerId, batch.batch_id);
+      acceptDirectBatch(ownerId, read);
       return projected.messages;
     },
-    shutdown(eventReason, ownerId, ctx) {
-      if (!ownerId) return;
-      const teardown = (
-        deps.teardownRunsOwnedByParent ?? AsyncRuns.teardownRunsOwnedByParent
-      )(
-        ownerId,
-        Paths.EXTENSION_RUNTIME_PATHS.runStateRoot,
-        { trigger: `session_shutdown:${eventReason}` },
-      );
-      if (teardown.failed === 0 || !ctx) return;
+    shutdown(eventReason, ctx, teardown) {
+      const report = teardown({ trigger: `session_shutdown:${eventReason}` });
+      if (report.failed === 0) return;
       try {
-        ctx.ui.notify(formatYamlNotice({ stage: "shutdown teardown", killed: teardown.killed,
-          failed: teardown.failed, skipped: teardown.skipped, discovery_failed: teardown.discoveryFailed,
-          summary: teardown.summaryPath ?? "unavailable",
+        ctx.ui.notify(formatYamlNotice({ stage: "shutdown teardown", killed: report.killed,
+          failed: report.failed, skipped: report.skipped, discovery_failed: report.discoveryFailed,
           basis: "teardown report; not scope closure" }), "warning");
       } catch {
         /* stale shutdown context */
       }
     },
-    start(ctx, ownerId, event) {
+    start(ctx, ownerId, direct) {
       close();
+      // The caller supplies the admitted lifetime; host event reasons never admit it.
+      directSession = direct;
+      directAttention = Observability.createDirectRunAttentionState();
       const ticket = {};
       sessionTicket = ticket;
       activeContext = ctx;
@@ -719,39 +698,20 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       recoverQueuedSteers = true;
       running = true;
       try {
-        if (fencedCompletionSession) {
-          sessionManager = ctx.sessionManager;
-          const fresh = !seenManagers.has(sessionManager) && !contextTickets.has(ctx);
-          seenManagers.add(sessionManager);
-          if (!contextTickets.has(ctx)) contextTickets.set(ctx, ticket);
-          if (deps.captureCompletionBatch && !fresh) sessionManager = undefined;
-          if (deps.completionStreamSessionAdmission && fresh && event && (event.reason === "new" || event.reason === "fork") && isCurrentOwner(ctx)) {
-            const admitted = deps.completionStreamSessionAdmission(ctx, event) === true && isCurrentOwner(ctx);
-            if (ticket !== sessionTicket) return;
-            streamSessionAdmitted = admitted;
-          }
-        }
+        sessionManager = ctx.sessionManager;
+        const fresh = !seenManagers.has(sessionManager) && !contextTickets.has(ctx);
+        seenManagers.add(sessionManager);
+        if (!contextTickets.has(ctx)) contextTickets.set(ctx, ticket);
+        if (!fresh) sessionManager = undefined;
         if (ticket !== sessionTicket) return;
-        watcher = createWatcher(ticket);
+        watcher = createWatcher(ticket, direct, ownerId);
+        lastWatcherDiagnosticId = 0;
         reconciliation = createReconciliation(ticket);
-        if (canUseCompletionSession(ctx, ownerId)) recoverPresentedBatch(ownerId);
-        recoverPresentedSteers(ownerId);
-        Observability.primeRunAttentionState(observation, ownerId);
-        update(ctx, ownerId, true, true);
+        update(ctx, ownerId, true);
         if (ticket !== sessionTicket) return;
         watcher.refresh();
         if (ticket !== sessionTicket) return;
         reconciliation.start();
-        if (ticket !== sessionTicket || ctx.mode !== "tui") return;
-        animationInterval = setInterval(() => {
-          runActiveCallback("status animation callback", (current) => {
-            const status = Observability.renderSubagentStatus(displayRunningSubagents, ++displayFrame);
-            const themed = status ? current.ui.theme.fg("dim", status) : status;
-            if (ticket !== sessionTicket) return;
-            current.ui.setStatus("zz-pi-actors-runs", themed);
-          }, ticket);
-        }, deps.animationIntervalMs ?? 1000);
-        animationInterval.unref?.();
       } catch (error) {
         close();
         throw error;

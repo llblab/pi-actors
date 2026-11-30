@@ -1,40 +1,20 @@
 /**
  * Async run observability helpers
- * Zones: async runtime, ambient UI, diagnostics
- * Owns ambient summaries, terminal events, and Trace-attention delivery for detached Runs
+ * Zones: async runtime, delivery observation, diagnostics
+ * Owns terminal transitions, session watching and Trace-attention delivery for one admitted session's Runs
  */
 
-import {
-  closeSync,
-  existsSync,
-  fstatSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  watch,
-  type FSWatcher,
-} from "node:fs";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-} from "node:path";
+import { watch, type FSWatcher } from "node:fs";
 
 import * as AsyncRuns from "./async-runs.ts";
-import * as Paths from "./paths.ts";
 import * as Limits from "./limits.ts";
-import { isRetentionContainerName } from "./runs-retention.ts";
-import { RUN_NAME_LEDGER_DIR } from "./runs-naming.ts";
+import { discoverDirectRunSessionDirs } from "./runs-index.ts";
+import { observeDirectRunSessionDirectories } from "./runs-ownership.ts";
 import * as RunsTrace from "./runs-trace.ts";
-import type { RunCompletionBatchMember } from "./run-delivery.ts";
-import { readRunCompletionTextSource, readRunResultArtifactInventory, readRunResultDiagnosticOutcome } from "./runs-context-exports.ts";
-import type { RunPrimaryTextBinding } from "./runs-outcomes.ts";
-import { readJsonlFileResilient } from "./state-readers.ts";
+import { getRunSteerDeliveryId, type RunCompletionBatchMember } from "./run-delivery.ts";
+import { classifyObservedNaturalStatus, readRunCompletionOutput, type RunPrimaryTextBinding } from "./runs-outcomes.ts";
 import { Document } from "yaml";
-import { formatYamlNotice } from "./tools-response.ts";
+import { escapeQuotedYamlMetadata, formatYamlNotice } from "./tools-response.ts";
 
 export type RunObservedStatus =
   | "running"
@@ -47,15 +27,8 @@ export type RunTraceAttention = "log" | "notify" | "followup" | "steer";
 export type RunTraceLevel = "info" | "warning" | "error";
 
 export interface RunObservation {
-  activeSubagents?: number;
   completed?: number;
-  descendantSubagents?: number;
   deliveryOwnerId?: string;
-  deliveryParent?: {
-    run: string;
-    run_instance_id: string;
-    state_dir: string;
-  };
   failures?: number;
   ownerId?: string;
   artifacts?: Record<string, string>;
@@ -65,7 +38,6 @@ export interface RunObservation {
   notificationPolicy?: "normal" | "silent";
   recipeFile?: string;
   terminalHandled?: boolean;
-  retireWhen?: string;
   run: string;
   runInstanceId?: string;
   semanticResult?: RunTerminalSemanticResult;
@@ -76,27 +48,14 @@ export interface RunObservation {
 }
 
 export interface RunSummary {
-  cancelled: number;
-  done: number;
-  exited: number;
-  failed: number;
-  killed: number;
-  running: number;
-  runningSubagents: number;
   runs: RunObservation[];
-  total: number;
 }
 
 export interface RunUiObservationState {
-  attentionEventIds: Map<string, Set<string>>;
-  legacyEventLines: Map<string, number>;
-  frame: number;
   observed: Map<string, RunObservedStatus>;
 }
 
-export interface RunUiSnapshot {
-  attentionEvents: RunAttentionEvent[];
-  status: string | undefined;
+export interface RunDeliverySnapshot {
   summary: RunSummary;
   transitions: RunTransition[];
 }
@@ -112,100 +71,98 @@ export interface RunUiNotificationSink {
 }
 
 export function createRunUiObservationState(): RunUiObservationState {
-  return {
-    attentionEventIds: new Map<string, Set<string>>(),
-    legacyEventLines: new Map<string, number>(),
-    frame: 0,
-    observed: new Map<string, RunObservedStatus>(),
-  };
+  return { observed: new Map<string, RunObservedStatus>() };
 }
 
-export function primeRunAttentionState(
-  state: RunUiObservationState, ownerId: string, stateRoot?: string,
-): void {
-  detectRunAttentionEvents(state.legacyEventLines, summarizeRuns(stateRoot, ownerId),
-    state.attentionEventIds, true);
+type ObservedRunSlot = ReturnType<typeof discoverDirectRunSessionDirs>["runs"][number];
+
+/** Immediate admitted slots only. Share one status sample with the independent optional terminal indicator. */
+function visitDirectRunStatuses(root: string, ownerId: string, isCurrent: () => boolean,
+  visit: (row: ObservedRunSlot, status: Record<string, unknown>, current: () => boolean) => void): (() => boolean) | undefined {
+  if (!isCurrent()) return undefined;
+  const discovery = discoverDirectRunSessionDirs(root, ownerId);
+  const scopeIsCurrent = () => isCurrent() && discovery.unchanged() && isCurrent();
+  for (const row of discovery.runs) {
+    if (!scopeIsCurrent()) return undefined;
+    if (!row.unchanged()) continue;
+    let status: Record<string, unknown>;
+    try { status = AsyncRuns.getRunStatus(row.state_dir); } catch { continue; }
+    if (status.ownerId !== ownerId || status.run !== row.run || status.run_instance_id !== row.run_instance_id ||
+        status.state_dir !== row.state_dir || status.delivery_owner_id !== ownerId || Object.hasOwn(status, "delivery_parent")) continue;
+    visit(row, status, scopeIsCurrent);
+  }
+  return scopeIsCurrent() ? scopeIsCurrent : undefined;
 }
 
-export function readRunUiSnapshot(
-  state: RunUiObservationState,
-  ownerId: string,
-  options: { includeAttention?: boolean; stateRoot?: string } = {},
-): RunUiSnapshot {
-  return projectRunUiSnapshot(state, summarizeRuns(options.stateRoot, ownerId), options.includeAttention);
+function observedRunning(status: Record<string, unknown>): boolean {
+  return status.retire_when === undefined && status.status === "running" && status.process_identity_status === "valid";
 }
 
-function projectRunUiSnapshot(state: RunUiObservationState, summary: RunSummary, includeAttention?: boolean): RunUiSnapshot {
-  const status = renderRunStatus(summary, state.frame++);
-  return {
-    attentionEvents:
-      includeAttention === false
-        ? []
-        : detectRunAttentionEvents(
-            state.legacyEventLines,
-            summary,
-            state.attentionEventIds,
-          ),
-    status,
-    summary,
-    transitions: detectRunTransitions(state.observed, summary),
-  };
+function activeRunCount(rows: readonly ObservedRunSlot[], current: () => boolean): number | undefined {
+  const count = rows.filter(row => row.unchanged()).length;
+  return current() ? count : undefined;
 }
 
-/** Observe every Run generation routed to one root coordinator. */
-export function readRunDeliverySnapshot(
-  state: RunUiObservationState,
-  deliveryOwnerId: string,
-  stateRoot?: string,
-): RunUiSnapshot {
-  return projectRunDeliverySnapshot(state, summarizeRuns(stateRoot, undefined, deliveryOwnerId));
+/** Display-only sample when a delivery snapshot is not needed; no journal dependency or transition mutation. */
+export function readDirectRunActivity(root: string, ownerId: string, isCurrent: () => boolean): number | undefined {
+  const activity: ObservedRunSlot[] = [];
+  const current = visitDirectRunStatuses(root, ownerId, isCurrent, (row, status, current) => {
+    if (observedRunning(status) && row.unchanged() && current()) activity.push(row);
+  });
+  return current ? activeRunCount(activity, current) : undefined;
 }
 
-function projectRunDeliverySnapshot(state: RunUiObservationState, summary: RunSummary): RunUiSnapshot {
-  return {
-    attentionEvents: [],
-    status: undefined,
-    summary,
-    transitions: detectRunTransitions(state.observed, summary),
-  };
-}
-
-/** Same-pass display/candidate projections only. No frame escapes or native fact is reused by flush/publication/control. */
-export function readRunUiAndDeliverySnapshots(
-  uiState: RunUiObservationState, deliveryState: RunUiObservationState, ownerId: string,
-  stateRoot = Paths.getRunStateRoot(),
-): { ui: RunUiSnapshot; delivery: RunUiSnapshot } {
-  const runs = readRunObservations(stateRoot);
-  return {
-    ui: projectRunUiSnapshot(uiState, summarizeRunObservations(runs, stateRoot, ownerId)),
-    delivery: projectRunDeliverySnapshot(deliveryState, summarizeRunObservations(runs, stateRoot, undefined, ownerId)),
-  };
+/** No catalogue, descendant scan, Trace attention or preselection capture read. */
+export function readDirectRunDeliverySnapshot(state: RunUiObservationState, root: string, ownerId: string, isCurrent: () => boolean,
+  sampleActivity = false) {
+  const runs: RunObservation[] = [];
+  const admitted = new Map<string, ObservedRunSlot>();
+  const activity: ObservedRunSlot[] = [];
+  const scopeIsCurrent = visitDirectRunStatuses(root, ownerId, isCurrent, (row, status, current) => {
+    const delivering = status.singleton !== true && status.retire_when === undefined;
+    const showing = sampleActivity && observedRunning(status);
+    if ((!delivering && !showing) || !row.unchanged() || !current()) return;
+    if (showing) activity.push(row);
+    if (!delivering) return;
+    // Legacy status may display an unbound code as done/failed. It is not a flat completion candidate.
+    if ((status.status === "done" || status.status === "failed") && classifyObservedNaturalStatus(status, status.result) !== status.status) return;
+    const run = observeRun(row.state_dir, status);
+    if (run) {
+      runs.push(run);
+      admitted.set(row.state_dir, row);
+    }
+  });
+  if (!scopeIsCurrent) return undefined;
+  const summary = { runs: runs.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "")) };
+  const snapshot = { summary, transitions: detectRunTransitions(state.observed, summary) };
+  return { snapshot, runningCount: sampleActivity ? activeRunCount(activity, scopeIsCurrent) : undefined,
+    unchanged: (members: readonly RunCompletionBatchMember[]) => scopeIsCurrent() && members.every(member => {
+    const row = admitted.get(member.state_dir);
+    return row?.run === member.run && row.run_instance_id === member.run_instance_id && row.unchanged();
+  }) && scopeIsCurrent() };
 }
 
 export function pruneRunUiObservationState(
   state: RunUiObservationState,
-  snapshot: Pick<RunUiSnapshot, "summary" | "transitions">,
+  snapshot: RunDeliverySnapshot,
 ): void {
-  pruneRunObservationState(
-    state.observed,
-    state.legacyEventLines,
-    snapshot.summary,
-    snapshot.transitions.map(
-      (transition) => transition.stateDir ?? transition.run,
-    ),
-    state.attentionEventIds,
-  );
+  const terminalKeys = snapshot.transitions.map(runObservationKey);
+  const activeKeys = new Set(snapshot.summary.runs.map(runObservationKey));
+  for (const key of new Set(terminalKeys)) state.observed.delete(key);
+  for (const key of state.observed.keys()) if (!activeKeys.has(key)) state.observed.delete(key);
 }
 
 export function deliverRunAttentionNotifications(
   events: RunAttentionEvent[],
   sink: RunUiNotificationSink,
+  isCurrent?: () => boolean,
 ): void {
   for (const event of events) {
     if (!shouldNotifyRunAttentionEvent(event)) continue;
     const text = formatRunAttentionMessage(event);
-    sink.notify(text, getRunAttentionNotificationType(event));
-    if (!shouldSendRunAttentionFollowUp(event)) continue;
+    if (isCurrent && !isCurrent()) continue;
+    sink.notify(text, event.level);
+    if (event.attention !== "followup" || (isCurrent && !isCurrent())) continue;
     sink.sendFollowUp({
       customType: "pi-actors-run-trace",
       content: text,
@@ -213,22 +170,6 @@ export function deliverRunAttentionNotifications(
       details: event,
     });
   }
-}
-
-export interface RunRetirementCandidate {
-  activeSubagents: number;
-  childRuns: number;
-  descendantSubagents: number;
-  run: string;
-  stateDir: string;
-  terminalChildRuns: number;
-}
-
-export interface RunRetirementExecution {
-  action: "stop" | "cancel" | "skip" | "failed";
-  error?: string;
-  run: string;
-  stateDir: string;
 }
 
 export type RunStateWatcherDiagnosticCode =
@@ -254,29 +195,10 @@ export interface RunStateWatcher {
 
 const RUN_WATCHER_DIAGNOSTIC_LIMIT = 32;
 
-export function createRunStateWatcher(input: {
-  exists?: (path: string) => boolean;
-  listDirectories?: (path: string) => string[];
-  onChange: () => void;
-  stateRoot?: string;
-  watchPath?: (path: string, onChange: () => void) => FSWatcher;
-}): RunStateWatcher {
-  const stateRoot = input.stateRoot ?? Paths.getRunStateRoot();
-  const pathExists = input.exists ?? existsSync;
-  const listDirectories =
-    input.listDirectories ??
-    ((path: string) =>
-      readdirSync(path, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => join(path, entry.name)));
-  const watchPath = input.watchPath ?? ((path, onChange) => watch(path, onChange));
+function createRunWatcherDiagnostics() {
   let diagnosticId = 0;
-  let rootDegraded = false;
-  let stateRootWatcher: FSWatcher | undefined;
-  const degradedRunDirs = new Set<string>();
   const diagnostics: RunStateWatcherDiagnostic[] = [];
   const lastDiagnosticSignatures = new Map<string, string>();
-  const runDirWatchers = new Map<string, FSWatcher>();
   const record = (
     code: RunStateWatcherDiagnosticCode,
     scope: "root" | "run",
@@ -304,98 +226,103 @@ export function createRunStateWatcher(input: {
     });
     if (diagnostics.length > RUN_WATCHER_DIAGNOSTIC_LIMIT) diagnostics.shift();
   };
-  const removeRunWatcher = (
-    stateDir: string,
-    watcher: FSWatcher,
-    options: { degraded?: boolean; error?: unknown } = {},
-  ): void => {
-    if (runDirWatchers.get(stateDir) !== watcher) return;
-    watcher.close();
-    runDirWatchers.delete(stateDir);
-    if (options.degraded === false) {
-      degradedRunDirs.delete(stateDir);
-      lastDiagnosticSignatures.delete(`run:${stateDir}`);
-      return;
-    }
-    degradedRunDirs.add(stateDir);
-    if (options.error) record("error", "run", stateDir, options.error);
-    record("removed", "run", stateDir);
+  return { record, clearSignature: (scope: "root" | "run", path: string) => lastDiagnosticSignatures.delete(`${scope}:${path}`),
+    getDiagnostics: () => [...diagnostics] };
+}
+
+interface DirectRunWatcherScope {
+  readonly root: string;
+  readonly ownerId: string;
+  isCurrent(): boolean;
+  onChange(isCurrent: () => boolean): void;
+}
+
+type RunWatchPath = (path: string, onChange: () => void) => FSWatcher;
+
+/** A wake is a hint, not Run membership or permission to reuse the attach observation. */
+function createDirectRunStateWatcher(scope: DirectRunWatcherScope, watchPath: RunWatchPath): RunStateWatcher {
+  const { record, clearSignature, getDiagnostics } = createRunWatcherDiagnostics();
+  type Slot = { watcher?: FSWatcher; current(): boolean };
+  const slots = new Map<string, Slot>();
+  const degraded = new Map<string, "root" | "run">();
+  let frame: Extract<ReturnType<typeof observeDirectRunSessionDirectories>, { state: "observed" }> | undefined;
+  let closed = false;
+  const closeHandle = (watcher?: FSWatcher) => { try { watcher?.close(); } catch { /* no closure claim */ } };
+  const remove = (path: string, slot: Slot) => {
+    if (slots.get(path) !== slot) return;
+    slots.delete(path);
+    closeHandle(slot.watcher);
   };
-  const close = (): void => {
-    stateRootWatcher?.close();
-    stateRootWatcher = undefined;
-    for (const watcher of runDirWatchers.values()) watcher.close();
-    runDirWatchers.clear();
+  const close = () => {
+    closed = true;
+    for (const [path, slot] of slots) remove(path, slot);
+    degraded.clear();
   };
-  const watchRunDir = (stateDir: string): void => {
-    if (runDirWatchers.has(stateDir) || !pathExists(stateDir)) return;
+  const admitted = () => { try { return scope.isCurrent() === true; } catch { return false; } };
+  const current = () => {
+    if (closed || !frame) return false;
+    if (!admitted() || !frame.unchanged() || !admitted()) { close(); return false; }
+    return !closed;
+  };
+  const attach = (path: string, kind: "root" | "run", unchanged: () => boolean) => {
+    if (slots.has(path) || !unchanged()) return;
+    const slot: Slot = { current: () => slots.get(path) === slot && !!slot.watcher && unchanged() };
+    slots.set(path, slot);
+    let watcher: FSWatcher | undefined;
     try {
-      const watcher = watchPath(stateDir, input.onChange);
-      watcher.on("error", (error) =>
-        removeRunWatcher(stateDir, watcher, { error }),
-      );
-      runDirWatchers.set(stateDir, watcher);
-      if (degradedRunDirs.delete(stateDir)) record("rearmed", "run", stateDir);
+      watcher = watchPath(path, () => { if (slot.current()) scope.onChange(slot.current); });
+      watcher.on("error", error => {
+        const selected = slot.current();
+        remove(path, slot);
+        if (!selected || !current()) return;
+        degraded.set(path, kind);
+        record("error", kind, path, error);
+        record("removed", kind, path);
+      });
+      if (!unchanged() || slots.get(path) !== slot) { remove(path, slot); closeHandle(watcher); return; }
+      slot.watcher = watcher;
+      if (degraded.delete(path)) record("rearmed", kind, path);
     } catch (error) {
-      degradedRunDirs.add(stateDir);
-      record("attach_failed", "run", stateDir, error);
+      const selected = slots.get(path) === slot;
+      if (!slot.watcher) closeHandle(watcher);
+      remove(path, slot);
+      if (selected && unchanged()) { degraded.set(path, kind); record("attach_failed", kind, path, error); }
     }
   };
-  function refresh(): void {
-    if (!pathExists(stateRoot)) return;
-    if (!stateRootWatcher) {
-      try {
-        const watcher = watchPath(stateRoot, input.onChange);
-        stateRootWatcher = watcher;
-        watcher.on("error", (error) => {
-          if (stateRootWatcher !== watcher) return;
-          watcher.close();
-          stateRootWatcher = undefined;
-          rootDegraded = true;
-          record("error", "root", stateRoot, error);
-          record("removed", "root", stateRoot);
-        });
-        if (rootDegraded) {
-          rootDegraded = false;
-          record("rearmed", "root", stateRoot);
-        }
-      } catch (error) {
-        rootDegraded = true;
-        record("attach_failed", "root", stateRoot, error);
-      }
+  const refresh = () => {
+    if (closed) return;
+    if (!frame) {
+      if (!admitted()) return;
+      const observed = observeDirectRunSessionDirectories(scope.root, scope.ownerId);
+      if (observed.state !== "observed" || !admitted()) return;
+      frame = observed;
     }
-    let children: string[];
-    try {
-      children = listDirectories(stateRoot);
-    } catch (error) {
-      record("attach_failed", "root", stateRoot, error);
-      return;
+    if (!current()) return;
+    const parent = frame.paths.directory;
+    attach(parent, "root", current);
+    if (!current()) return;
+    const discovery = discoverDirectRunSessionDirs(scope.root, scope.ownerId);
+    if (!current() || !discovery.unchanged()) return;
+    const selected = new Map(discovery.runs.filter(row => row.direct_attention).map(row => [row.state_dir, row] as const));
+    for (const [path, slot] of slots) {
+      if (path === parent) continue;
+      if (!selected.has(path) || !slot.current()) remove(path, slot);
     }
-    // Runs live one level below their session namespace: watch the namespace for new Runs and each Run for its
-    // own file writes. The name ledger and retention containers hold no live Run; a pre-layout flat Run has none nested.
-    const stateDirs: string[] = [];
-    for (const child of children) {
-      const name = basename(child);
-      if (name === RUN_NAME_LEDGER_DIR || isRetentionContainerName(name)) continue;
-      stateDirs.push(child);
-      if (pathExists(join(child, "run.json"))) continue;
-      let nested: string[];
-      try { nested = listDirectories(child); }
-      catch (error) { record("attach_failed", "run", child, error); continue; }
-      for (const runDir of nested) if (!isRetentionContainerName(basename(runDir))) stateDirs.push(runDir);
+    for (const [path, kind] of degraded) {
+      if (path === parent || selected.has(path)) continue;
+      degraded.delete(path);
+      clearSignature(kind, path);
     }
-    const present = new Set(stateDirs);
-    for (const [stateDir, watcher] of runDirWatchers) {
-      if (present.has(stateDir) && pathExists(stateDir)) continue;
-      removeRunWatcher(stateDir, watcher, { degraded: false });
-    }
-    for (const stateDir of stateDirs) watchRunDir(stateDir);
-  }
-  return {
-    close,
-    getDiagnostics: () => [...diagnostics],
-    refresh,
+    for (const [path, row] of selected) attach(path, "run", () => current() && row.unchanged() && current());
   };
+  return { close, refresh, getDiagnostics: () => current() ? getDiagnostics() : [] };
+}
+
+export function createRunStateWatcher(input: {
+  direct: DirectRunWatcherScope;
+  watchPath?: RunWatchPath;
+}): RunStateWatcher {
+  return createDirectRunStateWatcher(input.direct, input.watchPath ?? ((path, onChange) => watch(path, onChange)));
 }
 
 export interface RunTerminalReconciliationLoop {
@@ -436,20 +363,8 @@ export function createRunTerminalReconciliationLoop(input: {
   return { close, reconcileNow, start };
 }
 
-export interface RunRetirementExecutorOptions {
-  attempted?: Set<string>;
-  cancelRun: (candidate: RunRetirementCandidate) => Record<string, unknown>;
-  notify?: (message: string, level: "info" | "warning" | "error") => void;
-  sendStop: (candidate: RunRetirementCandidate) => Promise<unknown>;
-}
-
 export interface RunTransition {
   ownerId?: string;
-  deliveryParent?: {
-    run: string;
-    run_instance_id: string;
-    state_dir: string;
-  };
   from: RunObservedStatus;
   run: string;
   runInstanceId?: string;
@@ -470,8 +385,7 @@ export interface RunTerminalSemanticResult {
   body?: string;
   /** Marker hints only; source admission belongs to eligible packet collection, never ambient observation. */
   hasPrimaryText?: true;
-  hasArtifactInventory?: true;
-  hasResultDiagnostics?: true;
+  exitCode?: number;
   correlationId?: string;
   metadata: Record<string, unknown>;
   summary: string;
@@ -480,7 +394,8 @@ export interface RunTerminalSemanticResult {
 }
 
 export interface RunAttentionEvent {
-  body?: unknown;
+  /** The request text of a launch an Actor asked its coordinator for. */
+  body?: string;
   data?: unknown;
   attention: RunTraceAttention;
   id: string;
@@ -494,8 +409,6 @@ export interface RunAttentionEvent {
   ts: string;
 }
 
-export type RunTransitionNotificationType = "info" | "warning" | "error";
-
 const TERMINAL = new Set<RunObservedStatus>([
   "done",
   "failed",
@@ -503,14 +416,6 @@ const TERMINAL = new Set<RunObservedStatus>([
   "cancelled",
   "killed",
 ]);
-const PROC_DESCENDANT_SCAN_TTL_MS = 1000;
-const RUN_STATE_DISCOVERY_MAX_DEPTH = 8;
-
-const procDescendantScanCache = new Map<
-  string,
-  { counts: Map<string, number>; expiresAt: number; signature: string }
->();
-
 function toNumber(value: unknown): number | undefined {
   const number = Number(value);
   return Number.isFinite(number) ? number : undefined;
@@ -539,60 +444,8 @@ function getUpdatedAt(status: Record<string, unknown>): string | undefined {
         : undefined;
 }
 
-function scanRunStateDirs(
-  stateRoot: string,
-  depth = 0,
-  seen = new Set<string>(),
-): string[] {
-  if (!existsSync(stateRoot) || seen.has(stateRoot)) return [];
-  seen.add(stateRoot);
-  let entries: import("node:fs").Dirent[];
-  try {
-    entries = readdirSync(stateRoot, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const result: string[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const child = join(stateRoot, entry.name);
-    if (isRetentionContainerName(entry.name)) continue;
-    if (existsSync(join(child, "run.json"))) result.push(child);
-    if (depth + 1 < RUN_STATE_DISCOVERY_MAX_DEPTH)
-      result.push(...scanRunStateDirs(child, depth + 1, seen));
-  }
-  return result;
-}
-
-const TERMINAL_RESULT_BYTES = 8 * 1024;
-const TERMINAL_RESULT_CHARS = 4_000;
-
-function readBoundedStart(path: string): string {
-  if (!existsSync(path)) return "";
-  const fd = openSync(path, "r");
-  try {
-    const size = Math.min(fstatSync(fd).size, TERMINAL_RESULT_BYTES);
-    const buffer = Buffer.alloc(size);
-    const bytes = readSync(fd, buffer, 0, size, 0);
-    const text = buffer.subarray(0, bytes).toString("utf8").trim();
-    return text.length > TERMINAL_RESULT_CHARS
-      ? `${text.slice(0, TERMINAL_RESULT_CHARS - 1)}…`
-      : text;
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function semanticBodyFromStdout(stateDir: string): string | undefined {
-  const text = readBoundedStart(join(stateDir, "stdout.log"));
-  if (!text) return undefined;
-  const withoutMarker = text.replace(/^ACTOR_REVIEW_RESULT\s*(?:\r?\n)?/, "").trim();
-  return withoutMarker || undefined;
-}
-
 function terminalSemanticResult(
   status: Record<string, unknown>,
-  stateDir: string,
   observedStatus: RunObservedStatus,
 ): RunTerminalSemanticResult {
   const correlation = status.launch_correlation &&
@@ -616,13 +469,10 @@ function terminalSemanticResult(
     ? "review.completed"
     : observedStatus === "done" ? "run.done" : "run.failed";
   const hasPrimary = Object.hasOwn(result, "primary_text_protocol");
-  const hasDiagnostics = Object.hasOwn(result, "result_diagnostics_protocol");
-  const stdoutBody = !hasPrimary && !hasDiagnostics && observedStatus === "done" ? semanticBodyFromStdout(stateDir) : undefined;
   return {
     ...(hasPrimary ? { hasPrimaryText: true as const } : {}),
-    ...(Object.hasOwn(result, "artifact_inventory_protocol") ? { hasArtifactInventory: true as const } : {}),
-    ...(hasDiagnostics ? { hasResultDiagnostics: true as const } : {}),
-    ...(!hasDiagnostics && (stdoutBody || typeof result.error === "string") ? { body: stdoutBody ?? result.error as string } : {}),
+    ...(Number.isSafeInteger(result.code) ? { exitCode: result.code as number } : {}),
+    ...(typeof result.error === "string" ? { body: result.error } : {}),
     ...(correlationId ? { correlationId } : {}),
     metadata: {
       ...(status.transport_context &&
@@ -640,15 +490,13 @@ function terminalSemanticResult(
   };
 }
 
-function observeRun(stateDir: string, observed?: Record<string, unknown>): RunObservation | undefined {
+function observeRun(stateDir: string, status: Record<string, unknown>): RunObservation | undefined {
   try {
-    const status = observed ?? AsyncRuns.getRunStatus(stateDir);
     const progress = getProgress(status);
     const run = typeof status.run === "string" ? status.run : undefined;
     if (!run) return undefined;
     const observedStatus = status.status as RunObservedStatus;
     return {
-      activeSubagents: toNumber(progress.activeSubagents),
       completed: toNumber(progress.completed),
       ...(status.launch_correlation &&
       typeof status.launch_correlation === "object" &&
@@ -660,20 +508,6 @@ function observeRun(stateDir: string, observed?: Record<string, unknown>): RunOb
         : undefined,
       ...(typeof status.delivery_owner_id === "string"
         ? { deliveryOwnerId: status.delivery_owner_id }
-        : {}),
-      ...(status.delivery_parent &&
-      typeof status.delivery_parent === "object" &&
-      !Array.isArray(status.delivery_parent) &&
-      typeof (status.delivery_parent as Record<string, unknown>).run === "string" &&
-      typeof (status.delivery_parent as Record<string, unknown>).run_instance_id === "string" &&
-      typeof (status.delivery_parent as Record<string, unknown>).state_dir === "string"
-        ? {
-            deliveryParent: status.delivery_parent as {
-              run: string;
-              run_instance_id: string;
-              state_dir: string;
-            },
-          }
         : {}),
       ...(typeof status.ownerId === "string"
         ? { ownerId: status.ownerId }
@@ -701,11 +535,8 @@ function observeRun(stateDir: string, observed?: Record<string, unknown>): RunOb
         ? { runInstanceId: status.run_instance_id }
         : {}),
       ...(status.terminal_handled ? { terminalHandled: true } : {}),
-      ...(typeof status.retire_when === "string"
-        ? { retireWhen: status.retire_when }
-        : {}),
       ...(TERMINAL.has(observedStatus)
-        ? { semanticResult: terminalSemanticResult(status, stateDir, observedStatus) }
+        ? { semanticResult: terminalSemanticResult(status, observedStatus) }
         : {}),
       run,
       stateDir,
@@ -718,395 +549,15 @@ function observeRun(stateDir: string, observed?: Record<string, unknown>): RunOb
   }
 }
 
-function readRunObservations(stateRoot: string): RunObservation[] | undefined {
-  if (!existsSync(stateRoot)) return undefined;
-  const directories = AsyncRuns.readRunStateIndex(stateRoot)?.map((entry) => entry.state_dir) ?? scanRunStateDirs(stateRoot);
-  return AsyncRuns.getRunInventoryStatuses(directories)
-    .map((status, index) => status ? observeRun(directories[index], status) : undefined)
-    .filter((run): run is RunObservation => Boolean(run));
-}
-
-export function summarizeRuns(
-  stateRoot = Paths.getRunStateRoot(),
-  ownerId?: string,
-  deliveryOwnerId?: string,
-): RunSummary {
-  return summarizeRunObservations(readRunObservations(stateRoot), stateRoot, ownerId, deliveryOwnerId);
-}
-
-function summarizeRunObservations(
-  observations: RunObservation[] | undefined, stateRoot: string, ownerId?: string, deliveryOwnerId?: string,
-): RunSummary {
-  if (observations === undefined) {
-    return {
-      cancelled: 0,
-      done: 0,
-      exited: 0,
-      failed: 0,
-      killed: 0,
-      running: 0,
-      runningSubagents: 0,
-      runs: [],
-      total: 0,
-    };
-  }
-  const runs = observations
-    .filter((run) => deliveryOwnerId !== undefined
-      ? run.deliveryOwnerId === deliveryOwnerId ||
-        (run.deliveryOwnerId === undefined && run.ownerId === deliveryOwnerId)
-      : ownerId === undefined || run.ownerId === ownerId)
-    .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
-  const processSubagentsByRun = countRunningSubagentsByRun(stateRoot, ownerId);
-  const runsWithDescendants = runs.map((run) => {
-    const descendantSubagents = processSubagentsByRun.get(run.run) ?? 0;
-    return descendantSubagents > 0 ? { ...run, descendantSubagents } : run;
-  });
-  const runningRuns = runsWithDescendants.filter(
-    (run) => run.status === "running",
-  );
-  const running = runningRuns.length;
-  const done = runsWithDescendants.filter(
-    (run) => run.status === "done",
-  ).length;
-  const exited = runsWithDescendants.filter(
-    (run) => run.status === "exited",
-  ).length;
-  const failed = runsWithDescendants.filter(
-    (run) => run.status === "failed",
-  ).length;
-  const cancelled = runsWithDescendants.filter(
-    (run) => run.status === "cancelled",
-  ).length;
-  const killed = runsWithDescendants.filter(
-    (run) => run.status === "killed",
-  ).length;
-  const progressSubagents = runningRuns.reduce(
-    (sum, run) => sum + Math.max(1, Math.floor(run.activeSubagents ?? 0)),
-    0,
-  );
-  const processSubagents = [...processSubagentsByRun.values()].reduce(
-    (sum, count) => sum + count,
-    0,
-  );
-  const runningSubagents = Math.max(
-    progressSubagents,
-    running + processSubagents,
-  );
-  return {
-    cancelled,
-    done,
-    exited,
-    failed,
-    killed,
-    running,
-    runningSubagents,
-    runs: runsWithDescendants,
-    total: runsWithDescendants.length,
-  };
-}
-
-function readProcFile(path: string): string | undefined {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return undefined;
-  }
-}
-
-function getProcPpid(pid: string): string | undefined {
-  const stat = readProcFile(`/proc/${pid}/stat`);
-  if (!stat) return undefined;
-  const close = stat.lastIndexOf(")");
-  if (close === -1) return undefined;
-  return stat.slice(close + 2).split(" ")[1];
-}
-
-function getProcCommand(pid: string): string {
-  return (readProcFile(`/proc/${pid}/cmdline`) ?? "").replaceAll("\0", " ");
-}
-
-function getRunningRunPidMap(
-  stateRoot: string,
-  ownerId?: string,
-): Map<string, string> {
-  const pids = new Map<string, string>();
-  for (const run of summarizeRunsWithoutSubagents(stateRoot, ownerId).runs) {
-    if (run.status !== "running") continue;
-    const status = AsyncRuns.getRunStatus(
-      run.stateDir ?? join(stateRoot, run.run),
-    );
-    const pid = Number(status.pid || 0);
-    if (pid > 0) pids.set(String(pid), run.run);
-  }
-  return pids;
-}
-
-function summarizeRunsWithoutSubagents(
-  stateRoot: string,
-  ownerId?: string,
-): Omit<RunSummary, "runningSubagents"> {
-  if (!existsSync(stateRoot))
-    return {
-      cancelled: 0,
-      done: 0,
-      exited: 0,
-      failed: 0,
-      killed: 0,
-      running: 0,
-      runs: [],
-      total: 0,
-    };
-  const runs = (
-    AsyncRuns.readRunStateIndex(stateRoot)?.map((entry) => entry.state_dir) ??
-    scanRunStateDirs(stateRoot)
-  )
-    .map((stateDir) => observeRun(stateDir))
-    .filter((run): run is RunObservation => Boolean(run))
-    .filter((run) => ownerId === undefined || run.ownerId === ownerId)
-    .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
-  const running = runs.filter((run) => run.status === "running").length;
-  const done = runs.filter((run) => run.status === "done").length;
-  const exited = runs.filter((run) => run.status === "exited").length;
-  const failed = runs.filter((run) => run.status === "failed").length;
-  const cancelled = runs.filter((run) => run.status === "cancelled").length;
-  const killed = runs.filter((run) => run.status === "killed").length;
-  return {
-    cancelled,
-    done,
-    exited,
-    failed,
-    killed,
-    running,
-    runs,
-    total: runs.length,
-  };
-}
-
-export function countRunningSubagentsByRun(
-  stateRoot = Paths.getRunStateRoot(),
-  ownerId?: string,
-): Map<string, number> {
-  // This backend cannot contribute without procfs; do not pay for native Run
-  // identity probes (notably synchronous Windows/macOS probes) just to discard them.
-  if (!existsSync("/proc")) return new Map();
-  const runPidMap = getRunningRunPidMap(stateRoot, ownerId);
-  if (runPidMap.size === 0) return new Map();
-  const signature = [...runPidMap.keys()].sort().join(",");
-  const cacheKey = `${stateRoot}\0${ownerId ?? ""}`;
-  const cached = procDescendantScanCache.get(cacheKey);
-  const now = Date.now();
-  if (cached && cached.signature === signature && cached.expiresAt > now) {
-    return new Map(cached.counts);
-  }
-  const parentByPid = new Map<string, string>();
-  const commandByPid = new Map<string, string>();
-  let procEntries: import("node:fs").Dirent[];
-  try {
-    procEntries = readdirSync("/proc", { withFileTypes: true });
-  } catch {
-    return new Map();
-  }
-  for (const entry of procEntries) {
-    if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
-    const ppid = getProcPpid(entry.name);
-    if (!ppid) continue;
-    parentByPid.set(entry.name, ppid);
-    commandByPid.set(entry.name, getProcCommand(entry.name));
-  }
-  const runForDescendant = (pid: string): string | undefined => {
-    let current = parentByPid.get(pid);
-    const seen = new Set<string>();
-    while (current && !seen.has(current)) {
-      const run = runPidMap.get(current);
-      if (run) return run;
-      seen.add(current);
-      current = parentByPid.get(current);
-    }
-    return undefined;
-  };
-  const counts = new Map<string, number>();
-  for (const [pid, command] of commandByPid.entries()) {
-    if (!command.includes("pi -p") && !command.includes("pi\0-p")) continue;
-    const run = runForDescendant(pid);
-    if (run) counts.set(run, (counts.get(run) ?? 0) + 1);
-  }
-  procDescendantScanCache.set(cacheKey, {
-    counts,
-    expiresAt: now + PROC_DESCENDANT_SCAN_TTL_MS,
-    signature,
-  });
-  return new Map(counts);
-}
-
-export function countRunningSubagents(
-  stateRoot = Paths.getRunStateRoot(),
-  ownerId?: string,
-): number {
-  return [...countRunningSubagentsByRun(stateRoot, ownerId).values()].reduce(
-    (sum, count) => sum + count,
-    0,
-  );
-}
-
-export function renderSubagentStatus(
-  count: number,
-  frame = 0,
-): string | undefined {
-  if (count <= 0) return undefined;
-  if (count === 1) return frame % 2 === 0 ? "▶" : "▷";
-  const active = frame % count;
-  return Array.from({ length: count }, (_value, index) =>
-    index === active ? "▶" : "▷",
-  ).join(" ");
-}
-
-export function renderRunStatus(
-  summary: RunSummary,
-  frame = 0,
-): string | undefined {
-  return renderSubagentStatus(summary.runningSubagents, frame);
-}
-
-function isNestedStateDir(parent: string, child: string): boolean {
-  const path = relative(parent, child);
-  return Boolean(path) && !path.startsWith("..") && !isAbsolute(path);
-}
-
-export function findRunRetirementCandidates(
-  summary: RunSummary,
-): RunRetirementCandidate[] {
-  return summary.runs
-    .map((run) => {
-      const activeSubagents = Math.max(0, Math.floor(run.activeSubagents ?? 0));
-      const descendantSubagents = Math.max(
-        0,
-        Math.floor(run.descendantSubagents ?? 0),
-      );
-      const childRuns = run.stateDir
-        ? summary.runs.filter(
-            (child) =>
-              child.stateDir !== undefined &&
-              child.stateDir !== run.stateDir &&
-              isNestedStateDir(run.stateDir!, child.stateDir),
-          )
-        : [];
-      const runningChildRuns = childRuns.filter(
-        (child) => child.status === "running",
-      ).length;
-      return {
-        activeSubagents,
-        childRuns: childRuns.length,
-        descendantSubagents,
-        ready:
-          run.status === "running" &&
-          run.retireWhen === "children_terminal" &&
-          run.stateDir !== undefined &&
-          !run.terminalHandled &&
-          activeSubagents + descendantSubagents + runningChildRuns <= 0,
-        run,
-        terminalChildRuns: childRuns.filter((child) =>
-          TERMINAL.has(child.status),
-        ).length,
-      };
-    })
-    .filter((item) => item.ready)
-    .map((item) => ({
-      activeSubagents: item.activeSubagents,
-      childRuns: item.childRuns,
-      descendantSubagents: item.descendantSubagents,
-      run: item.run.run,
-      stateDir: item.run.stateDir!,
-      terminalChildRuns: item.terminalChildRuns,
-    }));
-}
-
-function formatRunRetirementNotice(run: string, action: RunRetirementExecution["action"], message = ""): string {
-  return formatYamlNotice({ run: run.startsWith("run:") ? run.slice(4) : run, retirement: action,
-    ...(action === "stop" ? { result: "request returned", reason: "child runs reached terminal state" }
-      : action === "cancel" ? { result: "cancellation reported", reason: "stop path failed" }
-        : { result: action === "skip" ? "skipped" : "failed", diagnostic: message }),
-    closure: "unconfirmed" });
-}
-
-export async function executeRunRetirements(
-  summary: RunSummary,
-  options: RunRetirementExecutorOptions,
-): Promise<RunRetirementExecution[]> {
-  const results: RunRetirementExecution[] = [];
-  for (const candidate of findRunRetirementCandidates(summary)) {
-    if (options.attempted?.has(candidate.stateDir)) {
-      results.push({
-        action: "skip",
-        run: candidate.run,
-        stateDir: candidate.stateDir,
-      });
-      continue;
-    }
-    options.attempted?.add(candidate.stateDir);
-    try {
-      await options.sendStop(candidate);
-      options.notify?.(
-        formatRunRetirementNotice(candidate.run, "stop"),
-        "info",
-      );
-      results.push({
-        action: "stop",
-        run: candidate.run,
-        stateDir: candidate.stateDir,
-      });
-      continue;
-    } catch (error) {
-      try {
-        const cancelResult = options.cancelRun(candidate);
-        const cancelled = Boolean(
-          (cancelResult as { cancelled?: unknown }).cancelled,
-        );
-        options.notify?.(
-          cancelled
-            ? formatRunRetirementNotice(candidate.run, "cancel")
-            : formatRunRetirementNotice(candidate.run, "skip", `${error instanceof Error ? error.message : String(error)}`),
-          cancelled ? "warning" : "error",
-        );
-        results.push({
-          action: cancelled ? "cancel" : "skip",
-          ...(cancelled
-            ? {}
-            : {
-                error: error instanceof Error ? error.message : String(error),
-              }),
-          run: candidate.run,
-          stateDir: candidate.stateDir,
-        });
-      } catch (cancelError) {
-        const message =
-          cancelError instanceof Error
-            ? cancelError.message
-            : String(cancelError);
-        options.notify?.(
-          formatRunRetirementNotice(candidate.run, "failed", `${message}`),
-          "error",
-        );
-        results.push({
-          action: "failed",
-          error: message,
-          run: candidate.run,
-          stateDir: candidate.stateDir,
-        });
-      }
-    }
-  }
-  return results;
-}
-
 function runObservationKey(
   run: Pick<RunObservation, "run" | "stateDir">,
 ): string {
   return run.stateDir ?? run.run;
 }
 
-export function detectRunTransitions(
+export function detectRunTransitions<S extends Pick<RunSummary, "runs">>(
   previous: Map<string, RunObservedStatus>,
-  summary: RunSummary,
+  summary: S,
 ): RunTransition[] {
   const transitions: RunTransition[] = [];
   for (const run of summary.runs) {
@@ -1121,7 +572,6 @@ export function detectRunTransitions(
         from: old ?? "running",
         run: run.run,
         ...(run.ownerId === undefined ? {} : { ownerId: run.ownerId }),
-        ...(run.deliveryParent ? { deliveryParent: run.deliveryParent } : {}),
         ...(run.stateDir ? { stateDir: run.stateDir } : {}),
         ...(run.artifacts ? { artifacts: run.artifacts } : {}),
         ...(run.launchCorrelation ? { launchCorrelation: run.launchCorrelation } : {}),
@@ -1141,147 +591,112 @@ export function detectRunTransitions(
   return transitions;
 }
 
-function normalizeTraceAttention(value: unknown): RunTraceAttention {
-  return value === "notify" || value === "followup" ? value : "log";
-}
-
-function normalizeTraceLevel(value: unknown): RunTraceLevel {
-  return value === "warning" || value === "error" ? value : "info";
-}
-
-function parseAttentionRecord(
-  raw: Record<string, unknown>,
-  run: RunObservation,
+function projectTraceAttention(
+  raw: RunsTrace.TraceEvent,
+  run: Pick<RunObservation, "run" | "stateDir" | "runInstanceId">,
   index: number,
 ): RunAttentionEvent | undefined {
   if (!run.stateDir) return undefined;
-  const event =
-    typeof raw.kind === "string" && raw.kind.trim()
-      ? raw.kind.trim()
-      : typeof raw.event === "string" && raw.event.trim()
-        ? raw.event.trim()
-        : "run.event";
-  const summary =
-    typeof raw.summary === "string" && raw.summary.trim()
-      ? raw.summary.trim()
-      : event;
-  const ts =
-    typeof raw.ts === "string" && raw.ts.trim()
-      ? raw.ts.trim()
-      : new Date(0).toISOString();
-  const id =
-    typeof raw.id === "string" && raw.id.trim()
-      ? raw.id.trim()
-      : `${run.run}:${index}`;
+  const request = raw.kind === RunsTrace.LAUNCH_REQUEST_EVENT_KIND
+    ? (raw.data as { request?: unknown } | undefined)?.request : undefined;
   return {
-    ...(raw.body !== undefined ? { body: raw.body } : {}),
+    ...(typeof request === "string" && request.isWellFormed() ? { body: request } : {}),
     ...(raw.data !== undefined ? { data: raw.data } : {}),
-    attention:
-      raw.attention === "notify" ||
-      raw.attention === "followup" ||
-      raw.attention === "steer"
-        ? raw.attention
-        : normalizeTraceAttention(raw.delivery),
-    id,
-    kind: event,
-    level: normalizeTraceLevel(raw.level),
-    ...(raw.metadata &&
-    typeof raw.metadata === "object" &&
-    !Array.isArray(raw.metadata)
-      ? { metadata: raw.metadata as Record<string, unknown> }
-      : {}),
+    attention: raw.attention ?? "log",
+    id: raw.id.trim() || `${run.run}:${index}`,
+    kind: raw.kind,
+    level: raw.level ?? "info",
     run: run.run,
     ...(run.runInstanceId ? { runInstanceId: run.runInstanceId } : {}),
     stateDir: run.stateDir,
-    summary,
-    ts,
+    summary: raw.summary?.trim() || raw.kind,
+    ts: raw.ts.trim(),
   };
 }
 
-function readTraceAttentionRecords(run: RunObservation): {
-  canonical: boolean; records: Record<string, unknown>[];
-} {
-  if (!run.stateDir) return { canonical: true, records: [] };
-  if (existsSync(join(run.stateDir, "trace.jsonl"))) return {
-    canonical: true,
-    records: RunsTrace.readRunTraceJournal(run.stateDir).events.map(
-      ({ event }) => event as unknown as Record<string, unknown>),
-  };
-  return { canonical: false, records: readJsonlFileResilient<Record<string, unknown>>(
-    join(run.stateDir, "outbox.jsonl")).records };
+/** Per-admitted-lifetime, bounded to the retained Trace suffix of the currently observed generations. */
+export function createDirectRunAttentionState() {
+  return { primed: false, primePending: new Set<string>(),
+    seen: new Map<string, { generation: string; ids: Set<string>; steerEligible: boolean }>() };
 }
 
-export function pruneRunObservationState(
-  previousStatuses: Map<string, RunObservedStatus>,
-  previousLineCounts: Map<string, number>,
-  summary: RunSummary,
-  terminalRuns: Iterable<string> = [],
-  seenEventIds: Map<string, Set<string>> = new Map(),
+type DirectAttentionVisitor = (event: RunAttentionEvent, unchanged: () => boolean) => void;
+
+/** Read canonical attention only. Steer remains eligible until durable admission, never consumed by the hint cache. */
+export function observeDirectRunAttention(
+  state: ReturnType<typeof createDirectRunAttentionState>, root: string, ownerId: string, isCurrent: () => boolean,
+  visit?: { ordinary?: DirectAttentionVisitor; steer?: DirectAttentionVisitor },
 ): void {
-  const activeRuns = new Set(summary.runs.map((run) => runObservationKey(run)));
-  const terminalRunSet = new Set(terminalRuns);
-  const activeLineKeys = new Set(summary.runs.map((run) => run.stateDir ?? run.run));
-  for (const run of terminalRunSet) previousStatuses.delete(run);
-  for (const run of previousStatuses.keys())
-    if (!activeRuns.has(run)) previousStatuses.delete(run);
-  for (const key of previousLineCounts.keys())
-    if (!activeLineKeys.has(key)) previousLineCounts.delete(key);
-  for (const key of seenEventIds.keys())
-    if (!activeLineKeys.has(key)) seenEventIds.delete(key);
-}
-
-export function detectRunAttentionEvents(
-  legacyLineCounts: Map<string, number>, summary: RunSummary,
-  seenEventIds: Map<string, Set<string>> = new Map(), prime = false,
-): RunAttentionEvent[] {
-  const events: RunAttentionEvent[] = [];
-  for (const run of summary.runs) {
-    const key = run.stateDir ?? run.run;
-    const read = readTraceAttentionRecords(run);
-    const retained = new Set<string>();
-    const seen = seenEventIds.get(key) ?? new Set<string>();
-    const presentedSteerIds = new Set(read.records.flatMap((record) => {
-      if (
-        record.kind !== "delivery.steer_presented" ||
-        !record.data ||
-        typeof record.data !== "object" ||
-        Array.isArray(record.data)
-      ) return [];
-      const eventId = (record.data as Record<string, unknown>).event_id;
-      return typeof eventId === "string" && eventId ? [eventId] : [];
-    }));
-    const start = read.canonical ? 0
-      : Math.min(legacyLineCounts.get(key) ?? 0, read.records.length);
-    for (const [index, record] of read.records.entries()) {
-      const event = parseAttentionRecord(record, run, index);
-      if (!event || !shouldNotifyRunAttentionEvent(event) ||
-          event.kind === "runtime.trace_compacted") continue;
-      retained.add(event.id);
-      if (isRunSteerAttentionEvent(event) && presentedSteerIds.has(event.id)) {
-        seen.add(event.id);
-        continue;
+  if ((!visit && state.primed) || !isCurrent()) return;
+  const discovery = discoverDirectRunSessionDirs(root, ownerId);
+  const current = () => isCurrent() && discovery.unchanged() && isCurrent();
+  if (!current()) return;
+  const active = new Set(discovery.issues.map(issue => issue.path));
+  const prime = !state.primed;
+  if (prime) {
+    for (const path of active) state.primePending.add(path);
+    for (const row of discovery.runs) if (row.direct_attention) state.primePending.add(row.state_dir);
+    state.primed = true;
+  }
+  for (const row of discovery.runs) {
+    if (!current()) return;
+    if (!row.direct_attention) continue;
+    const path = row.state_dir;
+    active.add(path);
+    const rowCurrent = () => current() && row.unchanged() && current();
+    if (!rowCurrent()) continue;
+    const previous = state.seen.get(path);
+    if (previous?.generation !== row.run_instance_id) {
+      if (previous) state.primePending.add(path);
+      state.seen.set(path, { generation: row.run_instance_id, ids: new Set(), steerEligible: previous === undefined });
+    }
+    const trace = RunsTrace.observeRunTraceJournal(path, rowCurrent);
+    if (trace.state === "unavailable") continue;
+    if (trace.state === "absent") {
+      if (rowCurrent()) state.primePending.delete(path);
+      continue;
+    }
+    const unchanged = trace.unchanged;
+    const run = { run: row.run, stateDir: path, runInstanceId: row.run_instance_id };
+    const events = trace.read.events.flatMap(({ event }, ordinal) => {
+      const item = projectTraceAttention(event, run, ordinal);
+      return item && shouldNotifyRunAttentionEvent(item) && item.kind !== "runtime.trace_compacted" ? [{ item, id: event.id }] : [];
+    });
+    const selectedState = state.seen.get(path);
+    if (visit?.steer && selectedState?.steerEligible && row.direct_attention === "normal") {
+      const idCounts = new Map<string, number>(), presented = new Set<string>();
+      for (const { event } of trace.read.events) {
+        idCounts.set(event.id, (idCounts.get(event.id) ?? 0) + 1);
+        if (event.kind !== "delivery.steer_presented" || !event.data || typeof event.data !== "object") continue;
+        const { event_id, run_instance_id, steer_id } = event.data as Record<string, unknown>;
+        if (typeof event_id === "string" && run_instance_id === row.run_instance_id && steer_id ===
+          getRunSteerDeliveryId({ stateDir: path, runInstanceId: row.run_instance_id, eventId: event_id })) presented.add(event_id);
       }
-      if (run.notificationPolicy === "silent") seen.add(event.id);
-      else if (prime) {
-        if (!isRunSteerAttentionEvent(event)) seen.add(event.id);
-      } else if (index >= start && !seen.has(event.id)) {
-        events.push(event); seen.add(event.id);
+      for (const { item, id } of events) {
+        if (!unchanged()) break;
+        if (isRunSteerAttentionEvent(item) && item.id === id && idCounts.get(id) === 1 && !presented.has(id)) visit.steer(item, unchanged);
       }
     }
-    seenEventIds.set(key, new Set([...retained].filter((id) => seen.has(id))));
-    if (read.canonical) legacyLineCounts.delete(key);
-    else legacyLineCounts.set(key, read.records.length);
+    if (!unchanged() || !selectedState) continue;
+    const ordinary = events.map(({ item }) => item).filter(item => !isRunSteerAttentionEvent(item));
+    const priorIds = state.seen.get(path)?.ids;
+    const ids = new Set(ordinary.filter(event => priorIds?.has(event.id)).map(event => event.id));
+    state.seen.set(path, { ...selectedState, ids });
+    const wasPending = state.primePending.delete(path);
+    const quiet = prime || wasPending || row.direct_attention === "silent";
+    for (const event of ordinary) {
+      if (ids.has(event.id)) continue;
+      if (!quiet && (!visit?.ordinary || state.seen.get(path)?.ids !== ids || !unchanged())) break;
+      ids.add(event.id); // Consume before entering a fallible or reentrant transient UI effect.
+      if (!quiet) visit?.ordinary?.(event, unchanged);
+    }
   }
-  return events;
+  if (!current()) return;
+  for (const path of state.seen.keys()) if (!active.has(path)) state.seen.delete(path);
+  for (const path of state.primePending) if (!active.has(path)) state.primePending.delete(path);
 }
 
-export function getRunAttentionNotificationType(
-  event: RunAttentionEvent,
-): RunTransitionNotificationType {
-  return event.level;
-}
-
-export function shouldNotifyRunAttentionEvent(event: RunAttentionEvent): boolean {
+function shouldNotifyRunAttentionEvent(event: RunAttentionEvent): boolean {
   if (event.kind === "command.done") return false;
   return event.attention === "notify" ||
     event.attention === "followup" ||
@@ -1290,43 +705,6 @@ export function shouldNotifyRunAttentionEvent(event: RunAttentionEvent): boolean
 
 export function isRunSteerAttentionEvent(event: RunAttentionEvent): boolean {
   return event.kind !== "command.done" && event.attention === "steer";
-}
-
-export function retryRunAttentionEvent(
-  state: RunUiObservationState,
-  event: Pick<RunAttentionEvent, "id" | "stateDir">,
-): void {
-  state.attentionEventIds.get(event.stateDir)?.delete(event.id);
-}
-
-export function shouldSendRunAttentionFollowUp(event: RunAttentionEvent): boolean {
-  return event.attention === "followup";
-}
-
-function commonDirectory(paths: string[]): string | undefined {
-  if (paths.length === 0) return undefined;
-  const split = (path: string): string[] =>
-    dirname(path).split("/").filter(Boolean);
-  const first = split(paths[0]);
-  let length = first.length;
-  for (const path of paths.slice(1)) {
-    const parts = split(path);
-    length = Math.min(length, parts.length);
-    for (let index = 0; index < length; index += 1) {
-      if (first[index] !== parts[index]) {
-        length = index;
-        break;
-      }
-    }
-  }
-  if (length === 0) return paths[0].startsWith("/") ? "/" : undefined;
-  return `${paths[0].startsWith("/") ? "/" : ""}${first.slice(0, length).join("/")}`;
-}
-
-function relativeName(base: string | undefined, path: string): string {
-  if (!base) return basename(path) || path;
-  const name = relative(base, path);
-  return name && !name.startsWith("..") ? name : basename(path) || path;
 }
 
 function getAttentionDataField(event: RunAttentionEvent, key: string): unknown {
@@ -1339,24 +717,32 @@ function getAttentionDataField(event: RunAttentionEvent, key: string): unknown {
 
 type AttentionPaths = { shown: number; omitted: number; total: number; paths?: string[] };
 type AttentionMetadata = {
-  run: string; checkpoint: string;
-  body?: "unavailable"; body_reason?: string; body_omission?: string; body_basis?: string; body_upstream?: string;
+  run: string; checkpoint: string; checkpoint_reason?: "malformed_selected_text";
   artifacts?: AttentionPaths; run_files?: AttentionPaths;
 };
 type AttentionCheckpoint = { metadata: AttentionMetadata; body?: string };
 
 /** Only selected shallow compiler fields enter YAML; the selected body stays opaque and unindented. */
 function renderAttention({ metadata, body }: AttentionCheckpoint): string {
-  const header = new Document(metadata).toString({ lineWidth: 0, defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN" }).slice(0, -1);
+  // Keys are fixed ASCII; the encoder emits selected strings in double quotes. Escape raw
+  // non-printables and YAML 1.1 line separators in the header only, before steer measures bytes.
+  const header = escapeQuotedYamlMetadata(new Document(metadata).toString({
+    lineWidth: 0, defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN",
+  }).slice(0, -1));
   return body === undefined ? header : `---\n${header}\n---\n${body}`;
 }
 
 /** Ordinary selection has no urgent-steer or compact-output byte/depth allowance. */
 export function formatRunAttentionMessage(event: RunAttentionEvent): string {
   const checkpoint = formatAXAttentionCheckpoint(event);
+  const { metadata } = checkpoint;
+  if (typeof metadata.checkpoint === "string" && !metadata.checkpoint.isWellFormed()) {
+    metadata.checkpoint = "[unavailable]";
+    metadata.checkpoint_reason = "malformed_selected_text";
+  }
   if (event.kind === "command.done") return renderAttention(checkpoint);
   for (const section of attentionPathSections(event)) {
-    checkpoint.metadata[section.key] = formatAXAttentionPaths(
+    metadata[section.key] = formatAXAttentionPaths(
       section.paths.slice(0, 8).filter(path => Buffer.from(path).toString("utf8") === path), section.paths.length);
   }
   return renderAttention(checkpoint);
@@ -1364,27 +750,7 @@ export function formatRunAttentionMessage(event: RunAttentionEvent): string {
 
 function formatAXAttentionCheckpoint(event: RunAttentionEvent): AttentionCheckpoint {
   const run = event.run.startsWith("run:") ? event.run.slice(4) : event.run;
-  const metadata: AttentionMetadata = { run, checkpoint: event.summary };
-  const checkpoint: AttentionCheckpoint = { metadata };
-  if (event.kind === "command.done" || event.body === undefined) return checkpoint;
-  const rendered = typeof event.body === "string" ? event.body : JSON.stringify(event.body);
-  if (!rendered.trim()) return checkpoint;
-  let end = Math.min(rendered.length, 500);
-  const last = rendered.charCodeAt(end - 1), next = rendered.charCodeAt(end);
-  if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
-  const preview = rendered.slice(0, end), clipped = end < rendered.length;
-  if (Buffer.from(preview).toString("utf8") !== preview) {
-    metadata.body = "unavailable";
-    metadata.body_reason = "malformed_legacy_preview";
-    metadata.body_omission = "[omitted: unknown]";
-  } else {
-    // Retain the old final body observation and structured-preview ellipsis placement, not its compiler fence.
-    checkpoint.body = typeof event.body === "string" ? preview + (clipped ? "…" : "") : preview + (clipped ? "\n…" : "");
-    if (clipped) metadata.body_omission = "[omitted: unknown]";
-  }
-  metadata.body_basis = "Legacy record; original completeness/privacy unproven.";
-  metadata.body_upstream = "[omitted: unknown]";
-  return checkpoint;
+  return { metadata: { run, checkpoint: event.summary }, ...(event.body === undefined ? {} : { body: event.body }) };
 }
 
 function attentionPathSections(event: RunAttentionEvent): Array<{ key: "artifacts" | "run_files"; paths: string[] }> {
@@ -1431,16 +797,7 @@ export function formatRunSteerMessage(event: RunAttentionEvent): string {
   return renderAttention({ ...checkpoint, metadata: selected });
 }
 
-export function getRunTransitionNotificationType(
-  transition: RunTransition,
-): RunTransitionNotificationType {
-  if (transition.to === "done" || transition.to === "cancelled") return "info";
-  if (transition.to === "killed" || transition.to === "exited")
-    return "warning";
-  return "error";
-}
-
-export function shouldNotifyRunTransition(transition: RunTransition): boolean {
+function shouldNotifyRunTransition(transition: RunTransition): boolean {
   if (transition.terminalHandled) return false;
   return (
     transition.to === "done" ||
@@ -1450,158 +807,52 @@ export function shouldNotifyRunTransition(transition: RunTransition): boolean {
   );
 }
 
-function deliveryGenerationIdentity(input: {
-  runInstanceId?: string;
-  stateDir?: string;
-}): string | undefined {
-  return input.stateDir && input.runInstanceId
-    ? `${input.stateDir}\0${input.runInstanceId}`
-    : undefined;
-}
-
-function deliveryTreePosition(
-  input: {
-    deliveryParent?: RunObservation["deliveryParent"];
-    runInstanceId?: string;
-    stateDir?: string;
-  },
-  runsByIdentity: Map<string, RunObservation>,
-): { depth: number; rootIdentity: string } | undefined {
-  const ownIdentity = deliveryGenerationIdentity(input);
-  if (!ownIdentity) return undefined;
-  let parent = input.deliveryParent;
-  let depth = 0;
-  let rootIdentity = ownIdentity;
-  const visited = new Set([ownIdentity]);
-  while (parent) {
-    const identity = `${parent.state_dir}\0${parent.run_instance_id}`;
-    if (visited.has(identity)) return undefined;
-    visited.add(identity);
-    const ancestor = runsByIdentity.get(identity);
-    if (!ancestor || ancestor.notificationPolicy === "silent") return undefined;
-    depth += 1;
-    rootIdentity = identity;
-    parent = ancestor.deliveryParent;
-  }
-  return { depth, rootIdentity };
-}
-
 /** Eligibility is metadata-only; ambient candidate checks must not read full primary bodies. */
-function readyRunCompletions(transitions: RunTransition[], deliveryRuns: RunObservation[]) {
-  const runsByIdentity = new Map(deliveryRuns.flatMap(run => {
-    const identity = deliveryGenerationIdentity(run);
-    return identity ? [[identity, run] as const] : [];
-  }));
-  const incompleteRoots = new Set(deliveryRuns.flatMap(run => {
-    if (TERMINAL.has(run.status)) return [];
-    const position = deliveryTreePosition(run, runsByIdentity);
-    return position ? [position.rootIdentity] : [];
-  }));
+function readyRunCompletions(transitions: RunTransition[]) {
   return transitions.flatMap(transition => {
     if (!shouldNotifyRunTransition(transition) || !transition.stateDir || !transition.runInstanceId ||
       !transition.terminalAt || Number.isNaN(Date.parse(transition.terminalAt))) return [];
-    const position = deliveryTreePosition(transition, runsByIdentity);
-    if (!position || incompleteRoots.has(position.rootIdentity)) return [];
-    return [{ transition: { ...transition, stateDir: transition.stateDir, runInstanceId: transition.runInstanceId,
-      terminalAt: transition.terminalAt }, depth: position.depth }];
+    return [{ ...transition, stateDir: transition.stateDir, runInstanceId: transition.runInstanceId,
+      terminalAt: transition.terminalAt }];
   });
 }
 
-export function hasRunCompletionBatchMembers(transitions: RunTransition[], deliveryRuns: RunObservation[] = []): boolean {
-  return readyRunCompletions(transitions, deliveryRuns).length > 0;
+export function hasRunCompletionBatchMembers(transitions: RunTransition[]): boolean {
+  return readyRunCompletions(transitions).length > 0;
 }
 
 /** Freeze primary/artifact source observations only for eligible members entering packet admission. */
-export function collectRunCompletionBatchMembers(
-  transitions: RunTransition[],
-  deliveryRuns: RunObservation[] = [],
-): RunCompletionBatchMember[] {
-  const admitted = readyRunCompletions(transitions, deliveryRuns).map(({ transition, depth }) => {
+export function collectRunCompletionBatchMembers(transitions: RunTransition[]): RunCompletionBatchMember[] {
+  const admitted = readyRunCompletions(transitions).map(transition => {
     const hasPrimary = transition.semanticResult?.hasPrimaryText === true;
-    const hasDiagnostics = transition.semanticResult?.hasResultDiagnostics === true;
-    const diagnosticReading = hasDiagnostics ? readRunResultDiagnosticOutcome(transition.stateDir, { run: transition.run,
-      run_instance_id: transition.runInstanceId, ...(transition.ownerId === undefined ? {} : { ownerId: transition.ownerId }) }, transition.to) : undefined;
-    const diagnostics = diagnosticReading?.state === "available" && diagnosticReading.terminal_status === transition.to && diagnosticReading.unchanged()
-      ? { ...diagnosticReading.binding, diagnostic_excerpt: diagnosticReading.excerpt } : diagnosticReading
-        ? { result_diagnostics: null, result_diagnostics_unavailable: diagnosticReading.state === "unavailable"
-          ? diagnosticReading.result_diagnostics_unavailable ?? diagnosticReading.reason : diagnosticReading.terminal_status !== transition.to ? "outcome_mismatch" : "observation_changed" } : undefined;
-    const reading = hasPrimary ? readRunCompletionTextSource(transition.stateDir, { run: transition.run,
+    const reading = hasPrimary ? readRunCompletionOutput(transition.stateDir, { run: transition.run,
       run_instance_id: transition.runInstanceId, ...(transition.ownerId === undefined ? {} : { ownerId: transition.ownerId }) }) : undefined;
     const primary: Readonly<RunPrimaryTextBinding> | undefined = !reading ? undefined
-      : reading.state === "available" && reading.result_acceptance === "natural" && transition.to === "done" && reading.unchanged()
-        ? Object.freeze({ output: reading.original_output ?? reading.output })
+      : reading.state === "available" && (transition.to === "done" || transition.to === "failed") && reading.unchanged()
+        ? Object.freeze({ output: reading.original_output })
         : Object.freeze({ output: null, output_unavailable: reading.state === "unavailable"
-          ? reading.output_unavailable ?? reading.reason : reading.result_acceptance !== "natural" ? "nonterminal_capture" : "observation_changed" });
-    // Existing unsupported session/composition/failure displays stay diagnostics, never substitute for a lost source.
-    const legacyDisplay = !hasPrimary || (reading?.state === "unavailable" && reading.reason === "output_unavailable" &&
-      ["not_selected", "selection_not_supported", "primary_not_selected_for_failure"].includes(reading.output_unavailable ?? ""));
-    const body = !hasDiagnostics && legacyDisplay ? transition.semanticResult?.body ??
-      (hasPrimary && transition.to === "done" ? semanticBodyFromStdout(transition.stateDir) : undefined) : undefined;
-    const hasInventory = transition.semanticResult?.hasArtifactInventory === true;
-    const inventoryReading = hasInventory ? readRunResultArtifactInventory(transition.stateDir, { run: transition.run,
-      run_instance_id: transition.runInstanceId, ...(transition.ownerId === undefined ? {} : { ownerId: transition.ownerId }) }) : undefined;
-    const inventory = inventoryReading?.state === "available" && inventoryReading.terminal_status === transition.to && inventoryReading.unchanged() ? inventoryReading.binding : inventoryReading
-      ? { artifact_inventory: null, artifact_inventory_unavailable: inventoryReading.state === "unavailable"
-        ? inventoryReading.artifact_inventory_unavailable ?? inventoryReading.reason : inventoryReading.terminal_status !== transition.to ? "outcome_mismatch" : "observation_changed" } : undefined;
-    const artifactEntries = hasInventory ? [] : Object.entries(transition.artifacts ?? {})
-      .filter((entry): entry is [string, string] => typeof entry[1] === "string" && Boolean(entry[1])).slice(0, 4);
+          ? reading.output_unavailable ?? reading.reason : "observation_changed" });
+    // Without a recorded output binding only the runner's own error text is shown, never an unverified stream.
+    const body = hasPrimary ? undefined : transition.semanticResult?.body;
+    const declared = Object.entries(transition.artifacts ?? {})
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string" && Boolean(entry[1]));
+    const artifactEntries = declared.slice(0, Limits.RUN_COMPLETION_MEMBER_MAX_ARTIFACTS);
     const rawSummary = transition.semanticResult?.summary.trim() || `Run ${transition.to}.`;
     return {
       ...(artifactEntries.length > 0 ? { artifacts: Object.fromEntries(artifactEntries) } : {}),
+      ...(declared.length > artifactEntries.length ? { artifacts_omitted: declared.length - artifactEntries.length } : {}),
       ...(primary ? { primary_text: primary } : {}),
       ...(primary?.output && reading?.state === "available" ? { completion_text: Object.freeze({ text: reading.output.preview,
         shown_bytes: reading.output.shown_bytes }) } : {}),
-      ...inventory,
-      ...diagnostics,
+      ...(transition.to !== "done" && transition.semanticResult?.exitCode !== undefined ? { exit_code: transition.semanticResult.exitCode } : {}),
       ...(body?.trim() ? { output: body.trim().length > 4_000 ? `${body.trim().slice(0, 3_999)}…` : body.trim() } : {}),
-      ...(transition.deliveryParent ? { parent_run: transition.deliveryParent.run,
-        parent_run_instance_id: transition.deliveryParent.run_instance_id, parent_state_dir: transition.deliveryParent.state_dir } : {}),
       run: transition.run, run_instance_id: transition.runInstanceId, state_dir: transition.stateDir,
       status: transition.to as RunCompletionBatchMember["status"],
       summary: rawSummary.length > 1_000 ? `${rawSummary.slice(0, 999)}…` : rawSummary,
-      terminal_at: transition.terminalAt, tree_depth: depth,
+      terminal_at: transition.terminalAt,
     };
   });
-  return admitted.sort((left, right) => left.tree_depth - right.tree_depth ||
+  return admitted.sort((left, right) =>
     left.terminal_at.localeCompare(right.terminal_at) || left.run.localeCompare(right.run) ||
-    left.run_instance_id.localeCompare(right.run_instance_id) || left.state_dir.localeCompare(right.state_dir)
-  ).map(({ tree_depth: _depth, ...member }) => member);
-}
-
-const TERMINAL_FOLLOW_UP_ARTIFACT_LIMIT = 4;
-const TERMINAL_FOLLOW_UP_IDENTIFIER_CHARS = 120;
-const TERMINAL_FOLLOW_UP_PATH_CHARS = 320;
-
-function compactTerminalText(value: string, limit: number): string {
-  const compact = value.replaceAll(/\s+/g, " ").trim();
-  return compact.length > limit ? `${compact.slice(0, limit - 1)}…` : compact;
-}
-
-function formatTerminalPath(path: string): string {
-  return `\`${compactTerminalText(path, TERMINAL_FOLLOW_UP_PATH_CHARS)}\``;
-}
-
-function formatTerminalResultLocations(transition: RunTransition): string {
-  const artifactPaths = [...new Set(
-    Object.values(transition.artifacts ?? {}).filter(
-      (path): path is string => typeof path === "string" && path.length > 0,
-    ),
-  )];
-  if (artifactPaths.length === 0)
-    return transition.stateDir ? `\nBase: ${formatTerminalPath(transition.stateDir)}` : "";
-  const base = commonDirectory(artifactPaths);
-  const artifactPreview = artifactPaths
-    .slice(0, TERMINAL_FOLLOW_UP_ARTIFACT_LIMIT)
-    .map((path) => formatTerminalPath(base ? relativeName(base, path) : path));
-  const omitted = artifactPaths.length - artifactPreview.length;
-  const artifacts = `${artifactPreview.join(", ")}${omitted > 0 ? ` (+${omitted} more)` : ""}`;
-  return `${base ? `\nBase: ${formatTerminalPath(base)}` : ""}\nArtifacts: ${artifacts}`;
-}
-
-export function formatRunTransitionMessage(transition: RunTransition): string {
-  const run = compactTerminalText(
-    transition.run,
-    TERMINAL_FOLLOW_UP_IDENTIFIER_CHARS,
-  );
-  return `Run: \`${run}\`\nStatus: \`${transition.to}\`${formatTerminalResultLocations(transition)}`;
+    left.run_instance_id.localeCompare(right.run_instance_id) || left.state_dir.localeCompare(right.state_dir));
 }

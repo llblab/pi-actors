@@ -19,9 +19,6 @@ export function normalizeIdentifier(value, prefix) {
 export function normalizeToolName(value) {
     return normalizeIdentifier(value, "tool");
 }
-export function normalizeArgName(value) {
-    return normalizeIdentifier(value, "arg");
-}
 export function sanitizeFilePart(value) {
     return normalizeIdentifier(value, "tool") || "tool";
 }

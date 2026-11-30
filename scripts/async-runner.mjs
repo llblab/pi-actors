@@ -10,10 +10,13 @@
 
 import {
   appendFileSync,
+  writeFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
+  rmSync,
   statSync,
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
@@ -35,6 +38,7 @@ async function importRuntimeModule(name) {
 const {
   appendRecipeContextToPiArgs,
   attachPiSessionDir,
+  inheritPiModelArgs,
   materializePiPrintPromptArg,
   piPrintResponseMode,
 } = await importRuntimeModule("recipes-context");
@@ -46,7 +50,7 @@ const { applyOutputAcceptancePolicy, executeRegisteredTool } =
 const { writeJsonAtomic } = await importRuntimeModule("file-state");
 const { appendRunTraceEvent } = await importRuntimeModule("runs-trace");
 const { admitRunResultProducer, publishRunResult, withRunProducerEvidence, withRunWorkAdmission } = await importRuntimeModule("runs-results");
-const { createRunPrimaryTextPublisher, prepareRunArtifactInventoryPublication, createRunResultDiagnosticsPublisher } = await importRuntimeModule("runs-context-exports");
+const { describeRunOutput } = await importRuntimeModule("runs-outcomes");
 
 function quoteCommandDetailPart(value) {
   if (value === "") return "''";
@@ -62,8 +66,6 @@ function captureDetails(result) {
   return {
     ...(typeof result.stdoutBytes === "number" ? { stdout_bytes: result.stdoutBytes } : {}),
     ...(typeof result.stderrBytes === "number" ? { stderr_bytes: result.stderrBytes } : {}),
-    ...(result.stdoutFile ? { stdout_file: result.stdoutFile } : {}),
-    ...(result.stderrFile ? { stderr_file: result.stderrFile } : {}),
     ...(result.stdoutTruncated ? { stdout_truncated: true } : {}),
     ...(result.stderrTruncated ? { stderr_truncated: true } : {}),
   };
@@ -75,21 +77,25 @@ function summarizeCommandDetail(commandDetail) {
     : commandDetail;
 }
 
+/** The Run already holds this failure; printing it again would change its published error file. */
+let failurePublished = false;
+
 export async function runAsyncRunner(stateDir = process.argv[2]) {
   if (!stateDir) throw new Error("missing state dir");
   const { meta, producer } = admitRunResultProducer(stateDir);
-  const primaryText = createRunPrimaryTextPublisher(stateDir, producer);
-  const resultDiagnostics = createRunResultDiagnosticsPublisher(stateDir, producer);
-  const artifactInventory = prepareRunArtifactInventoryPublication(stateDir, producer);
-  if (artifactInventory.readFailure() !== undefined) console.error("Run artifact inventory publication unavailable; workload policy is unchanged.");
-  let primarySelectionFailed = false; let terminalPublicationStarted = false;
+  let terminalPublicationStarted = false;
+  let finalStdoutAdmissionPending = false;
+  // The command whose capture is the Run's whole output, and the executor's composed final answer otherwise.
+  const commandResults = new WeakMap();
+  let primaryCommand;
+  let finalResponse;
+  // Pi's JSON, RPC and interactive streams are not an answer to show.
   let unsupportedResponseFormat = false;
-  const progressPath = join(stateDir, "progress.json");
   const resultPath = join(stateDir, "result.json");
   const tracePath = join(stateDir, "trace.jsonl");
-  const stdoutPath = join(stateDir, "stdout.log");
-  const stderrPath = join(stateDir, "stderr.log");
-  const executionPath = join(stateDir, "execution.json");
+  const stdoutPath = join(stateDir, "stdout.txt");
+  const stderrPath = join(stateDir, "stderr.txt");
+  const executionPath = join(stateDir, "steps.json");
   function event(kind, data = {}) {
     appendRunTraceEvent(stateDir, { kind, data });
   }
@@ -102,23 +108,63 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       ...(level === "error" ? { level: "error" } : {}),
     });
   }
-  function progress(phase, extra = {}) {
-    writeJsonAtomic(progressPath, {
-      ...(meta.model_policy ? { model_policy: meta.model_policy } : {}),
-      phase,
-      updatedAt: new Date().toISOString(),
-      ...extra,
-    });
-  }
   let activeSubagents = 0;
   let completedSubagents = 0;
-  let promptCounter = 0;
   let captureCounter = 0;
   const subagentFailures = [];
   const evidenceRecords = [];
   const stageOccurrences = new Map();
   let reportEvidence;
-  function writeExecutionManifest(status) {
+  /** Move one finished command's last captures to the Run's own files, so each stream exists once. */
+  function publishCommandStreams(commandId) {
+    const record = evidenceRecords.find(item => item.id === commandId);
+    const attempt = record?.attempts?.at(-1);
+    for (const [stream, target] of [["stdout", stdoutPath], ["stderr", stderrPath]]) {
+      const captured = attempt?.[stream];
+      if (!captured?.path || captured.complete === false) continue;
+      const source = join(stateDir, captured.path);
+      if (!existsSync(source) || source === target) continue;
+      const size = statSync(source).size;
+      if (stream === "stderr") {
+        // The error file may already hold runner diagnostics; keep both.
+        if (size > 0) appendFileSync(target, readFileSync(source));
+        rmSync(source);
+      } else {
+        if (existsSync(target)) continue;
+        renameSync(source, target);
+      }
+      if (size > 0) captured.path = stream === "stdout" ? "stdout.txt" : "stderr.txt";
+      else delete captured.path;
+    }
+  }
+  /** The last finished command whose whole capture is exactly this text, such as a sequence's final step. */
+  function commandPrinting(text) {
+    const expected = Buffer.from(text);
+    return expected.length === 0 ? undefined : evidenceRecords.findLast(record => {
+      const captured = record.attempts?.at(-1)?.stdout;
+      if (record.status !== "done" || !captured?.path || captured.complete === false || captured.bytes !== expected.length) return false;
+      const source = join(stateDir, captured.path);
+      return existsSync(source) && readFileSync(source).equals(expected);
+    })?.id;
+  }
+  /** An empty stream is not a file worth opening: remove it and its reference. */
+  function dropEmptyStreams() {
+    for (const record of evidenceRecords) {
+      for (const attempt of record.attempts ?? []) {
+        for (const stream of [attempt.stdout, attempt.stderr]) {
+          if (!stream?.path || stream.complete === false || stream.bytes !== 0) continue;
+          rmSync(join(stateDir, stream.path), { force: true });
+          delete stream.path;
+        }
+      }
+    }
+    for (const path of [stdoutPath, stderrPath]) {
+      // Windows refuses to remove the error file while the runner still holds it open.
+      try { if (statSync(path).size === 0) rmSync(path); } catch { /* absent or still open */ }
+    }
+  }
+  /** One record of the Run's steps and progress; terminal publication supplies its own counts. */
+  function writeExecutionManifest(status, totals = { completed: completedSubagents, failures: subagentFailures }) {
     writeJsonAtomic(executionPath, {
       version: 1,
       run: meta.run,
@@ -126,6 +172,9 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       status,
       ...(meta.model_policy ? { model_policy: meta.model_policy } : {}),
       active_subagents: activeSubagents,
+      completed: totals.completed,
+      failures: totals.failures,
+      ...(totals.failureReason ? { failure_reason: totals.failureReason } : {}),
       commands: [...evidenceRecords].sort((left, right) =>
         left.id.localeCompare(right.id)
       ),
@@ -278,10 +327,10 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       .filter((record) =>
         ["reviewer", "verifier", "merger", "judge"].includes(record.stage)
       )
-      .map((record) => `execution.json#${record.id}`);
+      .map((record) => `steps.json#${record.id}`);
     if (required.length === 0) return undefined;
     const cited = [...new Set(
-      text.match(/execution\.json#command-\d{3}/g) || [],
+      text.match(/steps\.json#command-\d{3}/g) || [],
     )].sort();
     const missing = required.filter((reference) => !cited.includes(reference));
     const claimsComplete = /\bStatus\b[\s:*#_-]{0,40}\bcomplete\b/i.test(text);
@@ -293,19 +342,9 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       complete_allowed: missing.length === 0,
     };
   }
-  function progressRunning(status = "running") {
-    if (status === "done" || status === "failed") return;
-    progress(status, {
-      activeSubagents,
-      completed: completedSubagents,
-      failures: subagentFailures,
-    });
-  }
+  /** Called once for the command being admitted, so the prompt shares that step's number. */
   function promptFilePath() {
-    promptCounter += 1;
-    const dir = join(stateDir, "prompts");
-    mkdirSync(dir, { recursive: true });
-    return join(dir, `command-${String(promptCounter).padStart(3, "0")}.md`);
+    return join(stateDir, `step-${captureCounter}.prompt.md`);
   }
   function readPromptText(promptFile) {
     if (!promptFile) return undefined;
@@ -317,13 +356,13 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
   }
   async function observedExec(command, args, options) {
     const {
-      captureDir, commandDetail, commandId, evidenceIndex, execArgs, materialized, occurrence, session, stage, startedEvidence,
+      captureName, commandDetail, commandId, evidenceIndex, execArgs, materialized, occurrence, session, stage, startedEvidence,
     } = withRunWorkAdmission(stateDir, producer, () => {
       captureCounter += 1;
       const commandId = `command-${String(captureCounter).padStart(3, "0")}`;
       const contextArgs = appendRecipeContextToPiArgs(
         command,
-        args,
+        inheritPiModelArgs(command, args, meta.values),
         meta.recipe_context_records,
         options?.actorRecipeContext,
       );
@@ -353,7 +392,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
           .filter((record) =>
             ["reviewer", "verifier", "merger", "judge"].includes(record.stage)
           )
-          .map((record) => `ACTOR_EVIDENCE_REF: execution.json#${record.id}`);
+          .map((record) => `ACTOR_EVIDENCE_REF: steps.json#${record.id}`);
         if (references.length > 0) {
           appendFileSync(
             materialized.promptFile,
@@ -376,32 +415,26 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       evidenceRecords.push(startedEvidence);
       writeExecutionManifest("running");
       event("command.start", {
-        activeSubagents,
         command_id: commandId,
         command: commandDetail,
-        ...(materialized.promptFile ? { prompt_file: materialized.promptFile } : {}),
-        ...(materialized.promptBytes ? { prompt_bytes: materialized.promptBytes } : {}),
-        ...(session.sessionDir ? { session_dir: relative(stateDir, session.sessionDir).replaceAll("\\", "/") } : {}),
       });
-      progressRunning();
-      const captureDir = join(stateDir, "captures", commandId);
-      return { captureDir, commandDetail, commandId, evidenceIndex, execArgs, materialized, occurrence, session, stage, startedEvidence };
+      const captureName = `step-${captureCounter}`;
+      return { captureName, commandDetail, commandId, evidenceIndex, execArgs, materialized, occurrence, session, stage, startedEvidence };
     });
-    const attempts = []; const primaryAttempts = [];
+    const attempts = [];
     let completed = false;
     let completedObservation;
     try {
       const rawResult = await execCommandTemplate(command, execArgs, {
         ...options,
-        captureDir,
+        captureDir: stateDir,
+        captureName,
         admitSpawn: (start) => withRunWorkAdmission(stateDir, producer, start),
         onAttemptComplete: (receipt) => {
-          primaryAttempts.push(receipt);
           attempts.push(commandAttemptEvidence(receipt));
           withRunProducerEvidence(stateDir, producer, ({ status }) => {
             evidenceRecords[evidenceIndex] = { ...startedEvidence, attempts: [...attempts] };
             writeExecutionManifest(status);
-            progressRunning(status);
           });
         },
       });
@@ -411,7 +444,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       );
       result = {
         ...result,
-        evidenceRef: `execution.json#${commandId}`,
+        evidenceRef: `steps.json#${commandId}`,
       };
       const preflightDiagnostic = result.code !== 0
         ? buildReviewPreflightDiagnostic({
@@ -448,12 +481,11 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       });
       completedSubagents += 1;
       if (result.code !== 0) {
+        // The command's own record holds its text, streams and prompt.
         subagentFailures.push({
+          command_id: commandId,
           code: result.code,
-          command: commandDetail,
           killed: result.killed,
-          ...captureDetails(result),
-          ...(materialized.promptFile ? { prompt_file: materialized.promptFile } : {}),
           ...(preflightDiagnostic ? { preflight: preflightDiagnostic } : {}),
         });
       }
@@ -461,20 +493,10 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
         "command.done",
         `Command ${summarizeCommandDetail(commandDetail)} completed with code ${result.code}`,
         {
-          activeSubagents,
-          ...(meta.artifacts ? artifactInventory.snapshot() : {}),
-          run_files: [stdoutPath, stderrPath, resultPath, tracePath, executionPath],
           command_id: commandId,
           code: result.code,
-          command: commandDetail,
           killed: result.killed,
           ...captureDetails(result),
-          ...(materialized.promptFile ? { prompt_file: materialized.promptFile } : {}),
-          ...(materialized.promptBytes ? { prompt_bytes: materialized.promptBytes } : {}),
-          ...(session.sessionDir ? { session_dir: relative(stateDir, session.sessionDir).replaceAll("\\", "/") } : {}),
-          ...(commandSessionFiles(session.sessionDir).length > 0
-            ? { session_files: commandSessionFiles(session.sessionDir) }
-            : {}),
           ...(preflightDiagnostic ? { preflight: preflightDiagnostic } : {}),
         },
         "log",
@@ -482,7 +504,8 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       );
       const responseMode = piPrintResponseMode(command, execArgs);
       if (responseMode === "unsupported") unsupportedResponseFormat = true;
-      primaryText.observe(result, { commandId, attempts: primaryAttempts, session: Boolean(session.sessionDir) || responseMode !== undefined });
+      // A Pi session command's answer is its final response, not its raw stream.
+      if (!session.sessionDir && responseMode === undefined) commandResults.set(result, commandId);
       completed = true;
       return result;
     } catch (error) {
@@ -503,7 +526,6 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
         withRunProducerEvidence(stateDir, producer, ({ status }) => {
           writeExecutionManifest(status);
           if (completed) completedObservation();
-          progressRunning(status);
         });
       } catch (error) {
         if (completed) throw error;
@@ -515,7 +537,6 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
   try {
     withRunWorkAdmission(stateDir, producer, () => {
       event("run.runner.start", { pid: process.pid });
-      progressRunning();
     });
     const result = await executeRegisteredTool(
       {
@@ -529,15 +550,19 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       observedExec,
       meta.cwd,
       undefined,
-      { onPrimaryCommandSelected: selected => {
-        try { primaryText.select(selected); } catch (error) { primarySelectionFailed = true; throw error; }
-      }, onFinalResponseSelected: (text, upstreamTruncated) => {
-        if (unsupportedResponseFormat) return;
-        try { primaryText.selectResponse(text, upstreamTruncated); } catch (error) { primarySelectionFailed = true; throw error; }
-      } },
+      { onPrimaryCommandSelected: selected => { primaryCommand = commandResults.get(selected); },
+        onFinalResponseSelected: (text, upstreamTruncated) => { finalResponse = { text, upstreamTruncated }; } },
     );
     const text = result.content?.[0]?.text || "";
-    appendFileSync(stdoutPath, text);
+    finalStdoutAdmissionPending = true;
+    withRunProducerEvidence(stateDir, producer, () => {
+      // Only a refusal before entering the write bypasses the legacy I/O failure path.
+      finalStdoutAdmissionPending = false;
+      // One copy: a command whose capture is the whole output becomes the Run's files; otherwise the final text is written.
+      const source = primaryCommand ?? (finalResponse && !finalResponse.upstreamTruncated ? commandPrinting(finalResponse.text) : undefined);
+      if (source) publishCommandStreams(source);
+      if (!existsSync(stdoutPath)) writeFileSync(stdoutPath, finalResponse?.text ?? text, { flag: "wx" });
+    });
     reportEvidence = auditReviewReport(text);
     if (
       reportEvidence?.claims_complete &&
@@ -557,16 +582,15 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       code: result.details.code,
       command: result.details.command,
       killed: result.details.killed,
-      ...(meta.model_policy ? { model_policy: meta.model_policy } : {}),
       truncated: result.details.truncated,
     }, {
-      primaryText: primaryText.snapshot,
-      artifactInventory: artifactInventory.snapshot,
-      resultDiagnostics: resultDiagnostics.publish,
+      primaryText: () => unsupportedResponseFormat ? { output: null, output_unavailable: "response_format_unsupported" }
+        : describeRunOutput(stdoutPath, producer.runInstanceId, primaryCommand || !finalResponse
+          ? undefined : { upstream_truncated: finalResponse.upstreamTruncated }),
       trace: { kind: "run.done", data: { code: result.details.code } },
-      prepare: ({ stopping }) => {
-        writeExecutionManifest(stopping ? "stopping" : "done");
-        progress(stopping ? "stopping" : "done", {
+      prepare: () => {
+        dropEmptyStreams();
+        writeExecutionManifest("done", {
           completed: 1,
           failures: result.details.nonCriticalFailures || [],
         });
@@ -574,29 +598,35 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
     });
   } catch (error) {
     // Authority refusal and failed terminal publication must not become an invented workload code or implicit retry.
-    if (primarySelectionFailed || terminalPublicationStarted) throw error;
-    const message = error instanceof Error ? error.message : String(error);
+    if (terminalPublicationStarted || finalStdoutAdmissionPending) throw error;
     const details = error && typeof error === "object" ? error.details : undefined;
+    const code = typeof details?.code === "number" ? details.code : 1;
+    const failed = evidenceRecords.findLast(record => record.status !== "done" || record.effective_exit_code > 0 || record.exit_code > 0);
+    // A command that simply failed after printing explains itself in its own files; do not copy them into the record.
+    const attempt = failed?.attempts?.at(-1);
+    const selfExplained = details?.failureReason === "command_failed" &&
+      Boolean(attempt?.stdout?.bytes || attempt?.stderr?.bytes);
+    const message = selfExplained ? `Command exited with code ${code}.` : error instanceof Error ? error.message : String(error);
     publishRunResult(stateDir, producer, {
-      code: typeof details?.code === "number" ? details.code : 1,
+      code,
       error: message,
       killed: Boolean(details?.killed),
-      ...(Array.isArray(details?.branches) ? { branches: details.branches } : {}),
+      ...(Array.isArray(details?.branches) && details.branches.length > 0 ? { branches: details.branches } : {}),
       ...(details?.failureReason ? { failure_reason: details.failureReason } : {}),
-      ...(meta.model_policy ? { model_policy: meta.model_policy } : {}),
       ...(details?.softQuorum ? { soft_quorum: details.softQuorum } : {}),
     }, {
-      primaryText: () => ({ output: null, output_unavailable: "primary_not_selected_for_failure" }),
-      artifactInventory: artifactInventory.snapshot,
-      resultDiagnostics: resultDiagnostics.publish,
+      // A failed Run answers with its errors; without any, with whatever it printed.
+      primaryText: () => describeRunOutput(existsSync(stderrPath) ? stderrPath : stdoutPath, producer.runInstanceId),
       trace: {
         kind: "run.failed",
         data: { error: message, ...(details?.failureReason ? { failure_reason: details.failureReason } : {}) },
       },
-      prepare: ({ stopping }) => {
-        appendFileSync(stderrPath, `${message}\n`);
-        writeExecutionManifest(stopping ? "stopping" : "failed");
-        progress(stopping ? "stopping" : "failed", {
+      prepare: () => {
+        if (failed) publishCommandStreams(failed.id);
+        // The runner adds its reason only when the failing command's own output does not carry it.
+        if (!selfExplained) appendFileSync(stderrPath, `${message}\n`);
+        dropEmptyStreams();
+        writeExecutionManifest("failed", {
           completed: 0,
           failures: Array.isArray(details?.branches) && details.branches.length > 0
             ? details.branches
@@ -607,6 +637,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
         });
       },
     });
+    failurePublished = true;
     throw error;
   }
 }
@@ -614,6 +645,6 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
 try {
   await runAsyncRunner(process.argv[2]);
 } catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
+  if (!failurePublished) console.error(error instanceof Error ? error.message : String(error));
   process.exit(1);
 }

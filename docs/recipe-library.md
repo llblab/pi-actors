@@ -8,15 +8,15 @@ Active Skills provide maintained execution graphs and service definitions. Skill
 
 - `project-work/repo-health` — repository status, recent history, docs surface, trusted validation, and bounded report content.
 - `project-work/docs-maintenance` — documentation consistency evidence and a maintenance plan; it does not edit documentation.
-- `project-work/release-readiness` — multi-lens readiness verdict and blockers; it does not publish.
+- `project-work/release-readiness` — gathers evidence for a release version, runs the selected validation command and reviews the results. It does not publish.
 - `project-work/release-summary` — evidence-only release summary and PR-body draft with no external release side effect.
-- `project-work/run-ops` — read-only report over existing Run state; it does not send Control.
+- `project-work/run-ops` — read-only report over existing Run state; it does not send Control. Use `actors_inspect` for the current session's Runs.
 - `swarm/development-tasking` — bounded task-card and scope-critique pipeline.
 
 ### Review and synthesis
 
 - `swarm/quorum-review` — parallel reviewers with quorum-oriented synthesis.
-- `swarm/review-readiness` — review plus readiness stages.
+- `swarm/review-readiness` — independent lenses review a scoped ship claim without the release evidence and validation prelude.
 - `swarm/research-synthesis` — evidence map, contradiction analysis, and risk-first research synthesis.
 - `swarm/lens-review` — different independent risk lenses for breadth.
 - `swarm/architect` — competing architecture directions and one validated smallest next slice.
@@ -24,20 +24,14 @@ Active Skills provide maintained execution graphs and service definitions. Skill
 
 Callers should own model, thinking, concurrency, quorum, and mission policy. Review pipelines preflight provider/model availability before expensive fanout.
 
-### Artifacts
+### Files
 
-- `artifacts/report` — prepare normalized report content without committing a filesystem write.
-- `artifacts/write` — prepare and deterministically write one artifact with explicit create/overwrite/append policy.
-- `artifacts/bundle` — optional validation, artifact write, manifest generation, and manifest write.
-- `artifacts/file-write` — deterministic create/overwrite/append helper.
-- `artifacts/manifest` — artifact manifest generation.
-
-Artifact pipelines terminate in files/manifests and result evidence; they do not fabricate communication events.
+- `actors/file-write` — writes the previous step's output to a caller-chosen path in `create`, `overwrite` or `append` mode. Every Run already keeps its output, so use it only for a file that must live elsewhere.
 
 ### Music playback and controlled services
 
-- `music-player/playback` — singleton playback service that resolves files, directories, URLs, explicit lists, and playlist files into one persistent queue; it exposes declared playback Controls including arbitrary absolute `volume` percentages, generation-fenced endpoint readiness, structured status, a player-owned continuity checkpoint, and playback Trace. Player selection is `player:enum(auto,mpv,afplay,ffplay,cvlc,play,wmp)=auto`. The single `skills/music-player/scripts/playback.mjs` executable also supports standalone foreground `serve` and `control <state-dir> <action> [percent]`; control observes the existing owner, using canonical Control records for Actors and generation-fenced RPC for standalone playback. The maintained Generative App uses that same control entrypoint for Actor-owned playback.
-- `actors/resource-locker` — optional queue/lease-lock service with explicit owner/resource input, lock Trace, and a 512-record/1 MiB atomically retained journal.
+- `music-player/playback` — singleton playback service that resolves files, directories, URLs, explicit lists, and playlist files into one persistent queue; it exposes declared playback Controls including arbitrary absolute `volume` percentages, a generation-bound record of listener open, structured status, a player-owned continuity checkpoint, and playback Trace. Player selection is `player:enum(auto,mpv,afplay,ffplay,cvlc,play,wmp)=auto`. The single `skills/music-player/scripts/playback.mjs` executable also supports standalone foreground `serve` and `control <state-dir> <action> [percent]`; control observes the existing owner, using canonical Control records for Actors and generation-fenced RPC for standalone playback. The maintained Generative App uses that same control entrypoint for Actor-owned playback.
+- `actors/resource-locker` — optional queue/lease-lock service with explicit owner/resource input, lock Trace, and a 512-record/1 MiB atomically retained journal. `actors/resource-locker-snapshot` reads the explicit `locker_dir` without creating or updating it; it omits expired leases from the view without performing service cleanup.
 
 These Recipes declare actor-local Control. Ordinary one-shot Recipes omit it. Helper-backed Skill Recipes self-locate through runtime-owned `{skill_dir}`; callers do not pass package installation roots.
 
@@ -54,7 +48,7 @@ Recipes bundled under a Pi-active Skill are selected as `<skill-name>/<recipe-st
 Utilities wrap deterministic local capabilities such as:
 
 - package and skill summaries;
-- artifact writes/manifests;
+- writes to caller-selected paths;
 - validation commands;
 - Run operations snapshots;
 - Recipe validation.
@@ -72,7 +66,7 @@ Use utilities as imported cells or registered tools where their contract fits.
 
 ## Installation Safety
 
-Do not bulk-copy bundled Recipes into the user Recipe root. Internal `recipe-memory/draft-review` and `recipe-memory/tool-review` components support fenced automatic review and must not become user-installed callable tools. Register or wrap only the specific public capability you intend to use.
+Do not bulk-copy bundled Recipes into the user Recipe root. Register or wrap only the specific public capability you intend to use.
 
 ## Validation
 

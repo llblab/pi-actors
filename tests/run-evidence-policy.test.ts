@@ -177,7 +177,9 @@ test("Control policy classifies records and computes pending capacity", () => {
     records.map((record) => classifyRunControlRecord(record)),
     ["pending", "pending", "pending", "terminal", "terminal"],
   );
-  assert.equal(classifyRunControlRecord({ status: "mystery" }), undefined);
+  for (const status of ["mystery", "Handled", "constructor", "__proto__", 0, ["queued"], {
+    toString: () => assert.fail("Status admission must never coerce objects"),
+  }]) assert.equal(classifyRunControlRecord({ status }), undefined);
   assert.deepEqual(computeRunControlCapacity(records), {
     available: Limits.RUN_CONTROL_PENDING_LIMIT - 3,
     backpressured: false,
@@ -208,8 +210,7 @@ test("Control admission accepts valid capacity and rejects saturation before adm
     oldest_pending_at: new Date(0).toISOString(),
     run_instance_id: GENERATION,
     next_actions: [
-      "actors_inspect target=run:<id> view=control",
-      "actors_inspect target=runtime view=triage",
+      "actors_inspect run=<id>",
     ],
   });
 });

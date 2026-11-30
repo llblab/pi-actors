@@ -3,7 +3,7 @@
     "state_root:path"
   ],
   "defaults": {
-    "state_root": "~/.pi/agent/tmp/pi-actors/runs"
+    "state_root": "~/.pi/agent/tmp/pi-actors"
   },
   "template": "{skill_dir}/scripts/run-utils.mjs run-summary {state_root}"
 }

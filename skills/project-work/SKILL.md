@@ -15,17 +15,16 @@ Use this Skill to produce bounded project evidence and plans. For generic Recipe
 | Documentation consistency review and maintenance plan | `project-work/docs-maintenance` | Evidence and plan only; does not edit documentation |
 | Multi-lens release verdict with blockers and degraded-confidence evidence | `project-work/release-readiness` | Readiness only; does not publish |
 | Evidence-only release summary and PR-body draft | `project-work/release-summary` | No commit, PR, merge, tag, publish, or external release action |
-| Bounded report over existing actor Run state | `project-work/run-ops` | Read-only report; does not send Control or mutate Runs |
+| Bounded report over existing actor Run state | `project-work/run-ops` | Read-only report; pass `run` to include one Run's recent Trace; does not send Control or mutate Runs. To override `state_root`, follow the `actors` Skill's `run-ops-snapshot` root contract under Caller and runtime ownership. |
 
-Choose `release-readiness` when independent review and a release verdict are needed. Choose `release-summary` when the evidence is already sufficient and only a concise operator-gated summary is wanted. If one primary workflow should become a recurring named tool, use the persistent-capability workflow in `actors`; do not copy its composition.
+Choose `project-work/release-readiness` for a repository and release version: it gathers changelog, package and Skill evidence, runs the selected validation command, then reviews that evidence. For independent review of an already scoped ship claim without that release prelude, use `swarm/review-readiness`. Choose `release-summary` when you need a concise summary rather than independent review. For recurring use, follow the persistent-capability workflow in `actors`; do not copy the composition.
 
 ## Inputs and evidence
 
-- Scope every workflow to the caller-selected repository, docs directory, or Run state.
+- Scope every workflow to the caller-selected repository, docs directory, or Run state. Release workflows require the `version` they check.
 - Treat `validation_command` as trusted executable input. Do not invent or broaden it.
-- Select current model policy explicitly for workflows that request a model; release-readiness reviewer roles inherit only the values supplied by the caller.
-- Artifact paths identify intended report targets. Confirm actual declared artifact evidence before claiming a durable file.
-- Preserve degraded or insufficient review status. Never turn partial reviewer output into consensus.
+- Each workflow's report is the Run's output: it arrives with the completion and stays in `stdout.txt`. These workflows write no files; to keep a report at your own path, save it yourself or compose the workflow with `actors/file-write`.
+- Preserve degraded or insufficient evidence. Never turn partial reviewer output into consensus or an unavailable `run-ops` Trace selection into an empty history.
 - Release outputs are evidence, not publication authority.
 
 ## Supporting Recipes
@@ -34,4 +33,4 @@ Choose `release-readiness` when independent review and a release verdict are nee
 
 ## Stop rules
 
-Stop when repository scope, version, validation command, model policy, or write target is ambiguous. Do not edit docs from a `docs-maintenance` plan, publish from release evidence, or send Run Controls from `run-ops`. Hand those operations to their owning protocol after explicit authorization.
+Stop when repository scope, version, validation command, or model policy is ambiguous. Do not edit docs from a `docs-maintenance` plan, publish from release evidence, or send Run Controls from `run-ops`. Hand those operations to their owning protocol after explicit authorization.

@@ -1,56 +1,56 @@
 /**
- * Async run artifact declarations and manifest resolution.
- * Owns: artifact path expansion, captured-reference validation, body-free metadata observation and explicit hashing.
+ * Owns: Run-root collision names, artifact path expansion and checked body-free reference observation.
  * Excludes: generation admission, export publication, directory scans and production/immutable-content proof.
  */
 
-import { createHash } from "node:crypto";
-import {
-  closeSync,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readSync,
-} from "node:fs";
-import { isAbsolute, resolve, sep } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
+import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 
 import { substituteCommandTemplateToken } from "./command-templates.ts";
 
 /** Files a Run owns at its root; a declared output may not impersonate one of them. */
 export const RUN_CANONICAL_ROOT_FILES = [
-  ".pi-actors-run-state.json",
-  "context-index.json",
-  "execution.json",
-  "progress.json",
+  ".run-state.json",
+  "controls.jsonl",
+  "endpoint.json",
+  "steps.json",
   "result.json",
   "run.json",
-  "stderr.log",
-  "stdout.log",
+  "stderr.txt",
+  "stdout.txt",
   "terminal-handled.json",
   "trace.jsonl",
 ] as const;
 
+/** Per-step captures and prompts the runner writes at the Run root. */
+const RUN_STEP_FILE = /^step-[1-9][0-9]*(?:(?:\.retry-[1-9][0-9]*)?\.(?:stdout|stderr)\.txt|\.prompt\.md)$/u;
+export function isRunStepFile(name: string): boolean {
+  return RUN_STEP_FILE.test(name);
+}
+
+const RUN_LAUNCH_REQUEST_PREFIX = "launch-request-";
+
+export function runLaunchRequestFileName(id: string): string {
+  return `${RUN_LAUNCH_REQUEST_PREFIX}${id}.json`;
+}
+
+export function isRunLaunchRequestFile(name: string): boolean {
+  return name.startsWith(RUN_LAUNCH_REQUEST_PREFIX) && /^[0-9a-f]{16}\.json$/u.test(name.slice(RUN_LAUNCH_REQUEST_PREFIX.length));
+}
+
 /** One declaration may name an external output or its own subdirectory, never a canonical record. */
-export function shadowsCanonicalRunFile(path: string, stateDir: string, cwd: string, published: readonly string[] = []): boolean {
+export function shadowsCanonicalRunFile(path: string, stateDir: string, cwd: string): boolean {
   // Windows and macOS default to case-insensitive filesystems, where `Result.json` is the canonical record too.
   const fold = (value: string): string => process.platform === "win32" || process.platform === "darwin" ? value.toLowerCase() : value;
   const declared = fold(resolve(cwd, path));
-  return [...RUN_CANONICAL_ROOT_FILES, ...published].some(name => declared === fold(resolve(stateDir, name)));
+  return RUN_CANONICAL_ROOT_FILES.some(name => declared === fold(resolve(stateDir, name))) ||
+    (dirname(declared) === fold(resolve(stateDir)) &&
+      (isRunStepFile(basename(declared)) || isRunLaunchRequestFile(basename(declared))));
 }
 
 export type RunArtifactDeclaration =
   | string
   | { path: string; kind?: string; media_type?: string; required?: boolean };
-
-export interface RunArtifactManifestEntry {
-  exists: boolean;
-  kind?: string;
-  media_type?: string;
-  path: string;
-  required?: boolean;
-  sha256?: string;
-  size?: number;
-}
 
 export interface RunArtifactReference {
   readonly name: string;
@@ -96,54 +96,50 @@ export function describeRunArtifactReferences(artifacts: unknown, cwd: unknown):
   return Object.freeze({ state: "available", references: Object.freeze(references) });
 }
 
-/** Readability/stat evidence only. A declared file need not have been created by this Run and is never hashed here. */
-export function observeRunArtifactReference(reference: Readonly<RunArtifactReference>): RunArtifactObservation {
-  const unavailable = (reason: NonNullable<RunArtifactObservation["reason"]>): RunArtifactObservation =>
-    Object.freeze({ ...reference, availability: "unavailable", reason });
+type ArtifactSample = { value: RunArtifactObservation; unchanged?(): boolean };
+
+function artifactUnavailable(reference: Readonly<RunArtifactReference>, reason: NonNullable<RunArtifactObservation["reason"]>): RunArtifactObservation {
+  return Object.freeze({ ...reference, availability: "unavailable", reason });
+}
+
+function sampleArtifact(reference: Readonly<RunArtifactReference>): ArtifactSample {
+  const unavailable = (reason: NonNullable<RunArtifactObservation["reason"]>): ArtifactSample =>
+    ({ value: artifactUnavailable(reference, reason) });
   let observed = false;
   try {
     const before = lstatSync(reference.path, { bigint: true });
     observed = true;
-    if (!before.isFile()) return unavailable("artifact_not_regular");
+    if (!before.isFile() || before.ino === 0n) return unavailable("artifact_not_regular");
     const same = (right: typeof before): boolean => right.isFile() && before.dev === right.dev && before.ino === right.ino &&
-      before.size === right.size && before.mtimeNs === right.mtimeNs && before.ctimeNs === right.ctimeNs;
-    const fd = openSync(reference.path, "r");
+      before.size === right.size && before.mtimeNs === right.mtimeNs && before.ctimeNs === right.ctimeNs && before.birthtimeNs === right.birthtimeNs;
+    const fd = openSync(reference.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
       if (!same(fstatSync(fd, { bigint: true }))) return unavailable("artifact_changed");
       if (before.size < 0n || before.size > BigInt(Number.MAX_SAFE_INTEGER)) return unavailable("artifact_size_unavailable");
       if (!same(fstatSync(fd, { bigint: true })) || !same(lstatSync(reference.path, { bigint: true }))) return unavailable("artifact_changed");
-      return Object.freeze({ ...reference, availability: "available", bytes_total: Number(before.size), modified_at: before.mtime.toISOString() });
+      const value = Object.freeze({ ...reference, availability: "available" as const, bytes_total: Number(before.size), modified_at: before.mtime.toISOString() });
+      return { value, unchanged() {
+        try { return same(lstatSync(reference.path, { bigint: true })); } catch { return false; }
+      } };
     } finally { closeSync(fd); }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return observed ? unavailable("artifact_changed")
-      : Object.freeze({ ...reference, availability: "missing" });
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      if (observed) return unavailable("artifact_changed");
+      const value = Object.freeze({ ...reference, availability: "missing" as const });
+      return { value, unchanged() {
+        try { lstatSync(reference.path, { bigint: true }); return false; }
+        catch (again) { return (again as NodeJS.ErrnoException)?.code === "ENOENT"; }
+      } };
+    }
     return unavailable("artifact_unreadable");
   }
 }
 
-function hashArtifactFile(path: string): { sha256: string; size: number } {
-  const fd = openSync(path, "r");
-  try {
-    const size = fstatSync(fd).size;
-    const hash = createHash("sha256");
-    const chunk = Buffer.allocUnsafe(64 * 1024);
-    let position = 0;
-    while (position < size) {
-      const bytesRead = readSync(
-        fd,
-        chunk,
-        0,
-        Math.min(chunk.byteLength, size - position),
-        position,
-      );
-      if (bytesRead === 0) break;
-      hash.update(chunk.subarray(0, bytesRead));
-      position += bytesRead;
-    }
-    return { sha256: hash.digest("hex"), size: position };
-  } finally {
-    closeSync(fd);
-  }
+/** Recheck a selected target's original stamp or first absence; never take a second sample to replace it. */
+export function observeCheckedRunArtifactReference(reference: Readonly<RunArtifactReference>): () => RunArtifactObservation {
+  const sample = sampleArtifact(reference);
+  return () => !sample.unchanged || sample.unchanged() ? sample.value : artifactUnavailable(reference, "artifact_changed");
 }
 
 export function resolveArtifactPaths(
@@ -176,45 +172,4 @@ export function resolveArtifactPaths(
     }
   }
   return Object.keys(resolved).length > 0 ? resolved : undefined;
-}
-
-export function resolveArtifactManifest(
-  artifacts: Record<string, RunArtifactDeclaration> | undefined,
-): Record<string, RunArtifactManifestEntry> | undefined {
-  if (!artifacts) return undefined;
-  const manifest: Record<string, RunArtifactManifestEntry> = {};
-  for (const [name, artifact] of Object.entries(artifacts)) {
-    const declaration =
-      typeof artifact === "string" ? { path: artifact } : artifact;
-    if (!declaration?.path) continue;
-    try {
-      const hashed = hashArtifactFile(declaration.path);
-      manifest[name] = {
-        exists: true,
-        ...(declaration.kind ? { kind: declaration.kind } : {}),
-        ...(declaration.media_type
-          ? { media_type: declaration.media_type }
-          : {}),
-        path: declaration.path,
-        ...(declaration.required !== undefined
-          ? { required: declaration.required }
-          : {}),
-        sha256: hashed.sha256,
-        size: hashed.size,
-      };
-    } catch {
-      manifest[name] = {
-        exists: false,
-        ...(declaration.kind ? { kind: declaration.kind } : {}),
-        ...(declaration.media_type
-          ? { media_type: declaration.media_type }
-          : {}),
-        path: declaration.path,
-        ...(declaration.required !== undefined
-          ? { required: declaration.required }
-          : {}),
-      };
-    }
-  }
-  return Object.keys(manifest).length > 0 ? manifest : undefined;
 }

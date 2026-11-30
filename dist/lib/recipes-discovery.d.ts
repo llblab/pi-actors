@@ -18,23 +18,11 @@ export interface DiscoveredRecipe {
     invalid: boolean;
     disabled: boolean;
     tool: boolean;
-    mutableUsage: boolean;
+    userRegistry: boolean;
     resolutionContext?: RecipeResolutionContext;
     diagnostics: string[];
     riskLabels: CommandTemplates.CommandTemplateRiskLabel[];
     shadows: string[];
-}
-export interface RecipeIntegrityManifestEntry {
-    id: string;
-    path: string;
-    root: string;
-    sha256: string;
-    size: number;
-    tool: boolean;
-    active: boolean;
-    invalid: boolean;
-    disabled: boolean;
-    shadowed: boolean;
 }
 export interface RecipesDiscoveryResult {
     active: Map<string, DiscoveredRecipe>;
@@ -45,7 +33,7 @@ export interface RecipesDiscoverySource {
     root?: string;
     file?: string;
     defaultTool?: boolean;
-    mutableUsage?: boolean;
+    userRegistry?: boolean;
     resolutionContext?: RecipeResolutionContext;
 }
 export interface UserRecipeAdmission {
@@ -64,18 +52,9 @@ export interface UserRecipeAdmission {
 }
 export declare function hasBroadWindowsWriteAcl(icaclsOutput: string): boolean;
 export declare function discoverRecipeSources(sources: RecipesDiscoverySource[]): RecipesDiscoveryResult;
-export declare function discoverRecipes(roots: string[]): RecipesDiscoveryResult;
-export declare function createRecipeIntegrityManifest(result: RecipesDiscoveryResult): RecipeIntegrityManifestEntry[];
-export declare function getShadowedLaunchDiagnostic(result: RecipesDiscoveryResult, id: string): Record<string, unknown> | undefined;
-export declare function inventoryRetainedRecipes(recipeRoot: string, resolutionContext?: RecipeResolutionContext): {
-    recipes: Array<Record<string, unknown>>;
-    diagnostics: string[];
-};
-export declare function listDraftRecipes(root: string): Array<Record<string, unknown>>;
-export declare function summarizeDiscovery(result: RecipesDiscoveryResult): Record<string, unknown>;
 export declare function summarizeRegisteredToolArgs(tool: RegisteredTool): {
     optional: string[];
     required: string[];
 };
-export declare function admitUserRecipe(sourcePath: string, resolutionContext: RecipeResolutionContext, authoredRecipe?: Record<string, unknown>, mutableUsage?: boolean): UserRecipeAdmission;
+export declare function admitUserRecipe(sourcePath: string, resolutionContext: RecipeResolutionContext, authoredRecipe?: Record<string, unknown>, userRegistry?: boolean): UserRecipeAdmission;
 export declare function toRegisteredTool(entry: DiscoveredRecipe): RegisteredTool | undefined;

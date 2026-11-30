@@ -1,20 +1,20 @@
 /**
  * Run-owned execution session evidence.
- * Zones: execution manifest session discovery, canonical containment, rich turn correlation
- * Owns reusable agent-turn loading; Trace and TUI projection stay in their adapters.
+ * Zones: manifest selection, checked session observations, exact turn correlation
+ * Owns the recorded session bindings; Trace and TUI projection stay in their adapters.
  */
-import * as fs from "node:fs";
 import * as path from "node:path";
-import { observeExecutionFileReference } from "./execution-files.js";
+import { observeExecutionFileReference, readRecordedExecutionSessionText } from "./execution-files.js";
 import * as SessionEvidence from "./session-evidence.js";
 import * as Limits from "./limits.js";
-import { readJsonFileResilient } from "./state-readers.js";
+import { observeOptionalStateJson } from "./state-readers.js";
 export const EXECUTION_CHRONOLOGY = Symbol("execution-session-chronology");
-export function readExecutionTurns(stateDir) {
-    const read = readJsonFileResilient(path.join(stateDir, "execution.json"), {});
-    const execution = read.value;
+function unavailableExecutionChronology(reason) {
+    return Object.freeze({ state: "unavailable", basis: "recorded_execution_metadata", reason, entries: Object.freeze([]) });
+}
+function collectExecutionChronology() {
     const basis = "recorded_execution_metadata";
-    let reason = read.diagnostics.length ? "source_unavailable" : undefined;
+    let reason;
     const metadata = [];
     let metadataBytes = Buffer.byteLength(JSON.stringify({ state: "available", basis, entries: [] }));
     const refuse = (next) => { reason ??= next; metadata.length = 0; };
@@ -39,83 +39,147 @@ export function readExecutionTurns(stateDir) {
             metadata.push(entry);
         }
     };
-    const commands = Array.isArray(execution.commands)
-        ? execution.commands
-        : [];
-    if ((execution.commands !== undefined && !Array.isArray(execution.commands)) || commands.some((command) => !command || typeof command !== "object" || Array.isArray(command) ||
-        (command.session_files !== undefined && (!Array.isArray(command.session_files) || command.session_files.some((file) => typeof file !== "string")))))
-        refuse("source_unavailable");
-    const recordedFiles = new Set(commands.flatMap((command) => (Array.isArray(command.session_files) ? command.session_files : []).filter((file) => typeof file === "string")));
-    let discoveredCommands = [];
+    return { collect, refuse, finish() {
+            return reason ? unavailableExecutionChronology(reason)
+                : Object.freeze({ state: "available", basis, entries: Object.freeze(metadata) });
+        } };
+}
+const RECORDED_AGENT_MAX_FILES = 64;
+function recordedSessionSelections(value, expected) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return undefined;
+    const record = value;
+    if (record.version !== 1 || record.run !== expected.run || record.run_instance_id !== expected.run_instance_id || !Array.isArray(record.commands))
+        return undefined;
+    const ids = new Set(), files = new Set();
+    const selected = [];
+    for (const command of record.commands) {
+        if (!command || typeof command !== "object" || Array.isArray(command))
+            return undefined;
+        const id = command.id;
+        if (typeof id !== "string" || !/^command-[0-9]{3,}$/u.test(id) || !Number.isSafeInteger(Number(id.slice(8))) ||
+            Number(id.slice(8)) === 0 || id.trimEnd() !== id || ids.has(id))
+            return undefined;
+        ids.add(id);
+        if (command.session_files === undefined)
+            continue;
+        if (!Array.isArray(command.session_files))
+            return undefined;
+        for (const file of command.session_files) {
+            if (typeof file !== "string" || !file.isWellFormed() || !file.startsWith(`sessions/${id}/`) || files.has(file))
+                return undefined;
+            files.add(file);
+            selected.push({ commandId: id, sessionFile: file });
+        }
+    }
+    return selected;
+}
+/** Captures only recorded v3 assistant metadata; the final observation rechecks stamps without reopening session bodies. */
+export function observeRecordedExecutionAgents(stateDir, expected, isCurrent, observePrivacy) {
+    const unavailable = () => ({ state: "unavailable" });
     try {
-        const state = path.resolve(stateDir);
-        const sessionsDir = path.join(state, "sessions");
-        const root = fs.lstatSync(state);
-        const rootObserved = root.isDirectory() && !root.isSymbolicLink();
-        const namespace = fs.lstatSync(sessionsDir, { throwIfNoEntry: false });
-        if (!rootObserved || (namespace && (!namespace.isDirectory() || namespace.isSymbolicLink())))
-            refuse("source_unavailable");
-        discoveredCommands = rootObserved && namespace?.isDirectory() && !namespace.isSymbolicLink() ? fs
-            .readdirSync(sessionsDir, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory())
-            .flatMap((entry) => {
-            const files = fs
-                .readdirSync(path.join(sessionsDir, entry.name), {
-                withFileTypes: true,
-            })
-                .filter((file) => file.isFile() && file.name.endsWith(".jsonl"))
-                .map((file) => path.posix.join("sessions", entry.name, file.name))
-                .filter((file) => !recordedFiles.has(file));
-            return files.length > 0
-                ? [{ id: entry.name, session_files: files, stage: "subagent" }]
-                : [];
-        }) : [];
+        if (isCurrent() !== true)
+            return unavailable;
+        const manifest = observeOptionalStateJson(path.join(stateDir, "steps.json"), Limits.RUN_RECORD_READ_MAX_BYTES);
+        if (manifest.state === "absent")
+            return () => manifest.unchanged() ? { state: "absent" } : unavailable();
+        const selections = recordedSessionSelections(manifest.value, expected);
+        if (!selections)
+            return unavailable;
+        if (isCurrent() !== true || !manifest.unchanged())
+            return unavailable;
+        const privacy = selections.length ? observePrivacy() : undefined;
+        if (selections.length && !privacy)
+            return unavailable;
+        const sourcesUnchanged = () => manifest.unchanged() && (!privacy || privacy.unchanged());
+        const current = () => isCurrent() === true && sourcesUnchanged();
+        const retained = [];
+        const chronology = collectExecutionChronology();
+        let bytesLeft = Limits.SESSION_EVIDENCE_MAX_BYTES;
+        for (const selection of selections.slice(-RECORDED_AGENT_MAX_FILES)) {
+            if (!current())
+                return unavailable;
+            if (!privacy?.metadataUnredacted(selection))
+                continue;
+            const request = { kind: "session", path: selection.sessionFile };
+            const reference = observeExecutionFileReference(stateDir, request);
+            if (reference.availability !== "available" || reference.bytes_total > bytesLeft)
+                continue;
+            bytesLeft -= reference.bytes_total; // Charge attempted reads, even when their source or parse later fails.
+            const reading = readRecordedExecutionSessionText(stateDir, selection.sessionFile, reference.bytes_total, () => current() && reference.unchanged());
+            if (reading.availability !== "available")
+                continue;
+            const data = SessionEvidence.projectRecordedAgentMetadata(reading.text, privacy.metadataUnredacted);
+            if (!data)
+                continue;
+            const frame = data[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY];
+            if (frame?.state === "available" && frame.entries.length !== data.assistantTurns)
+                chronology.refuse("source_unavailable");
+            else
+                chronology.collect(selection.commandId, selection.sessionFile, frame);
+            const sourceUnchanged = reading.reference.unchanged;
+            let changed = false;
+            retained.push({ ...selection, bytes: reference.bytes_total, assistantTurns: data.assistantTurns, turns: data.turns, unchanged: () => {
+                    changed ||= !reference.unchanged() || !sourceUnchanged();
+                    return !changed;
+                } });
+        }
+        if (!current())
+            return unavailable;
+        if (retained.length !== selections.length)
+            chronology.refuse("source_unavailable");
+        const complete = chronology.finish();
+        return () => {
+            if (!sourcesUnchanged())
+                return unavailable();
+            let assistantTurns = 0, observedFiles = 0;
+            const turns = [];
+            const selected = new Map();
+            for (const session of retained) {
+                if (!session.unchanged())
+                    continue;
+                observedFiles++;
+                for (const anchor of session.turns) {
+                    const turn = Object.freeze({ ...anchor, commandId: session.commandId, sessionFile: session.sessionFile,
+                        sessionOrdinal: anchor.ordinal, ordinal: assistantTurns + anchor.ordinal });
+                    turns.push(turn);
+                    selected.set(turn, { session, anchor });
+                }
+                assistantTurns += session.assistantTurns;
+            }
+            if (!sourcesUnchanged())
+                return unavailable();
+            const result = { state: "observed", recordedFiles: selections.length, observedFiles, assistantTurns, turns: Object.freeze(turns),
+                readTurn(turn, policy) {
+                    const binding = selected.get(turn);
+                    if (!binding)
+                        return undefined;
+                    const { session, anchor } = binding;
+                    const available = () => current() && session.unchanged();
+                    const changed = () => Object.freeze({ state: "unavailable", reason: "reference_changed" });
+                    if (!available())
+                        return changed();
+                    const reading = readRecordedExecutionSessionText(stateDir, session.sessionFile, session.bytes, available);
+                    if (reading.availability === "unavailable")
+                        return available()
+                            ? Object.freeze({ state: "unavailable", reason: reading.reason }) : changed();
+                    let projected;
+                    try {
+                        projected = SessionEvidence.projectRecordedAgentTurn(reading.text, anchor, policy);
+                    }
+                    catch {
+                        projected = Object.freeze({ state: "unavailable", reason: "privacy_unavailable" });
+                    }
+                    return available() && reading.reference.unchanged() ? projected : changed();
+                },
+            };
+            Object.defineProperty(result, "readTurn", { enumerable: false });
+            Object.defineProperty(result, EXECUTION_CHRONOLOGY, { value: complete.state === "available" && observedFiles !== retained.length
+                    ? unavailableExecutionChronology("source_changed") : complete });
+            return Object.freeze(result);
+        };
     }
     catch {
-        refuse("source_unavailable");
-        discoveredCommands = [];
+        return unavailable;
     }
-    const turns = [...commands, ...discoveredCommands]
-        .flatMap((command) => (Array.isArray(command.session_files) ? command.session_files : [])
-        .filter((file) => typeof file === "string")
-        .flatMap((file) => {
-        const reference = observeExecutionFileReference(stateDir, { kind: "session", path: file });
-        if (reference.availability !== "available") {
-            refuse("source_unavailable");
-            return [];
-        }
-        const session = SessionEvidence.readSessionEvidence(reference.local_path);
-        if (!reference.unchanged()) {
-            refuse("source_changed");
-            return [];
-        }
-        if (typeof command.id !== "string" || !command.id)
-            refuse("namespace_unavailable");
-        else
-            collect(command.id, file, session[SessionEvidence.SESSION_EVIDENCE_CHRONOLOGY]);
-        return session.turns.map((turn) => ({
-            ...turn,
-            commandId: String(command.id ?? "unknown"),
-            diagnostics: session.diagnostics.map((item) => `${item.line === undefined ? "" : `line ${item.line}: `}${item.message}`),
-            ...(typeof command.prompt_bytes === "number"
-                ? { promptBytes: command.prompt_bytes }
-                : {}),
-            ...(typeof command.prompt_file === "string"
-                ? { promptFile: command.prompt_file }
-                : {}),
-            ...(command.recipe_context !== undefined
-                ? { recipeContext: command.recipe_context }
-                : {}),
-            sessionFile: file,
-            sessionTruncated: session.truncated,
-            ...(typeof command.stage === "string"
-                ? { stage: command.stage }
-                : {}),
-        }));
-    }))
-        .map((turn, index) => ({ ...turn, index: index + 1 }));
-    Object.defineProperty(turns, EXECUTION_CHRONOLOGY, { value: Object.freeze(reason
-            ? { state: "unavailable", basis, reason, entries: Object.freeze([]) }
-            : { state: "available", basis, entries: Object.freeze(metadata) }) });
-    return turns;
 }

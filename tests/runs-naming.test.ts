@@ -1,23 +1,23 @@
 /**
  * Session-scoped Run naming regression tests
- * Covers session keys, recipe stems, ordinal allocation, explicit names and ledger durability
+ * Covers recipe stems, ordinal allocation, explicit names and ledger durability
  */
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { renameSync, writeFileSync } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 
+import { directRunSessionPaths } from "../lib/paths.ts";
 import type { RunNameReservation } from "../lib/runs-naming.ts";
 import {
-  rememberRunName,
+  DIRECT_RUN_NAME_LEDGER_SCHEMA,
+  assertLaunchRunNameSyntax,
+  isDirectRunName,
+  reserveDirectRunName,
   recipeStem,
-  reserveRunName,
-  runNameLedgerPath,
-  runStateDirFor,
-  sessionKey,
 } from "../lib/runs-naming.ts";
 
 function reserved(value: RunNameReservation): Extract<RunNameReservation, { state: "reserved" }> {
@@ -32,12 +32,115 @@ async function withRoot(t: test.TestContext): Promise<string> {
   return root;
 }
 
-test("Session keys name one directory component and reject unusable identities", () => {
-  assert.equal(sessionKey("01a1f15b-8ef7-75e2-b3c7-1545b868b301"), "01a1f15b-8ef7-75e2-b3c7-1545b868b301");
-  assert.equal(sessionKey(" session-1 "), "session-1");
-  for (const value of [undefined, "", "   ", ".", "..", ".hidden", "a/b", "a\\b", "a b", "a\u0000b", "x".repeat(129)]) {
-    assert.equal(sessionKey(value), undefined);
+test("Launch name syntax and flat namespace admission stay distinct", () => {
+  assert.doesNotThrow(() => assertLaunchRunNameSyntax(" review-0 "));
+  assert.throws(() => assertLaunchRunNameSyntax("../escape"), /Run id may contain only/);
+  for (const entry of [".names.json", ".delivery.json", ".future-support", ".", "..", "nul.json", "trailing."]) {
+    assert.doesNotThrow(() => assertLaunchRunNameSyntax(entry));
+    assert.equal(isDirectRunName(entry), false);
   }
+  assert.equal(isDirectRunName("../escape"), false);
+  for (const entry of ["review-0", "runs", "teardown", "runtime", "a".repeat(200)]) assert.equal(isDirectRunName(entry), true);
+  assert.equal(isDirectRunName("a".repeat(201)), false);
+});
+
+function directLedger(owner_id: string, names: Record<string, unknown> = {}): string {
+  return JSON.stringify({ schema: DIRECT_RUN_NAME_LEDGER_SCHEMA, owner_id, names });
+}
+
+const directReservation = { recipe: "swarm/review", reserved_at: "2026-11-23T00:00:00.000Z", ordinal: 0 };
+
+test("The flat candidate ledger allocates across resumed calls and refuses portable aliases", async t => {
+  const root = await withRoot(t);
+  for (const owner of ["Session", "session"]) {
+    const paths = directRunSessionPaths(root, owner)!;
+    await mkdir(paths.directory);
+    await writeFile(paths.ledgerPath, directLedger(owner, { "review-0": directReservation }));
+    const result = reserved(reserveDirectRunName(root, owner, "swarm/review", { kind: "auto" }));
+    assert.equal(result.state_dir, join(paths.directory, "review-1"));
+    assert.equal(result.ordinal, 1);
+    assert.equal(result.session, owner);
+    assert.deepEqual(reserveDirectRunName(root, owner, "r", { kind: "explicit", name: "REVIEW-0" }), { state: "refused", reason: "run_name_taken" });
+    assert.deepEqual(reserveDirectRunName(root, owner, "r", { kind: "reenter", name: "REVIEW-0" }), { state: "refused", reason: "run_name_taken" });
+    const before = await readFile(paths.ledgerPath, "utf8");
+    assert.equal(reserved(reserveDirectRunName(root, owner, "r", { kind: "reenter", name: "review-0" })).name, "review-0");
+    assert.equal(await readFile(paths.ledgerPath, "utf8"), before);
+    assert.deepEqual(JSON.parse(before).names["review-0"], directReservation);
+    assert.deepEqual(await readdir(paths.directory), [".names.json"], "reservations do not create Run directories or delivery state");
+  }
+});
+
+test("The flat candidate never initializes or adopts a missing, foreign or redirected ledger", async t => {
+  const root = await withRoot(t);
+  const owner = "session-a", paths = directRunSessionPaths(root, owner)!;
+  const attempt = () => reserveDirectRunName(root, owner, "swarm/review", { kind: "auto" });
+  await mkdir(paths.directory);
+  assert.deepEqual(attempt(), { state: "refused", reason: "ledger_invalid" });
+  assert.deepEqual(await readdir(paths.directory), []);
+  for (const bytes of [directLedger("Session-a"), directLedger(owner, { "review-0": directReservation, "REVIEW-0": directReservation }),
+    directLedger(owner, { ".delivery.json": directReservation }), JSON.stringify({ schema: "run-names-v1", names: {} }), Buffer.from([123, 255, 125])]) {
+    await writeFile(paths.ledgerPath, bytes);
+    assert.deepEqual(attempt(), { state: "refused", reason: "ledger_invalid" });
+    assert.deepEqual(await readFile(paths.ledgerPath), Buffer.from(bytes));
+  }
+  await rm(paths.ledgerPath);
+  const foreign = join(root, "foreign");
+  await mkdir(foreign);
+  await symlink(foreign, paths.ledgerPath, "junction");
+  assert.deepEqual(attempt(), { state: "refused", reason: "ledger_invalid" });
+  assert.deepEqual(await readdir(foreign), []);
+});
+
+test("The flat ledger admits its full entry bound without allocating or reissuing a name", async t => {
+  const root = await withRoot(t);
+  const owner = "session-a", paths = directRunSessionPaths(root, owner)!;
+  await mkdir(paths.directory);
+  const names = Object.fromEntries(Array.from({ length: 50_000 }, (_, index) => [`review-${index}`, directReservation]));
+  const atLimit = directLedger(owner, names);
+  await writeFile(paths.ledgerPath, atLimit);
+  assert.deepEqual(reserveDirectRunName(root, owner, "r", { kind: "explicit", name: "new" }), { state: "refused", reason: "name_space_exhausted" });
+  assert.equal(reserved(reserveDirectRunName(root, owner, "r", { kind: "reenter", name: "review-49999" })).name, "review-49999");
+  assert.equal(await readFile(paths.ledgerPath, "utf8"), atLimit);
+  const overLimit = directLedger(owner, { ...names, extra: directReservation });
+  await writeFile(paths.ledgerPath, overLimit);
+  assert.deepEqual(reserveDirectRunName(root, owner, "r", { kind: "reenter", name: "review-49999" }), { state: "refused", reason: "ledger_invalid" });
+  assert.equal(await readFile(paths.ledgerPath, "utf8"), overLimit);
+});
+
+test("A revoked session cannot commit a direct reservation after the ledger was admitted", async t => {
+  const root = await withRoot(t);
+  const owner = "session-a", paths = directRunSessionPaths(root, owner)!;
+  await mkdir(paths.directory);
+  const before = directLedger(owner);
+  await writeFile(paths.ledgerPath, before);
+  let current = true, samples = 0;
+  const attempt = () => reserveDirectRunName(root, owner, "sample/review", { kind: "auto" }, {
+    sessionIsCurrent: () => current,
+    now() { samples++; current = false; return new Date(0); },
+  });
+  assert.throws(attempt, /session changed before name publication/);
+  assert.deepEqual(attempt(), { state: "refused", reason: "session_unavailable" });
+  assert.equal(samples, 1);
+  assert.equal(await readFile(paths.ledgerPath, "utf8"), before);
+  assert.deepEqual(await readdir(paths.directory), [".names.json"]);
+});
+
+test("A same-owner ledger replacement during reservation is not overwritten", async t => {
+  const root = await withRoot(t);
+  const owner = "session-a", paths = directRunSessionPaths(root, owner)!;
+  await mkdir(paths.directory);
+  const before = directLedger(owner);
+  const replacement = directLedger(owner, { "review-0": directReservation });
+  const held = join(paths.directory, ".held");
+  await writeFile(paths.ledgerPath, before);
+  assert.throws(() => reserveDirectRunName(root, owner, "swarm/review", { kind: "auto" }, { now() {
+    renameSync(paths.ledgerPath, held);
+    writeFileSync(paths.ledgerPath, replacement);
+    return new Date();
+  } }), /changed before publication/);
+  assert.equal(await readFile(paths.ledgerPath, "utf8"), replacement);
+  assert.equal(await readFile(held, "utf8"), before);
+  assert.equal(reserved(reserveDirectRunName(root, owner, "swarm/review", { kind: "auto" })).name, "review-1");
 });
 
 test("Recipe stems come from the Recipe identity, not from a caller path", () => {
@@ -51,116 +154,14 @@ test("Recipe stems come from the Recipe identity, not from a caller path", () =>
   assert.equal(recipeStem("@@@"), "run");
 });
 
-test("Automatic names start at zero and never repeat inside one session", async t => {
-  const root = await withRoot(t);
-  const first = reserved(reserveRunName(root, "session-a", "swarm/package-review", { kind: "auto" }));
-  const second = reserved(reserveRunName(root, "session-a", "swarm/package-review", { kind: "auto" }));
-  assert.deepEqual([first.name, second.name], ["package-review-0", "package-review-1"]);
-  assert.equal(second.state_dir, runStateDirFor(root, "session-a", "package-review-1"));
-  const ledger = JSON.parse(await readFile(runNameLedgerPath(root, "session-a"), "utf8"));
-  assert.equal(ledger.schema, "run-names-v1");
-  assert.deepEqual(Object.keys(ledger.names).sort(), ["package-review-0", "package-review-1"]);
-  assert.equal(ledger.names["package-review-1"].ordinal, 1);
-});
-
-test("Sessions keep independent sequences", async t => {
-  const root = await withRoot(t);
-  const a = reserved(reserveRunName(root, "session-a", "swarm/package-review", { kind: "auto" }));
-  const b = reserved(reserveRunName(root, "session-b", "swarm/package-review", { kind: "auto" }));
-  assert.equal(a.name, "package-review-0");
-  assert.equal(b.name, "package-review-0");
-  assert.notEqual(a.state_dir, b.state_dir);
-});
-
-test("An explicit name is reserved once and then refused", async t => {
-  const root = await withRoot(t);
-  const first = reserved(reserveRunName(root, "session-a", "swarm/package-review", { kind: "explicit", name: "final-review" }));
-  const second = reserveRunName(root, "session-a", "swarm/package-review", { kind: "explicit", name: "final-review" });
-  assert.equal(first.name, "final-review");
-  assert.deepEqual(second, { state: "refused", reason: "run_name_taken" });
-  for (const name of ["", "a/b", "..", "name with space"]) {
-    assert.deepEqual(reserveRunName(root, "session-a", "r", { kind: "explicit", name }), { state: "refused", reason: "name_invalid" });
-  }
-});
-
-test("A reservation survives a missing Run directory and is not reissued", async t => {
-  const root = await withRoot(t);
-  const first = reserved(reserveRunName(root, "session-a", "swarm/package-review", { kind: "auto" }));
-  assert.equal(first.name, "package-review-0");
-  const reused = reserveRunName(root, "session-a", "swarm/package-review", { kind: "explicit", name: "package-review-0" });
-  assert.deepEqual(reused, { state: "refused", reason: "run_name_taken" });
-  const next = reserved(reserveRunName(root, "session-a", "swarm/package-review", { kind: "auto" }));
-  assert.equal(next.name, "package-review-1");
-});
-
-test("A malformed or foreign ledger refuses instead of restarting at zero", async t => {
-  const root = await withRoot(t);
-  const ledgerPath = runNameLedgerPath(root, "session-a");
-  await mkdir(dirname(ledgerPath), { recursive: true });
-  for (const content of ["{", JSON.stringify({ schema: "other", names: {} }), JSON.stringify({ schema: "run-names-v1", names: { "x-0": { recipe: "r", reserved_at: "t" }, "../escape": { recipe: "r", reserved_at: "t" } } })]) {
-    await writeFile(ledgerPath, content);
-    assert.deepEqual(reserveRunName(root, "session-a", "r", { kind: "auto" }), { state: "refused", reason: "ledger_invalid" });
-  }
-});
-
-test("An exact name is used once, while an internal re-entry records the same name", async t => {
-  const root = await withRoot(t);
-  const first = reserved(reserveRunName(root, "session-a", "swarm/package-review", { kind: "explicit", name: "final-review" }));
-  assert.equal(first.name, "final-review");
-  assert.deepEqual(reserveRunName(root, "session-a", "swarm/package-review", { kind: "explicit", name: "final-review" }),
-    { state: "refused", reason: "run_name_taken" });
-  const reentry = reserved(rememberRunName(root, "session-a", "swarm/package-review", "final-review"));
-  assert.equal(reentry.state_dir, first.state_dir);
-  assert.notEqual(reentry.state, "refused");
-  assert.deepEqual(reserveRunName(root, "session-a", "swarm/package-review", { kind: "explicit", name: "final-review" }),
-    { state: "refused", reason: "run_name_taken" });
-  const allocated = reserved(reserveRunName(root, "session-a", "swarm/package-review", { kind: "auto" }));
-  assert.equal(allocated.name, "package-review-0");
-});
-
-test("An invalid session cannot reserve a name", async t => {
-  const root = await withRoot(t);
-  assert.deepEqual(reserveRunName(root, "../escape", "r", { kind: "auto" }), { state: "refused", reason: "session_unavailable" });
-});
-
-test("Two processes reserving at once never receive the same name", async t => {
-  const root = await withRoot(t);
-  const modulePath = new URL("../lib/runs-naming.ts", import.meta.url).href;
-  const script = `
-    const { reserveRunName } = await import(process.env.NAMING_MODULE);
-    const names = [];
-    for (let index = 0; index < 20; index += 1) {
-      const reserved = reserveRunName(process.env.NAMING_ROOT, "race", "swarm/package-review", { kind: "auto" });
-      if (reserved.state !== "reserved") { console.error(JSON.stringify(reserved)); process.exit(2); }
-      names.push(reserved.name);
+test("Device aliases and trailing dots are never Run names", async t => {
+  const root = await withRoot(t), paths = directRunSessionPaths(root, "session-a")!;
+  await mkdir(paths.directory);
+  await writeFile(paths.ledgerPath, directLedger("session-a", {}));
+  for (const name of ["con", "NUL.txt", "com1", "lpt9", "aux.log", "trailing."]) {
+    for (const kind of ["explicit", "reenter"] as const) {
+      assert.deepEqual(reserveDirectRunName(root, "session-a", "swarm/review", { kind, name }), { state: "refused", reason: "name_invalid" });
     }
-    console.log(JSON.stringify(names));
-  `;
-  const runChild = () => new Promise<string[]>((resolve, reject) => {
-    execFile(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script],
-      { env: { ...process.env, NAMING_MODULE: modulePath, NAMING_ROOT: root } },
-      (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout.trim()) as string[]));
-  });
-  const [left, right] = await Promise.all([runChild(), runChild()]);
-  const combined = [...left, ...right];
-  assert.equal(combined.length, 40);
-  assert.equal(new Set(combined).size, 40);
-  for (const name of combined) assert.match(name, /^package-review-\d+$/u);
-  const ledger = JSON.parse(await readFile(runNameLedgerPath(root, "race"), "utf8"));
-  assert.deepEqual(Object.keys(ledger.names).sort(), combined.sort());
-});
-
-test("Runtime-owned entries, device aliases and trailing dots are never session keys or Run names", async t => {
-  const root = await withRoot(t);
-  for (const value of ["names", "NAMES", "index.json", "teardown", "archived", "Preserved-Artifacts", "con", "NUL.txt", "com1", "lpt9", "trailing."]) {
-    assert.equal(sessionKey(value), undefined, `${value} must not become a session namespace`);
   }
-  assert.equal(sessionKey("_unowned"), "_unowned", "The unowned bucket stays a usable namespace");
-  for (const name of ["archived", "ARCHIVED", "preserved-artifacts", "con", "aux.log", "trailing."]) {
-    assert.deepEqual(reserveRunName(root, "session-a", "swarm/review", { kind: "explicit", name }), { state: "refused", reason: "name_invalid" });
-    assert.deepEqual(rememberRunName(root, "session-a", "music-player/playback", name), { state: "refused", reason: "name_invalid" });
-  }
-  // Root-level runtime names remain legal Run names inside a session: only retention containers collide there.
-  assert.equal(reserved(reserveRunName(root, "session-a", "swarm/review", { kind: "explicit", name: "teardown" })).name, "teardown");
-  assert.equal(reserved(reserveRunName(root, "session-a", "swarm/review", { kind: "auto", stem: "archived" })).name, "archived-0");
+  assert.equal(reserved(reserveDirectRunName(root, "session-a", "swarm/review", { kind: "explicit", name: "teardown" })).name, "teardown");
 });

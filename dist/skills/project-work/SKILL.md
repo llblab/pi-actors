@@ -16,6 +16,8 @@ Use this Skill to produce bounded project evidence and plans. For generic Recipe
 | Multi-lens release verdict with blockers and degraded-confidence evidence | `project-work/release-readiness` | Readiness only; does not publish |
 | Evidence-only release summary and PR-body draft | `project-work/release-summary` | No commit, PR, merge, tag, publish, or external release action |
 | Bounded report over existing actor Run state | `project-work/run-ops` | Read-only report; pass `run` to include one Run's recent Trace; does not send Control or mutate Runs. To override `state_root`, follow the `actors` Skill's `run-ops-snapshot` root contract under Caller and runtime ownership. |
+| Quietly wait for GitHub PR checks | `project-work/gh-pr-watch` | Suppresses intermediate `--watch` refresh ticks and prints only the final `gh pr checks` summary with the watch exit code |
+| Quietly wait for a GitHub Actions workflow run | `project-work/gh-run-watch` | Suppresses intermediate `gh run watch` ticks and prints only the final `gh run view` summary with the watch exit code |
 
 Choose `project-work/release-readiness` for a repository and release version: it gathers changelog, package and Skill evidence, runs the selected validation command, then reviews that evidence. For independent review of an already scoped ship claim without that release prelude, use `swarm/review-readiness`. Choose `release-summary` when you need a concise summary rather than independent review. For recurring use, follow the persistent-capability workflow in `actors`; do not copy the composition.
 

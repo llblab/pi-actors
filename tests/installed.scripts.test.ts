@@ -2449,7 +2449,7 @@ test("installed Skill Recipe QA matches the source capability inventory", async 
       ...args,
     ]);
     assert.deepEqual(JSON.parse(installed.stdout), JSON.parse(source.stdout));
-    assert.equal(JSON.parse(installed.stdout).total, 50);
+    assert.equal(JSON.parse(installed.stdout).total, 52);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

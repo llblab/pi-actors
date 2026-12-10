@@ -1023,7 +1023,7 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
   const components = listSkillRecipes(packageSkillContext);
-  assert.equal(components.length, 50);
+  assert.equal(components.length, 52);
   for (const component of components) {
     const config = readPackageRecipe(component.file);
     assert.ok(config, `${component.identity} should resolve`);

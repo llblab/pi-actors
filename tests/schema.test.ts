@@ -125,14 +125,19 @@ test("Tool arg names are derived from placeholders when args are omitted", () =>
   );
   assert.deepEqual(
     getTemplateArgTypes(
-      "tool {file:path} {request_timeout:int=60000} {speed:number=1.5} {all?--all:}",
+      "tool {file:path} {request_timeout:int=60000} {speed:number=1.5} {mode:enum(check,fix)=check}",
     ),
     {
-      all: { kind: "bool" },
       file: { kind: "path" },
       speed: { kind: "number" },
       request_timeout: { kind: "int" },
+      mode: { kind: "enum", values: ["check", "fix"] },
     },
+  );
+  // A ternary condition stays a truthiness test: it never declares a bool argument type.
+  assert.deepEqual(
+    getTemplateArgTypes("tool {file:path} {all?--all:}"),
+    { file: { kind: "path" } },
   );
   assert.deepEqual(
     getToolArgNames({

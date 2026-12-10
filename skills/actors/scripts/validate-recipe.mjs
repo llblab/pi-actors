@@ -178,15 +178,99 @@ function collectTemplateStrings(value, out = []) {
 }
 
 function hasPlatformNote(config) {
-  const text = [
-    config.description,
-    config.platforms,
-    config.platform_notes,
-    config.requirements,
-  ]
-    .filter(Boolean)
-    .join(" ");
-  return /linux|macos|darwin|windows|win32|unix|wsl|cross-platform|portable/i.test(text);
+  return /linux|macos|darwin|windows|win32|unix|wsl|cross-platform|portable/i.test(
+    typeof config.description === "string" ? config.description : "",
+  );
+}
+
+/** Supported Recipe fields; `mailbox` keeps its own dedicated removal diagnostic. */
+const RECIPE_KEYS = new Set([
+  "accept_output",
+  "args",
+  "artifacts",
+  "async",
+  "concurrency",
+  "control",
+  "cwd",
+  "defaults",
+  "delay",
+  "description",
+  "disabled",
+  "env",
+  "failure",
+  "imports",
+  "label",
+  "min_successful",
+  "output",
+  "parallel",
+  "profile",
+  "recover",
+  "repeat",
+  "result_extract",
+  "retire_when",
+  "retry",
+  "singleton",
+  "stdin",
+  "template",
+  "timeout",
+  "values",
+  "when",
+]);
+
+const RECIPE_KEYS_WITH_OWN_DIAGNOSTIC = new Set(["mailbox"]);
+
+/** Supported command-template node fields, including import nodes and template-placeholder args. */
+const COMMAND_TEMPLATE_KEYS = new Set([
+  "accept_output",
+  "actorRecipeContext",
+  "args",
+  "concurrency",
+  "cwd",
+  "defaults",
+  "delay",
+  "env",
+  "failure",
+  "label",
+  "min_successful",
+  "name",
+  "output",
+  "parallel",
+  "profile",
+  "recover",
+  "repeat",
+  "result_extract",
+  "retry",
+  "stdin",
+  "template",
+  "timeout",
+  "values",
+  "when",
+]);
+
+/** QA guard: a misspelled declarative field must never silently no-op. */
+function validateKnownRecipeKeys(config) {
+  const diagnostics = [];
+  for (const key of Object.keys(config)) {
+    if (RECIPE_KEYS.has(key) || RECIPE_KEYS_WITH_OWN_DIAGNOSTIC.has(key)) continue;
+    diagnostics.push(`recipe: unknown key ${JSON.stringify(key)}`);
+  }
+  const visit = (value, path) => {
+    if (typeof value === "string") return;
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => visit(item, `${path}[${index}]`));
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    for (const key of Object.keys(value)) {
+      if (!COMMAND_TEMPLATE_KEYS.has(key))
+        diagnostics.push(`${path}: unknown key ${JSON.stringify(key)}`);
+    }
+    visit(value.template, `${path}.template`);
+    visit(value.recover, `${path}.recover`);
+  };
+  visit(config.template, "template");
+  visit(config.recover, "recover");
+  return diagnostics;
 }
 
 function validateArtifactDeclarations(config) {
@@ -231,6 +315,65 @@ function validatePortablePaths(config) {
   return diagnostics;
 }
 
+const CREDENTIAL_LIKE_ENV_KEY =
+  /(?:secret|token|password|passwd|credential|api[_-]?key|private[_-]?key)/i;
+
+/** QA guard: Recipes must never bake literal credential values into env; null unsets and placeholders are clean. */
+function validateEnvSecrets(config) {
+  const diagnostics = [];
+  const visit = (value) => {
+    if (typeof value === "string") return;
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const env = value.env;
+    if (env && typeof env === "object" && !Array.isArray(env)) {
+      for (const [key, entry] of Object.entries(env)) {
+        if (entry === null || entry === undefined) continue;
+        if (typeof entry !== "string") continue;
+        if (/^\{[^{}]*\}$/.test(entry.trim())) continue;
+        if (CREDENTIAL_LIKE_ENV_KEY.test(key))
+          diagnostics.push(
+            `env.${key}: credential-like env key must use null (unset) or a placeholder value, not a literal secret`,
+          );
+      }
+    }
+    visit(value.template);
+    visit(value.recover);
+  };
+  visit(config);
+  return diagnostics;
+}
+
+/** QA guard: external-harness profiles must declare an explicit timeout and stay on native auth. */
+function validateActorProfiles(config) {
+  const diagnostics = [];
+  const checkProfile = (profile, timeout) => {
+    if (!profile || typeof profile !== "object" || profile.kind !== "external_harness") return;
+    if (timeout === undefined)
+      diagnostics.push("profile: external_harness recipes must declare an explicit timeout");
+    if (profile.auth_mode !== undefined && profile.auth_mode !== "native")
+      diagnostics.push('profile: external_harness auth_mode must be "native"');
+  };
+  checkProfile(config.profile, config.timeout);
+  const visit = (value, inheritedTimeout) => {
+    if (typeof value === "string") return;
+    if (Array.isArray(value)) {
+      value.forEach((item) => visit(item, inheritedTimeout));
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const timeout = value.timeout !== undefined ? value.timeout : inheritedTimeout;
+    checkProfile(value.profile, timeout);
+    visit(value.template, timeout);
+    visit(value.recover, timeout);
+  };
+  visit(config.template, config.timeout);
+  return diagnostics;
+}
+
 function qaDiagnostics(file, config) {
   const diagnostics = [];
   const warnings = [];
@@ -238,9 +381,12 @@ function qaDiagnostics(file, config) {
     diagnostics.push("recipe.mailbox was removed; use control actions and Trace events");
   if (config.singleton === true && config.async !== true)
     diagnostics.push("singleton: requires async: true");
+  diagnostics.push(...validateKnownRecipeKeys(config));
   diagnostics.push(...validateArtifactDeclarations(config));
   diagnostics.push(...validatePortablePaths(config));
   diagnostics.push(...validateHelperPaths(file, config));
+  diagnostics.push(...validateEnvSecrets(config));
+  diagnostics.push(...validateActorProfiles(config));
   const platformSpecificTemplate = collectTemplateStrings(config.template).some(
     (template) =>
       /(^|\s)(?:systemctl|launchctl|osascript|powershell|pwsh|cmd\.exe|apt|apt-get|dnf|yum|brew|pacman|apk)(\s|$)/i.test(

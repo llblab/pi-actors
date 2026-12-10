@@ -543,7 +543,7 @@ test("Runtime async Recipe tools expose optional run_id", () => {
   const properties = definition.parameters.properties as Record<string, { type?: string }>;
   assert.deepEqual(definition.parameters.required, ["scope"]);
   assert.equal(properties.run_id.type, "string");
-  assert.match(definition.promptSnippet, /Start async template recipe: review/);
+  assert.equal(definition.promptSnippet, "Start review Run");
 });
 
 test("Runtime sync delegated Recipe tools use the resolved contract without ambient Skill lookup", () => {
@@ -565,7 +565,47 @@ test("Runtime sync delegated Recipe tools use the resolved contract without ambi
   );
   assert.deepEqual(definition.parameters.required, []);
   assert.equal(definition.parameters.properties.run_id, undefined);
-  assert.match(definition.promptSnippet, /Execute template recipe: validate_context/);
+  assert.equal(definition.promptSnippet, "Validate context");
+});
+
+test("Runtime tool prompt snippets fall back without an authored description", () => {
+  for (const description of [undefined, "", " \t\r\n "] as (string | undefined)[]) {
+    const asyncRecipe = createRuntimeToolDefinition(
+      {
+        args: ["scope"],
+        defaults: {},
+        description: description as string,
+        recipe: { async: true, name: "review", template: "review {scope}" },
+        name: "review_run",
+        template: "review {scope}",
+      },
+      async () => ({ stdout: "ok", stderr: "", code: 0, killed: false }),
+    );
+    assert.equal(asyncRecipe.promptSnippet, "Start async template recipe: review");
+    const syncRecipe = createRuntimeToolDefinition(
+      {
+        args: ["path"],
+        defaults: { path: "." },
+        description: description as string,
+        recipe: { name: "validate_context", template: "validate {path}" },
+        name: "validate_context",
+        template: "abcd-context/validate-context",
+      },
+      async () => ({ stdout: "ok", stderr: "", code: 0, killed: false }),
+    );
+    assert.equal(syncRecipe.promptSnippet, "Execute template recipe: validate_context");
+    const command = createRuntimeToolDefinition(
+      {
+        args: ["file"],
+        defaults: {},
+        description: description as string,
+        name: "literal_tool",
+        template: "tool {file}",
+      },
+      async () => ({ stdout: "ok", stderr: "", code: 0, killed: false }),
+    );
+    assert.equal(command.promptSnippet, "Execute command template: tool {file}");
+  }
 });
 
 test("Runtime async tools persist inherited policy provenance", async (t) => {

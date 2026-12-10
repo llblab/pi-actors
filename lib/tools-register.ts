@@ -37,6 +37,9 @@ export function createRegisterToolDefinition<TContext>(
         defaults: looseObjectSchema(
           Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.defaults,
         ),
+        disabled: booleanSchema(
+          Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.disabled,
+        ),
         draft: stringSchema(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.draft),
         from: stringSchema(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.from),
         name: stringSchema(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.name),

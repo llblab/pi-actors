@@ -11,6 +11,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { listSkillRecipes } from "./fixtures/skill-recipes.ts";
+import type { CommandTemplateConfig } from "../lib/command-templates.ts";
+import * as Schema from "../lib/schema.ts";
 import {
   buildRecipeContextRecords,
   createActiveSkillRecipeContext,
@@ -978,6 +980,7 @@ test("Swarm capability pack exposes the exact migrated inventory", () => {
     "swarm/quorum-review",
     "swarm/research-synthesis",
     "swarm/review-readiness",
+    "swarm/subagent",
     "swarm/subagent-artifact",
     "swarm/subagent-checkpoint",
     "swarm/subagent-conflict-report",
@@ -1020,7 +1023,7 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
   const components = listSkillRecipes(packageSkillContext);
-  assert.equal(components.length, 49);
+  assert.equal(components.length, 52);
   for (const component of components) {
     const config = readPackageRecipe(component.file);
     assert.ok(config, `${component.identity} should resolve`);
@@ -1203,6 +1206,389 @@ test("Template recipe imports reject cycles", async () => {
       JSON.stringify({ imports: { a: "a.json" }, template: "echo b" }),
     );
     assert.throws(() => readResolvedRecipeConfig(a), /Cyclic recipe import/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipes preserve declarative cwd, stdin and env with placeholder discovery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const file = join(root, "context.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        template: {
+          cwd: "{workdir:path}",
+          stdin: "{text}",
+          env: { CI: "1", OPENAI_API_KEY: null, MARKER: "{marker:int}" },
+          template: "echo ready",
+        },
+      }),
+    );
+    const config = readResolvedRecipeConfig(file);
+    assert.ok(config);
+    const node = config.template as Record<string, unknown>;
+    assert.equal(node.cwd, "{workdir:path}");
+    assert.equal(node.stdin, "{text}");
+    assert.deepEqual(node.env, {
+      CI: "1",
+      OPENAI_API_KEY: null,
+      MARKER: "{marker:int}",
+    });
+    assert.deepEqual(
+      Schema.getTemplatePlaceholderNames(
+        config.template as unknown as CommandTemplateConfig,
+      ).sort(),
+      ["marker", "text", "workdir"],
+    );
+    assert.deepEqual(
+      Schema.getTemplateArgTypes(
+        config.template as unknown as CommandTemplateConfig,
+      ),
+      {
+        workdir: { kind: "path" },
+        marker: { kind: "int" },
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipe top-level cwd, stdin and env merge into the template envelope", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const file = join(root, "envelope.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        cwd: "{base}",
+        stdin: "{text}",
+        env: { CI: "1", OPENAI_API_KEY: null },
+        template: "echo {base}",
+      }),
+    );
+    const config = readResolvedRecipeConfig(file);
+    assert.ok(config);
+    assert.equal(config.cwd, "{base}");
+    assert.equal(config.stdin, "{text}");
+    assert.deepEqual(config.env, { CI: "1", OPENAI_API_KEY: null });
+    const node = config.template as Record<string, unknown>;
+    assert.equal(node.cwd, "{base}");
+    assert.equal(node.stdin, "{text}");
+    assert.deepEqual(node.env, { CI: "1", OPENAI_API_KEY: null });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipe when comparisons declare data args without coercing them to booleans", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const file = join(root, "compare.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        template: {
+          defaults: {},
+          template: [
+            { when: "profile == agy-neon-high", template: "echo agy" },
+            { when: "{model} != pi", template: "echo other" },
+            { when: "enabled", template: "echo legacy" },
+          ],
+        },
+      }),
+    );
+    const config = readResolvedRecipeConfig(file);
+    assert.ok(config);
+    const names = Schema.getTemplatePlaceholderNames(
+      config.template as unknown as CommandTemplateConfig,
+    ).sort();
+    assert.deepEqual(names, ["enabled", "model", "profile"]);
+    // A compared bare name is discovered as data; only a bare guard keeps the legacy boolean default.
+    assert.deepEqual(
+      Schema.getRequiredToolArgNames(config.template as unknown as CommandTemplateConfig),
+      new Set(["model", "profile"]),
+    );
+    assert.deepEqual(
+      Schema.getTemplateArgTypes(config.template as unknown as CommandTemplateConfig),
+      { enabled: { kind: "bool" } },
+    );
+    const args = Schema.getToolArgNames(config.template as unknown as CommandTemplateConfig);
+    assert.deepEqual(args.sort(), ["enabled", "model", "profile"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipes preserve and validate declarative result_extract with placeholder discovery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const file = join(root, "extract.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        result_extract: {
+          from: "file",
+          path: "{answer_dir}/final.md",
+          format: "json",
+          text_path: "response",
+          status_path: "status",
+          ok_values: ["SUCCESS"],
+        },
+        template: "echo extract",
+      }),
+    );
+    const config = readResolvedRecipeConfig(file);
+    assert.ok(config);
+    assert.deepEqual(config.result_extract, {
+      format: "json",
+      from: "file",
+      ok_values: ["SUCCESS"],
+      path: "{answer_dir}/final.md",
+      status_path: "status",
+      text_path: "response",
+    });
+    assert.deepEqual(
+      Schema.getTemplatePlaceholderNames(
+        config.template as unknown as CommandTemplateConfig,
+      ).sort(),
+      ["answer_dir"],
+    );
+    const nested = join(root, "nested.json");
+    await writeFile(
+      nested,
+      JSON.stringify({
+        template: {
+          result_extract: { from: "stdout", format: "text" },
+          template: "echo nested",
+        },
+      }),
+    );
+    const nestedConfig = readResolvedRecipeConfig(nested);
+    assert.ok(nestedConfig);
+    const node = nestedConfig.template as Record<string, unknown>;
+    assert.deepEqual(node.result_extract, { format: "text", from: "stdout" });
+    for (const result_extract of [
+      { from: "file" },
+      { from: "stdout", format: "json" },
+      { from: "stdout", extract_result: true },
+    ]) {
+      const invalid = join(root, `invalid-${String(Math.random()).slice(2)}.json`);
+      await writeFile(
+        invalid,
+        JSON.stringify({ result_extract, template: "echo invalid" }),
+      );
+      assert.throws(() => readResolvedRecipeConfig(invalid));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipes refuse protected delivery-lineage env overrides at admission", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    let index = 0;
+    for (const key of [
+      "PI_ACTORS_DELIVERY_OWNER_ID",
+      "PI_ACTORS_DELIVERY_PARENT_RUN",
+      "PI_ACTORS_DELIVERY_PARENT_INSTANCE",
+      "PI_ACTORS_DELIVERY_PARENT_STATE_DIR",
+    ]) {
+      for (const value of ["spoof", null]) {
+        const file = join(root, `protected-${(index += 1)}.json`);
+        await writeFile(
+          file,
+          JSON.stringify({ env: { [key]: value }, template: "echo ok" }),
+        );
+        assert.throws(
+          () => readResolvedRecipeConfig(file),
+          /kernel delivery lineage/,
+        );
+      }
+    }
+    const nested = join(root, "nested.json");
+    await writeFile(
+      nested,
+      JSON.stringify({
+        template: [
+          { env: { PI_ACTORS_DELIVERY_PARENT_RUN: "spoof" }, template: "echo x" },
+        ],
+      }),
+    );
+    assert.throws(() => readResolvedRecipeConfig(nested), /kernel delivery lineage/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipes reject invalid declarative execution context", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const cases: Array<[string, unknown, RegExp]> = [
+      ["cwd-number.json", { cwd: 5, template: "echo ok" }, /Recipe cwd must be a string/],
+      ["stdin-array.json", { stdin: [], template: "echo ok" }, /Recipe stdin must be a string/],
+      ["env-string.json", { env: "PATH=x", template: "echo ok" }, /plain object/],
+      ["env-value.json", { env: { A: 5 }, template: "echo ok" }, /string or null/],
+      ["env-name.json", { env: { "A=B": "x" }, template: "echo ok" }, /variable name/],
+      [
+        "env-node.json",
+        { template: { env: { X: true }, template: "echo ok" } },
+        /string or null/,
+      ],
+    ];
+    for (const [name, recipe, pattern] of cases) {
+      const file = join(root, name);
+      await writeFile(file, JSON.stringify(recipe));
+      assert.throws(() => readResolvedRecipeConfig(file), pattern, name);
+    }
+    const skillDir = join(root, "cwd-skill-dir.json");
+    await writeFile(
+      skillDir,
+      JSON.stringify({ cwd: "{skill_dir}/work", template: "echo ok" }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(skillDir),
+      /skill_dir} outside an owning Skill directory/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipe imports and direct delegation preserve declarative execution context", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const child = join(root, "child.json");
+    await writeFile(
+      child,
+      JSON.stringify({
+        env: { CI: "1" },
+        cwd: "work",
+        stdin: "{text}",
+        template: "echo child",
+      }),
+    );
+    const parent = join(root, "parent.json");
+    await writeFile(
+      parent,
+      JSON.stringify({
+        imports: { child: { from: "child.json" } },
+        template: [{ name: "child" }],
+      }),
+    );
+    const parentConfig = readResolvedRecipeConfig(parent);
+    assert.ok(parentConfig);
+    const importedNode = (parentConfig.template as unknown[])[0] as Record<
+      string,
+      unknown
+    >;
+    assert.equal(importedNode.cwd, "work");
+    assert.equal(importedNode.stdin, "{text}");
+    assert.deepEqual(importedNode.env, { CI: "1" });
+
+    const delegate = join(root, "delegate.json");
+    await writeFile(
+      delegate,
+      JSON.stringify({
+        env: { CI: "1", OPENAI_API_KEY: null },
+        template: "echo delegated",
+      }),
+    );
+    const wrapper = join(root, "wrapper.json");
+    await writeFile(wrapper, JSON.stringify({ template: "delegate.json" }));
+    const wrapperConfig = readResolvedRecipeConfig(wrapper);
+    assert.ok(wrapperConfig);
+    const delegatedNode = wrapperConfig.template as Record<string, unknown>;
+    assert.deepEqual(delegatedNode.env, { CI: "1", OPENAI_API_KEY: null });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Template recipes preserve validated actor profile metadata on the Recipe and branch nodes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipe-profile-"));
+  try {
+    const harnessProfile = {
+      kind: "external_harness" as const,
+      harness: "antigravity",
+      binary: "agy",
+      harness_version: "1.5.27",
+      model: "gemini-4-neon-high",
+      reasoning: "high",
+      capabilities: ["research", "execution"],
+      isolation: "sandbox",
+      auth_mode: "native" as const,
+      check_command: "agy usage --output-format json",
+    };
+    const recipe = join(root, "enrolled.json");
+    await writeFile(
+      recipe,
+      JSON.stringify({
+        description: "Enrolled subagent profiles",
+        timeout: 600000,
+        profile: harnessProfile,
+        template: [
+          { when: "profile == agy", profile: { kind: "builtin" as const, harness: "pi" }, template: "pi -p {prompt}" },
+          { when: "profile != agy", template: "agy --prompt {prompt}" },
+        ],
+      }),
+    );
+    const config = readResolvedRecipeConfig(recipe)!;
+    assert.deepEqual(config.profile, harnessProfile);
+    assert.equal(config.timeout, 600000);
+    // The Recipe-level profile rides the root command-template envelope around the sequence.
+    const root0 = config.template as { profile?: unknown; template: CommandTemplateConfig[] };
+    assert.deepEqual(root0.profile, harnessProfile);
+    assert.deepEqual(
+      (root0.template[0] as { profile?: unknown }).profile,
+      { kind: "builtin", harness: "pi" },
+    );
+    assert.equal((root0.template[1] as { profile?: unknown }).profile, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Template recipes reject invalid actor profiles at admission", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipe-profile-"));
+  try {
+    const top = join(root, "bad-top.json");
+    await writeFile(
+      top,
+      JSON.stringify({
+        profile: { kind: "daemon", harness: "pi" },
+        template: "echo ok",
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(top),
+      /profile\.kind must be "external_harness" or "builtin"/,
+    );
+    const nested = join(root, "bad-nested.json");
+    await writeFile(
+      nested,
+      JSON.stringify({
+        template: [{ profile: { kind: "builtin", harness: " " }, template: "echo x" }],
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(nested),
+      /profile\.harness must be a non-empty string/,
+    );
+    const authMode = join(root, "bad-auth.json");
+    await writeFile(
+      authMode,
+      JSON.stringify({
+        template: { profile: { kind: "external_harness", harness: "agy", auth_mode: "api_key" }, template: "echo x" },
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(authMode),
+      /profile\.auth_mode must be "native"/,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

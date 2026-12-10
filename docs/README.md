@@ -13,7 +13,8 @@ Living index of all documentation in the `/docs` directory.
 - [actor-inspector.md](./actor-inspector.md) — Owner-filtered actor-instance navigation through Recipe, Trace, and Status
 - [inspection.md](./inspection.md) — `actors_inspect`: the Run list, one Run's summary, authorization and failures
 - [capability-memory.md](./capability-memory.md) — Where Recipes live: Skill component, agent tool, draft or inline template
-- [tool-registry.md](./tool-registry.md) — Local `pi-actors` registry storage and `actors_tool_register` adaptation
+- [tool-registry.md](./tool-registry.md) — Local `pi-actors` registry storage, Active Recipe Memory (`description` → `promptSnippet`), `disabled` lifecycle, and `actors_tool_register` adaptation
+- [external-harness-actors.md](./external-harness-actors.md) — Unified `subagent` top-level Recipe tool/configurator (`~/.pi/agent/recipes/subagent.json`), harness-agnostic Recipe primitives (`cwd`, `stdin`, `env`, `when ==/!=`, `result_extract`, `profile`, `disabled`), and Antigravity (`agy`) case study
 - [recipe-library.md](./recipe-library.md) — Packaged standard recipe library such as async subagents, coordinator pipelines, utilities, and music playback
 - [releasing.md](./releasing.md) — Guarded tag validation, npm Trusted Publisher setup, registry verification, and GitHub Release convergence
 

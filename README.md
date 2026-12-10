@@ -90,7 +90,7 @@ With `run`, one summary: status, recipe, start and finish, exit code, the last e
 
 ### `actors_tool_register`
 
-Persist a maintained Recipe with `actors_tool_register name=<tool> from=<skill>/<recipe> defaults={...}`, or register a trusted command through the separate `template` mode. Definitions live under `~/.pi/agent/recipes`. Treat an exposed tool as callable in the current session only when the result reports `callable_now: true`; persistence, Recipe spawning, and registered-tool invocation are distinct states.
+Persist a maintained Recipe with `actors_tool_register name=<tool> from=<skill>/<recipe> defaults={...}`, or register a trusted command through the separate `template` mode. Definitions live under `~/.pi/agent/recipes`. Treat an exposed tool as callable in the current session only when the result reports `callable_now: true`; persistence, Recipe spawning, and registered-tool invocation are distinct states. `update=true` with `disabled=true` or `disabled=false` toggles a persisted definition without deleting it. A Recipe with an authored `description` shows that description as the tool's context snippet instead of the generic fallback.
 
 ## Recipe
 
@@ -99,8 +99,13 @@ Recipes can declare:
 - named typed args, inline fallbacks, configuration `defaults`, and composition `values`;
 - imports and command-template composition;
 - retry, failure, recovery, repeat, concurrency, and timeout policy;
+- working directory (`cwd`), explicit `stdin` input, and an `env` overlay that can set a variable or unset one with `null`;
+- `when` equality dispatch between branches and fail-closed `result_extract` of the final answer from a plain stream, a JSON envelope, or a declared file;
+- non-executing `profile` provenance for inspection, and `disabled` for a persisted but inactive Recipe;
 - artifact paths;
 - `control: ["action"]` only for inputs a service actually consumes.
+
+With the `swarm` Skill active, extension initialization seeds `~/.pi/agent/recipes/subagent.json` from the bundled `swarm/subagent` Recipe when that file does not exist, so `subagent` is a callable tool in every session. Its `description` and `profile:enum(...)` name the enrolled Pi and external-harness profiles; enrolling or updating one belongs to the `swarm` Skill. The seed never overwrites an existing, customized, or disabled file, and deleting it re-seeds the starter, so `disabled: true` is the durable off switch.
 
 Example controlled Recipe:
 
@@ -231,6 +236,7 @@ Useful entry points include:
 - `project-work/repo-health`
 - `project-work/release-readiness`
 - `swarm/quorum-review`
+- `swarm/subagent` — seeded starter behind the persistent `subagent` tool and its enrolled profiles
 - `actors/file-write` — save a step's output to your own path
 - `music-player/playback` — singleton controlled playback service
 - `actors/resource-locker` — optional controlled resource-lock service

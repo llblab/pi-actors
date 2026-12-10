@@ -35,6 +35,11 @@ import {
 import test, { type TestContext } from "node:test";
 import { parseDocument } from "yaml";
 import { readObservedTrace, readTraceTail } from "./fixtures/trace-tail.ts";
+import {
+  capturedSecretMask,
+  createRunRecipeEvidenceRedactor,
+  projectRunRecipe,
+} from "../lib/recipe-projection.ts";
 import { fixtureRunDir, startFixtureRun } from "./fixtures/flat-launch.ts";
 import {
   describe,
@@ -1561,6 +1566,176 @@ test("Async runs write state files and finish", async () => {
   }
 });
 
+test("Async runs publish a declared JSON actor response and keep the raw step capture", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-json-"));
+  const stateDir = fixtureRunDir(root, "extract-json");
+  let settled = false;
+  try {
+    const envelope = join(root, "agy.mjs");
+    await writeFile(
+      envelope,
+      'process.stdout.write(JSON.stringify({ status: "SUCCESS", response: "CLEAN ANSWER", conversation_id: "c-1" }));',
+    );
+    startFixtureRun(root, {
+      run_id: "extract-json",
+      template: {
+        defaults: { profile: "agy" },
+        template: [
+          { when: "profile == pi", template: `${JSON.stringify(process.execPath)} -e "console.log('pi branch')"` },
+          {
+            result_extract: {
+              from: "stdout",
+              format: "json",
+              ok_values: ["SUCCESS"],
+              status_path: "status",
+              text_path: "response",
+            },
+            template: `${JSON.stringify(process.execPath)} ${JSON.stringify(envelope)}`,
+            when: "profile == agy",
+          },
+          { when: "profile != agy", template: `${JSON.stringify(process.execPath)} -e "console.log('other branch')"` },
+        ],
+      },
+    }, root);
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 0);
+    assert.equal(getRunStatus(stateDir).status, "done");
+    const output = result.output as Readonly<import("../lib/runs-outcomes.ts").RunPrimaryTextOutput>;
+    assert.equal(output.text_basis, "actor_response");
+    assert.equal(output.preview, "CLEAN ANSWER");
+    assert.equal(await readFile(output.source.path, "utf8"), "CLEAN ANSWER");
+    assert.match(
+      await readFile(join(stateDir, "step-1.stdout.txt"), "utf8"),
+      /"status":"SUCCESS"/,
+    );
+    const evidence = JSON.parse(
+      await readFile(join(stateDir, "steps.json"), "utf8"),
+    );
+    assert.equal(evidence.commands.length, 1);
+    assert.equal(evidence.commands[0].id, "command-001");
+    assert.deepEqual(evidence.commands[0].attempts[0].stdout, {
+      path: "step-1.stdout.txt",
+      bytes: Buffer.byteLength(await readFile(join(stateDir, "step-1.stdout.txt"), "utf8")),
+    });
+    await waitForRunProcessExit(stateDir);
+    settled = true;
+  } finally {
+    if (settled) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Async runs publish a declared result file and keep the raw step capture", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-file-"));
+  const stateDir = fixtureRunDir(root, "extract-file");
+  const script = join(root, "codex.mjs");
+  let settled = false;
+  try {
+    await writeFile(
+      script,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const stateDir = process.argv[2];',
+        'console.log("raw harness progress log");',
+        'writeFileSync(join(stateDir, "final.md"), "# Final\\nclean file answer\\n");',
+      ].join("\n"),
+    );
+    startFixtureRun(root, {
+      run_id: "extract-file",
+      template: {
+        result_extract: { format: "text", from: "file", path: "{state_dir}/final.md" },
+        template: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} {state_dir}`,
+      },
+    }, root);
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 0);
+    const output = result.output as Readonly<import("../lib/runs-outcomes.ts").RunPrimaryTextOutput>;
+    assert.equal(output.text_basis, "actor_response");
+    assert.equal(output.preview, "# Final\nclean file answer\n");
+    assert.equal(await readFile(output.source.path, "utf8"), "# Final\nclean file answer\n");
+    assert.match(
+      await readFile(join(stateDir, "step-1.stdout.txt"), "utf8"),
+      /raw harness progress log/,
+    );
+    await waitForRunProcessExit(stateDir);
+    settled = true;
+  } finally {
+    if (settled) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Async runs keep an explicit identity result_extract bound as the actor response", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-identity-"));
+  const stateDir = fixtureRunDir(root, "extract-identity");
+  let settled = false;
+  try {
+    startFixtureRun(root, {
+      run_id: "extract-identity",
+      template: {
+        result_extract: { from: "stdout", format: "text" },
+        template: `${JSON.stringify(process.execPath)} -e "process.stdout.write('IDENTICAL ANSWER')"`,
+      },
+    }, root);
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 0);
+    const output = result.output as Readonly<import("../lib/runs-outcomes.ts").RunPrimaryTextOutput>;
+    // An explicit extraction is the answer even when its text equals the captured stream.
+    assert.equal(output.text_basis, "actor_response");
+    assert.equal(await readFile(join(stateDir, "stdout.txt"), "utf8"), "IDENTICAL ANSWER");
+    await waitForRunProcessExit(stateDir);
+    settled = true;
+  } finally {
+    if (settled) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Async runs fail closed when a declared result extraction rejects an exit-zero envelope", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-error-"));
+  const stateDir = fixtureRunDir(root, "extract-timeout");
+  let settled = false;
+  try {
+    const envelope = join(root, "agy-timeout.mjs");
+    await writeFile(
+      envelope,
+      'process.stdout.write(JSON.stringify({ status: "TIMEOUT", response: "partial output" }));',
+    );
+    startFixtureRun(root, {
+      run_id: "extract-timeout",
+      template: {
+        result_extract: {
+          from: "stdout",
+          format: "json",
+          ok_values: ["SUCCESS"],
+          status_path: "status",
+          text_path: "response",
+        },
+        template: `${JSON.stringify(process.execPath)} ${JSON.stringify(envelope)}`,
+      },
+    }, root);
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 1);
+    assert.equal(getRunStatus(stateDir).status, "failed");
+    assert.match(
+      await readFile(join(stateDir, "stderr.txt"), "utf8"),
+      /result_extract failed: status "TIMEOUT" is not in ok_values/,
+    );
+    // The rejected envelope stays as the raw captured step output, never as the answer.
+    assert.match(
+      await readFile(join(stateDir, "step-1.stdout.txt"), "utf8"),
+      /"status":"TIMEOUT"/,
+    );
+    assert.equal(existsSync(join(stateDir, "stdout.txt")), false);
+    const evidence = JSON.parse(
+      await readFile(join(stateDir, "steps.json"), "utf8"),
+    );
+    assert.deepEqual(evidence.commands[0].attempts[0].stdout.path, "step-1.stdout.txt");
+    await waitForRunProcessExit(stateDir);
+    settled = true;
+  } finally {
+    if (settled) await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Async review evidence rejects marker prefixes", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-review-marker-"));
   const stateDir = fixtureRunDir(root, "review-marker");
@@ -2830,6 +3005,139 @@ test("Real ordinary Runs publish their own output files once and never retry a f
       if (pid && !settled) throw Error("Captured fixture runner exit remains unproven; retaining state");
       await rm(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("Run recipe projection preserves env null unsets and redacts secret literals", () => {
+  const meta = {
+    template: {
+      env: { CI: "1", OPENAI_API_KEY: "sk-projection-secret", OTHER_KEY: null },
+      template: "echo ok",
+    },
+  };
+  const projected = createRunRecipeEvidenceRedactor(meta)({
+    env: {
+      CI: "1",
+      OPENAI_API_KEY: "sk-projection-secret",
+      OTHER_KEY: null,
+      ANTHROPIC_API_KEY: null,
+    },
+  }) as Record<string, unknown>;
+  const env = projected.env as Record<string, unknown>;
+  assert.equal(env.CI, "1");
+  assert.equal(env.OPENAI_API_KEY, "[REDACTED]");
+  assert.equal(env.OTHER_KEY, null);
+  assert.equal(env.ANTHROPIC_API_KEY, null);
+  const mask = capturedSecretMask(meta);
+  assert.equal(
+    mask("token=sk-projection-secret"),
+    "token=[REDACTED]",
+  );
+});
+
+test("Run recipe projection preserves actor profile metadata with privacy intact", () => {
+  const profile = {
+    kind: "external_harness",
+    harness: "antigravity",
+    binary: "agy",
+    harness_version: "1.5.27",
+    model: "gemini-4-neon-high",
+    reasoning: "high",
+    capabilities: ["research", "execution"],
+    isolation: "sandbox",
+    auth_mode: "native",
+    check_command: "agy usage --output-format json",
+  };
+  const meta = {
+    template: {
+      profile,
+      env: { CI: "1", OPENAI_API_KEY: "sk-projection-secret" },
+      template: "echo ok",
+    },
+  };
+  const projected = createRunRecipeEvidenceRedactor(meta)(meta.template) as Record<string, unknown>;
+  // Safe profile fields survive the read-only projection unchanged.
+  assert.deepEqual(projected.profile, profile);
+  const env = projected.env as Record<string, unknown>;
+  assert.equal(env.CI, "1");
+  // Existing secret privacy still applies beside the preserved profile.
+  assert.equal(env.OPENAI_API_KEY, "[REDACTED]");
+  // The Inspector Recipe view projects the same captured template read-only.
+  const view = projectRunRecipe(meta as Record<string, unknown>);
+  assert.deepEqual(
+    (view.launch.template as Record<string, unknown>).profile,
+    profile,
+  );
+});
+
+test("Async runs apply declarative cwd, large stdin and env with lineage intact", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-context-"));
+  const workRoot = await mkdtemp(join(tmpdir(), "pi-actors-runs-context-work-"));
+  const stateDir = fixtureRunDir(root, "exec-context");
+  const previousKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "ambient-paid-key";
+  try {
+    const line = "\u{1F30D} stdin payload line for declarative transport";
+    const prompt = `${line}\r\n`.repeat(3000);
+    assert.ok(Buffer.byteLength(prompt) > 128 * 1024);
+    // The helper lives in a file: command templates expand {...} placeholders, so a
+    // brace-bearing inline "-e" script would be parsed as template content.
+    const helper = join(root, "read-context.mjs");
+    await writeFile(
+      helper,
+      [
+        "const chunks = [];",
+        "process.stdin.on('data', (chunk) => chunks.push(chunk));",
+        "process.stdin.on('end', () => {",
+        "  const buf = Buffer.concat(chunks);",
+        "  let crlf = 0;",
+        "  for (let i = 0; i + 1 < buf.length; i += 1)",
+        "    if (buf[i] === 13 && buf[i + 1] === 10) crlf += 1;",
+        "  process.stdout.write(JSON.stringify({",
+        "    cwd: process.cwd(),",
+        "    marker: process.env.PI_ACTORS_TEST_MARKER,",
+        "    openai: typeof process.env.OPENAI_API_KEY,",
+        "    lineage: process.env.PI_ACTORS_DELIVERY_OWNER_ID,",
+        "    bytes: buf.length,",
+        "    crlf,",
+        "  }));",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    const meta = startFixtureRun(
+      root,
+      {
+        run_id: "exec-context",
+        template: {
+          cwd: workRoot,
+          stdin: "{prompt}",
+          env: {
+            PI_ACTORS_TEST_MARKER: "context-ok",
+            OPENAI_API_KEY: null,
+          },
+          template: `${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}`,
+        },
+        values: { prompt },
+      },
+      process.cwd(),
+    );
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 0);
+    const observed = JSON.parse(
+      await readFile(join(stateDir, "stdout.txt"), "utf8"),
+    );
+    assert.equal(await realpath(observed.cwd), await realpath(workRoot));
+    assert.equal(observed.marker, "context-ok");
+    assert.equal(observed.openai, "undefined");
+    assert.equal(observed.lineage, meta.delivery_owner_id);
+    assert.equal(observed.bytes, Buffer.byteLength(prompt));
+    assert.equal(observed.crlf, 3000);
+  } finally {
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+    await rm(root, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true });
   }
 });
 

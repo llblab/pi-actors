@@ -9,6 +9,22 @@ A Recipe is a reusable executable definition. Address a maintained component as 
 3. Choose the execution boundary. `actors_spawn` runs either kind as a Run. Set `async: true` when a future registered tool needs to return a Run receipt rather than wait inline. Declare `artifacts` only for files the workload is meant to write; a declaration alone does not create one. Give outputs their own path, not a runtime record such as `steps.json`, `endpoint.json`, `controls.jsonl` or `launch-request-<digest>.json` at the Run root.
 4. Spawn the explicit file with small inputs and a disposable output path. Read the completion, then verify the artifact or refusal you expected. A validation pass alone does not execute the workload. Register or publish only if requested.
 
+## Actor profile metadata
+
+A Recipe or template node may declare a non-executing `profile` block (`kind`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode`, `check_command`) as machine-readable actor provenance for inspection and risk labeling; the runtime never executes it. An `external_harness` profile must declare an explicit `timeout` on its node or an enclosing node, allows `auth_mode: "native"` only, and adds `risk.network` / `risk.external_side_effect` labels to the Recipe. `actors_inspect` and Skill Recipe QA project it read-only under the existing privacy rules.
+
+## Execution context and dispatch
+
+A command-template node may also declare:
+
+- `cwd` — working directory for that command, placeholder-expanded; a relative value resolves against the launch cwd, and a missing or non-directory target fails closed. Needed for harnesses without a working-directory flag and for parallel write isolation.
+- `stdin` — UTF-8 text template fed to the command's stdin, for example `"{prompt}"`. Without it, a leaf still ignores stdin and sequence piping is unchanged. Use it when a prompt is too large for argv limits or the tool reads stdin natively.
+- `env` — child-environment overlay. A string sets a placeholder-expanded variable; `null` unsets an inherited one, which is how ambient provider API keys are removed so only native auth can answer. The runtime's own `PI_ACTORS_DELIVERY_*` lineage is immutable: admission rejects setting or unsetting it, and the runner re-applies it last.
+- `when` — run or skip the node. A placeholder is truthy/falsy, or compare exactly: `"profile == agy-high"`, `"{profile} != pi"`, with optional single or double quotes on the right literal. A skipped step emits no command and does not hand later steps an empty stdin.
+- `result_extract` — select the Run's final answer: `from: "stdout" | "file"` (`path` required for `file`), `format: "text" | "json"`, `text_path` as a dot path, and optional `status_path` + `ok_values` and/or `error_path`. The extracted text is published as the Run output with `actor_response` basis while raw step output stays in its own capture. A missing file, invalid JSON, missing string field, or error/non-OK status fails the Run instead of publishing a partial answer.
+
+QA rejects unknown Recipe or node keys, so a misspelled declaration fails instead of silently doing nothing.
+
 ## Direct delegation
 
 Use direct delegation when the root remains fundamentally the same capability under a different persistent name, description, or caller default:

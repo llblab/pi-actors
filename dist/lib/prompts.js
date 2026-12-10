@@ -38,6 +38,7 @@ export const REGISTER_TOOL_PARAM_DESCRIPTIONS = {
     templateNull: "Delete the tool when template is null.",
     args: "Optional comma-separated placeholder declarations. Usually omit because args are derived from template placeholders. Interactive shorthand defaults are accepted and normalized. Example: file,lang,mode=fast",
     update: "Set to true to overwrite an existing tool registration.",
+    disabled: "Set true with update=true to disable a persisted tool without deleting its Recipe, or false with update=true to re-enable it.",
 };
 export function formatRegisteredToolPromptSnippet(template) {
     const rendered = typeof template === "string" ? template : JSON.stringify(template);
@@ -47,4 +48,24 @@ export function formatRecipeToolPromptSnippet(recipe, asyncRecipe) {
     return asyncRecipe
         ? `Start async template recipe: ${recipe}`
         : `Execute template recipe: ${recipe}`;
+}
+/**
+ * Authored Recipe description projected into Pi <tools>: one collapsed single-line
+ * snippet bounded at 2048 characters, with the generic recipe/command-template
+ * snippet only as fallback when the description is absent or whitespace-only.
+ */
+export function formatToolPromptSnippet(description, fallback) {
+    if (typeof description === "string") {
+        const collapsed = description.replace(/\s+/gu, " ").trim();
+        if (collapsed) {
+            if (collapsed.length > 2048) {
+                let cut = 2047;
+                if (collapsed.charCodeAt(cut) >= 0xdc00 && collapsed.charCodeAt(cut) <= 0xdfff)
+                    cut -= 1;
+                return collapsed.slice(0, cut) + "…";
+            }
+            return collapsed;
+        }
+    }
+    return fallback();
 }

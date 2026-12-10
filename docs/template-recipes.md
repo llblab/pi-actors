@@ -114,7 +114,7 @@ A Recipe may place command-template execution fields beside `template`, and any 
 | `parallel` | boolean | `false` | Runs an array node concurrently instead of sequentially. |
 | `concurrency` | positive integer or placeholder | unlimited | Caps simultaneous children of a parallel node. |
 | `min_successful` | non-negative integer or placeholder | none | Requires a minimum count of successful branches with non-empty stdout. |
-| `when` | boolean or expression | `true` | Skips the node when its guard resolves false. |
+| `when` | boolean or expression | `true` | Skips the node when its guard resolves false; exact `==` / `!=` comparisons are supported. |
 | `timeout` | milliseconds or placeholder | `0` / unbounded | Terminates an execution attempt after a positive duration. |
 | `delay` | milliseconds or placeholder | `0` | Waits before starting the node. |
 | `retry` | positive integer or placeholder | `1` | Sets total attempts, including the first attempt. |
@@ -123,6 +123,17 @@ A Recipe may place command-template execution fields beside `template`, and any 
 | `repeat` | non-negative integer or expression | none | Repeats a node, exposing the current index to placeholders. |
 | `accept_output` | supported semantic contract | none | Applies fail-closed semantic validation to otherwise successful stdout. |
 | `output` | string selector | `stdout` | Selects the result channel returned by the graph. |
+| `cwd` | path or placeholder | launch cwd | Working directory for the node; a relative value resolves against the launch cwd and a missing or non-directory target fails closed. |
+| `stdin` | string | none | UTF-8 input template fed to the node's stdin. Omitted keeps implicit sequence piping and ignores stdin for a leaf. |
+| `env` | map of string or `null` | `{}` | Child-environment overlay: a string sets, `null` unsets. Runtime lineage variables cannot be set or unset. |
+| `result_extract` | extraction descriptor | none | Fail-closed selection of the final text result from `stdout` or a declared file; see [Result extraction](./command-templates.md#result-extraction). |
+| `profile` | object | none | Non-executing actor provenance for inspection and risk labels; see [Actor profile metadata](#actor-profile-metadata). |
+
+An unknown Recipe or node key is a validation error, so a misspelled field such as `working_dir` or `extract_result` fails instead of silently doing nothing.
+
+### Actor Profile Metadata
+
+A Recipe or node may carry a non-executing `profile` block (`kind`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode`, `check_command`). It is validated at admission, projected read-only by inspection, and never executed. An `external_harness` profile requires an explicit `timeout`, allows `auth_mode: "native"` only, and adds network / external-side-effect risk labels. See [external harness actors](./external-harness-actors.md).
 
 Keep Recipe metadata at the file level and execution behavior near the node it controls. For object form, place `template` last so readers encounter contract and execution flags before executable content.
 
@@ -320,7 +331,7 @@ Validate all maintained Skill Recipes:
 node skills/actors/scripts/validate-recipe.mjs skills --skills --qa --summary
 ```
 
-Validation checks file size, filename identity, JSON/Markdown compilation, argument contracts, imports, cycles and depth, runtime origins, Control, artifacts, portable paths, helper targets, and platform notes. Recipe files larger than 1 MiB and import graphs deeper than 32 levels fail closed.
+Validation checks file size, filename identity, JSON/Markdown compilation, argument contracts, imports, cycles and depth, runtime origins, Control, artifacts, portable paths, helper targets, platform notes, and unknown Recipe or command-template keys. Recipe files larger than 1 MiB and import graphs deeper than 32 levels fail closed.
 
 ## Related
 

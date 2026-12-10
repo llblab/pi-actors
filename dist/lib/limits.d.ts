@@ -16,6 +16,8 @@ export declare const SESSION_EVIDENCE_TEXT_CHARS = 4000;
 export declare const SESSION_EVIDENCE_MAX_TOOL_CALLS = 100;
 /** Shared bound for checked reads of Run metadata, result records, and execution manifests; not a write quota. */
 export declare const RUN_RECORD_READ_MAX_BYTES: number;
+/** Bounded read of one declared `result_extract` file; larger answers belong in declared artifacts. */
+export declare const RUN_RESULT_EXTRACT_MAX_BYTES: number;
 export declare const TRACE_EVENT_MAX_BYTES: number;
 export declare const TRACE_EVENT_MAX_READ = 200;
 export declare const TRACE_JOURNAL_MAX_EVENTS = 2048;

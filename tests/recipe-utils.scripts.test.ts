@@ -6,9 +6,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
 import type { SpawnSyncOptionsWithStringEncoding } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -22,6 +22,9 @@ const projectScript = fileURLToPath(
 );
 const actorScript = fileURLToPath(
   new URL("../skills/actors/scripts/run-utils.mjs", import.meta.url),
+);
+const ghWatchScript = fileURLToPath(
+  new URL("../skills/project-work/scripts/gh-watch.mjs", import.meta.url),
 );
 
 function runScript(
@@ -268,6 +271,70 @@ test("actor run-utils summary reads live progress status over static run status"
       rows.find((row: { run: string }) => row.run === "active")?.status,
       "running",
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("gh-watch suppresses intermediate --watch ticks, prints only final summary, and preserves exit status", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-gh-watch-"));
+  const binDir = join(root, "bin");
+  const logFile = join(root, "calls.jsonl");
+  try {
+    await mkdir(binDir, { recursive: true });
+    const fakeGhLogic = join(binDir, "fake-gh.mjs");
+    await writeFile(fakeGhLogic, `
+      import { appendFileSync } from "node:fs";
+      const args = process.argv.slice(2);
+      appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+      if (args.includes("--watch") || args[1] === "watch") {
+        process.stdout.write("Refreshing checks status every 30 seconds.\\n".repeat(400));
+        if (process.env.FAKE_GH_FAIL === "1") {
+          process.stderr.write("watch saw failure\\n");
+          process.exit(1);
+        }
+        process.exit(0);
+      }
+      process.stdout.write("FINAL SUMMARY: " + args.join(" ") + "\\n");
+    `);
+    if (process.platform === "win32") {
+      await writeFile(join(binDir, "gh.cmd"), `@echo off\r\n"${process.execPath}" "${fakeGhLogic}" %*\r\n`);
+    } else {
+      const shim = join(binDir, "gh");
+      await writeFile(shim, `#!/bin/sh\nexec "${process.execPath}" "${fakeGhLogic}" "$@"\n`);
+      await chmod(shim, 0o755);
+    }
+    const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+    const env = { ...process.env, [pathKey]: `${binDir}${delimiter}${process.env[pathKey] ?? ""}` };
+
+    const prPass = spawnSync(process.execPath, [ghWatchScript, "pr", "404", "--interval", "15"], { encoding: "utf8", env });
+    assert.equal(prPass.status, 0, prPass.stderr);
+    assert.equal(prPass.stdout, "FINAL SUMMARY: pr checks 404\n");
+    assert.doesNotMatch(prPass.stdout, /Refreshing checks/);
+
+    const runFail = spawnSync(
+      process.execPath,
+      [ghWatchScript, "run", "98765", "--interval", "20", "--repo", "owner/repo"],
+      { encoding: "utf8", env: { ...env, FAKE_GH_FAIL: "1" } },
+    );
+    assert.equal(runFail.status, 1);
+    assert.equal(runFail.stdout, "FINAL SUMMARY: run view 98765 --repo owner/repo\n");
+    assert.match(runFail.stderr, /watch saw failure/);
+    assert.doesNotMatch(runFail.stdout, /Refreshing checks/);
+
+    const calls = (await readFile(logFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(calls, [
+      ["pr", "checks", "404", "--watch", "--interval", "15"],
+      ["pr", "checks", "404"],
+      ["run", "watch", "98765", "--interval", "20", "--exit-status", "--repo", "owner/repo"],
+      ["run", "view", "98765", "--repo", "owner/repo"],
+    ]);
+
+    for (const bad of [[], ["pr"], ["pr", "404", "--interval", "0"], ["run", "1", "--unknown"]]) {
+      const invalid = spawnSync(process.execPath, [ghWatchScript, ...bad], { encoding: "utf8", env });
+      assert.equal(invalid.status, 1);
+      assert.equal(invalid.stdout, "");
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

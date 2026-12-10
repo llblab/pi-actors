@@ -24,6 +24,11 @@ Active Skills provide maintained execution graphs and service definitions. Skill
 
 Callers should own model, thinking, concurrency, quorum, and mission policy. Review pipelines preflight provider/model availability before expensive fanout.
 
+### Subagents and external harnesses
+
+- `swarm/subagent` — the starter behind the persistent `subagent` tool: one `profile:enum(...)` boundary and one pinned `when` branch per enrolled Pi or external-harness profile. See [external harness actors](./external-harness-actors.md).
+- `swarm/subagent-tools` — the maintained Pi subagent cell that composition Recipes reuse.
+
 ### Files
 
 - `actors/file-write` — writes the previous step's output to a caller-chosen path in `create`, `overwrite` or `append` mode. Every Run already keeps its output, so use it only for a file that must live elsewhere.

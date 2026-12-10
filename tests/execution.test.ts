@@ -4,13 +4,16 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { execCommandTemplate } from "../lib/command-templates.ts";
+import {
+  execCommandTemplate,
+  type CommandTemplateResultExtract,
+} from "../lib/command-templates.ts";
 import { executeRegisteredTool } from "../lib/execution.ts";
 import * as Limits from "../lib/limits.ts";
 import type { RegisteredTool } from "../lib/config.ts";
@@ -370,6 +373,302 @@ test("Registered tool execution skips nodes when when guard is false", async () 
   );
   assert.deepEqual(calls, ["first:", "fallback:first", "last:fallback"]);
   assert.deepEqual(result.content, [{ type: "text", text: "\nlast" }]);
+});
+
+test("Registered tool execution keeps stdin and results across skipped when branches", async () => {
+  const calls: Array<{ command: string; stdin: string | undefined }> = [];
+  const result = await executeRegisteredTool(
+    {
+      ...tool,
+      args: [],
+      defaults: {},
+      template: {
+        defaults: { profile: "agy" },
+        template: [
+          { when: "profile == pi", template: "pi-branch" },
+          { when: "{profile} == agy", template: "agy-branch" },
+          { when: "profile != agy", template: "never" },
+        ],
+      },
+    },
+    {},
+    async (command, _args, options) => {
+      calls.push({ command, stdin: options?.stdin });
+      return { stdout: `${command}-output`, stderr: "", code: 0, killed: false };
+    },
+    "/work",
+  );
+  // The skipped first step produced no stdin and the skipped last step left the answer alone.
+  assert.deepEqual(calls, [{ command: "agy-branch", stdin: undefined }]);
+  assert.deepEqual(result.content, [{ type: "text", text: "\nagy-branch-output" }]);
+  assert.equal(result.details.command, "agy-branch");
+  assert.equal(result.details.code, 0);
+});
+
+test("Registered tool execution reports a fully skipped when sequence as empty success", async () => {
+  const result = await executeRegisteredTool(
+    {
+      ...tool,
+      args: [],
+      defaults: {},
+      template: {
+        defaults: { profile: "pi" },
+        template: [
+          { when: "profile == agy", template: "agy-branch" },
+          { when: "profile != pi", template: "other-branch" },
+        ],
+      },
+    },
+    {},
+    async () => {
+      throw new Error("no command may run");
+    },
+    "/work",
+  );
+  assert.equal(result.details.code, 0);
+  assert.deepEqual(result.content, [{ type: "text", text: "\n(no output)" }]);
+});
+
+test("Registered tool execution extracts a declared JSON envelope final answer", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-actors-extract-json-"));
+  try {
+    const script = join(root, "agy.mjs");
+    writeFileSync(
+      script,
+      'process.stdout.write(JSON.stringify({ status: "SUCCESS", response: "CLEAN ANSWER", usage: { total_tokens: 7 } }));',
+    );
+    const result = await executeRegisteredTool(
+      {
+        ...tool,
+        args: [],
+        defaults: {},
+        template: {
+          result_extract: {
+            from: "stdout",
+            format: "json",
+            ok_values: ["SUCCESS"],
+            status_path: "status",
+            text_path: "response",
+          },
+          template: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`,
+        },
+      },
+      {},
+      (command, args, options) =>
+        execCommandTemplate(command, args, {
+          ...options,
+          captureDir: root,
+          captureName: "step-1",
+        }),
+      root,
+    );
+    assert.deepEqual(result.content, [{ type: "text", text: "\nCLEAN ANSWER" }]);
+    assert.equal(result.details.stdoutBytes, Buffer.byteLength("CLEAN ANSWER"));
+    assert.equal(result.details.code, 0);
+    // The raw stream keeps its usage envelope next to the clean answer.
+    assert.match(
+      readFileSync(join(root, "step-1.stdout.txt"), "utf8"),
+      /"status":"SUCCESS"/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Registered tool execution fails closed on declared result_extract errors", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-actors-extract-errors-"));
+  const envelope = (value: unknown) =>
+    `process.stdout.write(${JSON.stringify(JSON.stringify(value))});`;
+  try {
+    const cases: Array<{
+      body: string;
+      extract: CommandTemplateResultExtract;
+      message: RegExp;
+      name: string;
+      reason: string;
+    }> = [
+      {
+        body: envelope({ response: "partial", status: "TIMEOUT" }),
+        extract: {
+          from: "stdout",
+          format: "json",
+          ok_values: ["SUCCESS"],
+          status_path: "status",
+          text_path: "response",
+        },
+        message: /status "TIMEOUT" is not in ok_values/,
+        name: "status",
+        reason: "result_extract_status",
+      },
+      {
+        body: envelope({ is_error: true, result: "partial" }),
+        extract: {
+          error_path: "is_error",
+          format: "json",
+          from: "stdout",
+          text_path: "result",
+        },
+        message: /error_path "is_error" reported true/,
+        name: "error-flag",
+        reason: "result_extract_error",
+      },
+      {
+        body: envelope({ error: "quota exhausted", result: "partial" }),
+        extract: {
+          error_path: "error",
+          format: "json",
+          from: "stdout",
+          text_path: "result",
+        },
+        message: /"quota exhausted"/,
+        name: "error-text",
+        reason: "result_extract_error",
+      },
+      {
+        body: 'process.stdout.write("not json");',
+        extract: { format: "json", from: "stdout", text_path: "response" },
+        message: /JSON output is malformed/,
+        name: "malformed",
+        reason: "result_extract_failed",
+      },
+      {
+        body: envelope(["answer"]),
+        extract: { format: "json", from: "stdout", text_path: "0" },
+        message: /JSON output is not an object/,
+        name: "array",
+        reason: "result_extract_failed",
+      },
+      {
+        body: envelope({ response: { nested: 1 } }),
+        extract: { format: "json", from: "stdout", text_path: "response" },
+        message: /text_path "response" did not resolve to a string/,
+        name: "text-path",
+        reason: "result_extract_failed",
+      },
+    ];
+    for (const item of cases) {
+      const script = join(root, `${item.name}.mjs`);
+      writeFileSync(script, item.body);
+      await assert.rejects(
+        () =>
+          executeRegisteredTool(
+            {
+              ...tool,
+              args: [],
+              defaults: {},
+              template: {
+                result_extract: item.extract,
+                template: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`,
+              },
+            },
+            {},
+            (command, args, options) => execCommandTemplate(command, args, options),
+            root,
+          ),
+        (error: unknown) => {
+          const failure = error as Error & {
+            details?: { code?: number; failureReason?: string };
+          };
+          assert.equal(failure.details?.code, 1, item.name);
+          assert.equal(failure.details?.failureReason, item.reason, item.name);
+          assert.match(failure.message, item.message, item.name);
+          return true;
+        },
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Registered tool execution extracts a declared result file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-actors-extract-file-"));
+  try {
+    writeFileSync(join(root, "final.md"), "# Final\nclean file answer\n");
+    const result = await executeRegisteredTool(
+      {
+        ...tool,
+        args: [],
+        defaults: {},
+        template: {
+          result_extract: { format: "text", from: "file", path: "{answer_file}" },
+          template: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`,
+        },
+      },
+      { answer_file: join(root, "final.md") },
+      (command, args, options) => execCommandTemplate(command, args, options),
+      root,
+    );
+    assert.deepEqual(result.content, [
+      { type: "text", text: "\n# Final\nclean file answer" },
+    ]);
+    assert.equal(result.details.stdoutBytes, Buffer.byteLength("# Final\nclean file answer\n"));
+    const relative = await executeRegisteredTool(
+      {
+        ...tool,
+        args: [],
+        defaults: {},
+        template: {
+          result_extract: { from: "file", path: "final.md" },
+          template: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`,
+        },
+      },
+      {},
+      (command, args, options) => execCommandTemplate(command, args, options),
+      root,
+    );
+    assert.deepEqual(relative.content, result.content);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Registered tool execution fails closed on unusable declared result files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-actors-extract-file-errors-"));
+  try {
+    writeFileSync(join(root, "final.md"), "answer");
+    writeFileSync(join(root, "invalid-utf8.txt"), Buffer.from([0xff, 0xfe, 0xfd]));
+    const symlinked = join(root, "linked.md");
+    if (process.platform !== "win32") symlinkSync(join(root, "final.md"), symlinked);
+    const cases = [
+      { message: /file is missing or unreadable/, path: join(root, "absent.md") },
+      { message: /not a regular file/, path: root },
+      ...(process.platform === "win32"
+        ? []
+        : [{ message: /not a regular file/, path: symlinked }]),
+      { message: /not valid UTF-8/, path: join(root, "invalid-utf8.txt") },
+    ];
+    for (const item of cases) {
+      await assert.rejects(
+        () =>
+          executeRegisteredTool(
+            {
+              ...tool,
+              args: [],
+              defaults: {},
+              template: {
+                result_extract: { from: "file", path: item.path },
+                template: `${JSON.stringify(process.execPath)} -e "process.exit(0)"`,
+              },
+            },
+            {},
+            (command, args, options) => execCommandTemplate(command, args, options),
+            root,
+          ),
+        (error: unknown) => {
+          const failure = error as Error & {
+            details?: { code?: number; failureReason?: string };
+          };
+          assert.equal(failure.details?.code, 1);
+          assert.equal(failure.details?.failureReason, "result_extract_failed");
+          assert.match(failure.message, item.message);
+          return true;
+        },
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("Registered tool execution runs nested object template values", async () => {
@@ -1395,4 +1694,151 @@ test("Primary command selection is an explicit kernel-only pre-format port, not 
   await assert.rejects(executeRegisteredTool(cfg, {}, async () => ({ ...raw, stdout: "short", code: 3 }), root, undefined, {
     onPrimaryCommandSelected: () => assert.fail("Failure stderr is outside primary stdout selection"),
   }));
+});
+
+test("Registered tool execution resolves declarative cwd relative, absolute and home", async () => {
+  const base = mkdtempSync(join(tmpdir(), "pi-actors-exec-cwd-"));
+  const sub = join(base, "sub");
+  mkdirSync(sub, { recursive: true });
+  const filePath = join(base, "plain-file.txt");
+  writeFileSync(filePath, "x");
+  const observed: Array<string | undefined> = [];
+  const run = (template: RegisteredTool["template"], params: Record<string, unknown> = {}) =>
+    executeRegisteredTool(
+      { ...tool, template },
+      params,
+      async (_command, _args, options) => {
+        observed.push(options?.cwd);
+        return { stdout: "ok", stderr: "", code: 0, killed: false };
+      },
+      base,
+    );
+  try {
+    await run({ cwd: "sub", template: "echo hello" });
+    assert.equal(observed.at(-1), sub);
+    await run({ cwd: sub, template: "echo hello" });
+    assert.equal(observed.at(-1), sub);
+    await run({ cwd: "{workdir}", template: "echo hello" }, { workdir: "sub" });
+    assert.equal(observed.at(-1), sub);
+    await run({ cwd: "~", template: "echo hello" });
+    assert.equal(observed.at(-1), homedir());
+    await run({ cwd: "sub", template: ["echo one", "echo two"] });
+    assert.deepEqual(observed.slice(-2), [sub, sub]);
+    await assert.rejects(
+      () => run({ cwd: "missing", template: "echo hello" }),
+      /Command template cwd is not an existing directory/,
+    );
+    await assert.rejects(
+      () => run({ cwd: "plain-file.txt", template: "echo hello" }),
+      /Command template cwd is not an existing directory/,
+    );
+    await assert.rejects(
+      () => run({ cwd: "{absent}", template: "echo hello" }, {}),
+      /Missing command template cwd value: absent/,
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("Registered tool execution overrides pipe stdin with declarative node stdin", async () => {
+  const stdinSeen: Array<string | undefined> = [];
+  const exec = async (_command: string, _args: string[], options?: { stdin?: string }) => {
+    stdinSeen.push(options?.stdin);
+    return { stdout: "out", stderr: "", code: 0, killed: false };
+  };
+  await executeRegisteredTool({ ...tool, template: ["echo one", "echo two"] }, {}, exec, "/work");
+  assert.deepEqual(stdinSeen, [undefined, "out"]);
+  stdinSeen.length = 0;
+  await executeRegisteredTool(
+    { ...tool, template: ["echo one", { stdin: "{text}", template: "consume" }] },
+    { text: "explicit-input" },
+    exec,
+    "/work",
+  );
+  assert.deepEqual(stdinSeen, [undefined, "explicit-input"]);
+});
+
+test("Registered tool execution threads env overlays with inheritance and null unsets", async () => {
+  const envs: Array<Record<string, string | null> | undefined> = [];
+  const exec = async (
+    _command: string,
+    _args: string[],
+    options?: { env?: Record<string, string | null> },
+  ) => {
+    envs.push(options?.env);
+    return { stdout: "ok", stderr: "", code: 0, killed: false };
+  };
+  await executeRegisteredTool(
+    {
+      ...tool,
+      template: {
+        env: { A: "root", B: "root", C: "root" },
+        template: [
+          { label: "override", env: { B: "step", C: null }, template: "echo b" },
+          { label: "inherit", template: "echo c" },
+        ],
+      },
+    },
+    {},
+    exec,
+    "/work",
+  );
+  assert.deepEqual(envs, [
+    { A: "root", B: "step", C: null },
+    { A: "root", B: "root", C: "root" },
+  ]);
+  envs.length = 0;
+  await executeRegisteredTool(
+    {
+      ...tool,
+      template: {
+        env: { A: "root" },
+        parallel: true,
+        template: [
+          { env: { A: "left" }, template: "echo left" },
+          { env: { B: "b" }, template: "echo right" },
+        ],
+      },
+    },
+    {},
+    exec,
+    "/work",
+  );
+  assert.deepEqual(envs, [{ A: "left" }, { A: "root", B: "b" }]);
+  envs.length = 0;
+  await executeRegisteredTool(
+    { ...tool, template: { env: { X: "leaf" }, template: "echo leaf" } },
+    {},
+    exec,
+    "/work",
+  );
+  assert.deepEqual(envs, [{ X: "leaf" }]);
+  envs.length = 0;
+  await executeRegisteredTool(
+    {
+      ...tool,
+      template: { env: { R: "repeated" }, repeat: 2, template: "echo {index}" },
+    },
+    {},
+    exec,
+    "/work",
+  );
+  assert.deepEqual(envs, [{ R: "repeated" }, { R: "repeated" }]);
+  await assert.rejects(
+    () =>
+      executeRegisteredTool(
+        {
+          ...tool,
+          template: {
+            env: { PI_ACTORS_DELIVERY_OWNER_ID: "spoof" },
+            template: "echo never",
+          },
+        },
+        {},
+        exec,
+        "/work",
+      ),
+    /kernel delivery lineage/,
+  );
 });

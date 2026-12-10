@@ -233,8 +233,11 @@ export function redactSessionEvidenceValue(
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>).map(([key, item]) => [
       key,
+      // A null under a sensitive key is an explicit unset, not a secret value; preserve it.
       SENSITIVE_KEY.test(key)
-        ? "[REDACTED]"
+        ? item === null
+          ? null
+          : "[REDACTED]"
         : redactSessionEvidenceValue(item, maxTextChars, seen),
     ]),
   );

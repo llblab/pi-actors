@@ -18,6 +18,7 @@ export interface TemplateRecipeDefinition {
     singleton?: boolean;
     imports?: Record<string, TemplateRecipeImport>;
     template: CommandTemplateValue;
+    profile?: CommandTemplates.CommandTemplateActorProfile;
     args?: string[];
     defaults?: Record<string, unknown>;
     parallel?: boolean;
@@ -37,6 +38,10 @@ export interface TemplateRecipeDefinition {
     recover?: CommandTemplateValue;
     repeat?: number;
     values?: Record<string, unknown>;
+    cwd?: string;
+    stdin?: string;
+    env?: Record<string, string | null>;
+    result_extract?: CommandTemplates.CommandTemplateResultExtract;
 }
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
     name?: string;

@@ -52,13 +52,18 @@ Common object fields:
 - `parallel`: Optional boolean for array templates. Default is `false` for sequence; `true` runs children concurrently.
 - `concurrency`: Optional positive integer cap for a `parallel: true` node. Omit it to launch all children at once.
 - `min_successful`: Optional non-negative integer evidence threshold for a `parallel: true` node. Usable branches are successful branches with non-empty stdout; joins include a `parallel_status` header when this is set.
-- `when`: Optional node guard. A false guard skips the node; strings may be `flag`, `!flag`, or `{flag?yes:no}` style expressions.
+- `when`: Optional node guard. A false guard skips the node; strings may be `flag`, `!flag`, or `{flag?yes:no}` style expressions, or an exact comparison such as `mode == fast`, `{mode} == fast`, or `mode != slow` with an optional quoted right-hand literal.
 - `args`: Optional placeholder declarations. Untyped names remain valid; compact typed forms such as `file:path`, `request_timeout:int`, `speed:number`, `dry_run:bool`, `prompts:array`, and `mode:enum(check,fix)` are valid when the host supports typed tool schemas. `name:type=value` is an optional argument with an inline fallback. Hosts reject duplicate names and conflicting declared/placeholder types rather than selecting one silently.
 - `defaults`: Placeholder default values by name.
 - `timeout`: Optional execution timeout in milliseconds. Omit it, or set `0`, to leave the command unbounded. Set an explicit positive timeout when a tool must fail closed instead of waiting indefinitely. Numeric control fields may be literal numbers or placeholders such as `"{timeout_ms}"`.
 - `delay`: Optional wait in milliseconds before starting this node. Default is no delay. It may be a literal number or placeholder.
 - `accept_output`: Optional fail-closed semantic output contract. `review_evidence` requires successful stdout to begin with `ACTOR_REVIEW_RESULT`; missing markers become code-65 failures while rejected stdout remains visible in branch diagnostics.
 - `output`: Optional result selector. Default is `"stdout"`; runtime values such as `"ogg"` are valid.
+- `cwd`: Optional working directory for this command. It is placeholder-expanded; a relative value resolves against the launch cwd, and a missing or non-directory target fails closed. Use it for tools without a working-directory flag and for parallel write isolation.
+- `stdin`: Optional UTF-8 text template fed to this command's stdin, for example `"{prompt}"`. Without it, a leaf ignores stdin and sequence piping is unchanged. It bypasses argv length limits for large inputs.
+- `env`: Optional child-environment overlay. A string sets a placeholder-expanded variable; `null` unsets an inherited variable, for example an ambient provider API key so only native login can answer. The runtime's own `PI_ACTORS_DELIVERY_*` lineage is immutable: admission rejects setting or unsetting it, and the runner re-applies it last.
+- `result_extract`: Optional fail-closed selection of the final text result; see [Result extraction](#result-extraction).
+- `profile`: Optional non-executing actor metadata for inspection and risk labels. The runtime never executes it; see the [Template Recipe Standard](./template-recipes.md#actor-profile-metadata).
 - `retry`: Optional max attempts including the first. Default is `1`.
 - `failure`: Optional failure propagation scope: `continue`, `branch`, or `root`. Default is `continue`.
 - `recover`: Optional command template run between failed retry attempts. Recovery output is ignored; recovery failure stops retries.
@@ -268,6 +273,61 @@ Set `when` to skip a node unless a boolean condition is true. This is node-level
 
 Falsy values are missing, empty, `false`, `0`, and `no`. In a sequence, a skipped node preserves the previous stdout for the next step. In a parallel branch, a skipped node succeeds with empty branch output.
 
+A guard can also compare exactly, which is how one Recipe dispatches between profiles without extra branches:
+
+```json
+{
+  "template": [
+    { "when": "profile == pi", "template": "pi -p {prompt}" },
+    { "when": "{profile} == agy-high", "template": "agy -p {prompt} --effort high" },
+    { "when": "profile != pi", "template": "echo external profile" }
+  ]
+}
+```
+
+## Execution Context
+
+`cwd`, `stdin`, and `env` describe how a command starts; they do not change argv or add shell behavior.
+
+```json
+{
+  "cwd": "{workdir}",
+  "stdin": "{prompt}",
+  "env": { "NO_COLOR": "1", "GEMINI_API_KEY": null },
+  "template": "agy -p --output-format json"
+}
+```
+
+- `cwd` resolves against the launch cwd when relative and fails closed when the target is missing or not a directory.
+- `stdin` replaces implicit stdin for that leaf. A skipped node therefore keeps later steps from inheriting an empty piped stdin.
+- `env` layers over the inherited child environment: strings set, `null` unsets. Lineage variables that fence nested launches cannot be set or unset.
+
+## Result Extraction
+
+`result_extract` turns one command's raw stream into the Run's final answer. It is fail-closed: an unreadable source, invalid JSON, or a missing string field fails the Run instead of publishing a partial result.
+
+```json
+{
+  "timeout": 600000,
+  "template": "agy -p {prompt} --output-format json",
+  "result_extract": {
+    "from": "stdout",
+    "format": "json",
+    "text_path": "response",
+    "status_path": "status",
+    "ok_values": ["SUCCESS"],
+    "error_path": "is_error"
+  }
+}
+```
+
+- `from`: `stdout` or `file`. `file` requires `path`, placeholder-expanded and containment-checked.
+- `format`: `text` (default) or `json`.
+- `text_path`: dot path to the final string in a JSON object.
+- `status_path` with `ok_values`, and/or `error_path`, fail the Run even when the process exited `0`.
+
+The raw stream stays in its own step capture, so usage and diagnostics remain inspectable.
+
 ## Delay
 
 Set `delay` to wait before starting a node. The value is milliseconds. Delay is not inherited into child nodes, just like `timeout`.
@@ -294,7 +354,7 @@ string           → leaf command
 string[]         → sequential composition
 { template }     → leaf command object
 { parallel, template } → sequence or parallel subtree
-{ parallel, concurrency, min_successful, when, args, defaults, delay, retry, failure, recover, accept_output, output, template } → full node
+{ parallel, concurrency, min_successful, when, args, defaults, delay, retry, failure, recover, accept_output, output, cwd, stdin, env, result_extract, profile, template } → full node
 ```
 
 Start with a string. Add composition when needed. Add `parallel: true` when independent work can run concurrently. Add `when` when a node is conditional. Add delay when launch pacing matters. Add retry when flaky. Add `failure` when propagation scope matters. Add `recover` when a retried node needs cleanup before another attempt. Same contract, growing capability, no dead weight.

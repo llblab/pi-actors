@@ -7,7 +7,7 @@ import "./test-environment.mjs";
 import assert from "node:assert/strict";
 import { Text, visibleWidth } from "@earendil-works/pi-tui";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -605,6 +605,157 @@ test("Runtime loads tools from discovered user recipes by default", async () => 
     assert.deepEqual(activeTools.sort(), ["fallback", "read", "recipe-only"]);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+const swarmSubagentRecipe = {
+  async: true,
+  description: "Launch an enrolled subagent (async Run). Active profile: pi.",
+  args: ["profile:enum(pi)=pi", "prompt:string"],
+  cwd: "{cwd}",
+  template: [
+    {
+      label: "pi",
+      when: "profile == pi",
+      timeout: 600_000,
+      template: "pi -p {prompt}",
+    },
+  ],
+};
+
+async function createDefaultSkillToolProbe(
+  root: string,
+  options: { hostTools?: string[]; skillName?: string } = {},
+) {
+  const recipeRoot = join(root, "recipes");
+  const swarmSkill = join(root, "skills", "swarm");
+  await mkdir(join(swarmSkill, "recipes"), { recursive: true });
+  await writeFile(
+    join(swarmSkill, "recipes", "subagent.json"),
+    JSON.stringify(swarmSubagentRecipe),
+  );
+  const host = new Map<string, { name: string; sourceInfo: { path: string } }>();
+  for (const name of options.hostTools ?? [])
+    host.set(name, { name, sourceInfo: { path: "foreign-extension" } });
+  let activeTools = ["read"];
+  const registered: Array<{ name: string; promptSnippet: string }> = [];
+  const runtime = createAutoToolsRuntime({
+    configPath: join(root, "registry.json"),
+    exec,
+    getAllTools: () => [...host.values()],
+    getActiveTools: () => activeTools,
+    recipeRoot,
+    registerTool: (definition) => {
+      registered.push({ name: definition.name, promptSnippet: definition.promptSnippet });
+      host.set(definition.name, { name: definition.name, sourceInfo: { path: "pi-actors" } });
+      activeTools = [...new Set([...activeTools, definition.name])];
+    },
+    reservedToolNames: new Set(),
+    setActiveTools: (names) => {
+      activeTools = names;
+    },
+  });
+  const ctx = { cwd: root, hasUI: false, ui: { notify() {} } };
+  const resolutionContext = createRecipeResolutionContext(
+    "default-skill-tool-session",
+    root,
+    createActiveSkillRecipeContext([
+      { baseDir: join(root, "skills", options.skillName ?? "swarm"), name: options.skillName ?? "swarm" },
+    ]),
+  );
+  return {
+    activeTools: () => activeTools,
+    ctx,
+    host,
+    registered,
+    recipeRoot,
+    resolutionContext,
+    runtime,
+    targetPath: join(recipeRoot, "subagent.json"),
+  };
+}
+
+async function readOptional(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+test("Runtime seeds the default subagent tool from the active swarm Skill and exposes its description", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-default-skill-tool-"));
+  try {
+    const probe = await createDefaultSkillToolProbe(root);
+    assert.equal(await readOptional(probe.targetPath), undefined);
+    probe.runtime.ensureDefaultSkillTools(probe.resolutionContext);
+    const expected = JSON.stringify({ template: "swarm/subagent" }, null, 2) + "\n";
+    assert.equal(await readFile(probe.targetPath, "utf8"), expected);
+    probe.runtime.loadTools(probe.ctx, probe.resolutionContext);
+    assert.equal(probe.runtime.getToolStatus("subagent")?.callable_now, true);
+    assert.deepEqual(probe.registered.map((entry) => entry.name), ["subagent"]);
+    assert.match(probe.registered[0].promptSnippet, /Launch an enrolled subagent/);
+    assert.ok(probe.activeTools().includes("subagent"));
+    // Re-running the bootstrap never rewrites or re-registers the seeded tool.
+    probe.runtime.ensureDefaultSkillTools(probe.resolutionContext);
+    probe.runtime.loadTools(probe.ctx, probe.resolutionContext);
+    assert.equal(await readFile(probe.targetPath, "utf8"), expected);
+    assert.deepEqual(probe.registered.map((entry) => entry.name), ["subagent"]);
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
+test("Runtime preserves existing customized and disabled subagent Recipes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-default-skill-tool-existing-"));
+  try {
+    const probe = await createDefaultSkillToolProbe(root);
+    await mkdir(probe.recipeRoot, { recursive: true });
+    const customized = JSON.stringify({
+      description: "Enrolled agy research profile",
+      template: [
+        { label: "agy", template: "agy -p {prompt}", timeout: 600_000 },
+      ],
+    });
+    await writeFile(probe.targetPath, customized);
+    probe.runtime.ensureDefaultSkillTools(probe.resolutionContext);
+    probe.runtime.loadTools(probe.ctx, probe.resolutionContext);
+    assert.equal(await readFile(probe.targetPath, "utf8"), customized);
+    assert.equal(probe.runtime.getToolStatus("subagent")?.callable_now, true);
+
+    const disabled = JSON.stringify({ description: "Off", disabled: true, template: "pi -p {prompt}" });
+    await writeFile(probe.targetPath, disabled);
+    probe.runtime.ensureDefaultSkillTools(probe.resolutionContext);
+    probe.runtime.loadTools(probe.ctx, probe.resolutionContext);
+    assert.equal(await readFile(probe.targetPath, "utf8"), disabled);
+    assert.equal(probe.runtime.getTools().has("subagent"), false);
+    assert.equal(probe.runtime.getToolStatus("subagent"), undefined);
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
+test("Runtime skips the default subagent tool for a foreign name or an inactive swarm Skill", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-default-skill-tool-skip-"));
+  try {
+    const foreign = await createDefaultSkillToolProbe(join(root, "foreign"), {
+      hostTools: ["Sub Agent", "subagent"],
+    });
+    foreign.runtime.ensureDefaultSkillTools(foreign.resolutionContext);
+    assert.equal(await readOptional(foreign.targetPath), undefined);
+    assert.deepEqual(foreign.registered, []);
+
+    const inactive = await createDefaultSkillToolProbe(join(root, "inactive"), {
+      skillName: "swarm-inactive",
+    });
+    inactive.runtime.ensureDefaultSkillTools(inactive.resolutionContext);
+    assert.equal(await readOptional(inactive.targetPath), undefined);
+    inactive.runtime.ensureDefaultSkillTools(undefined);
+    assert.equal(await readOptional(inactive.targetPath), undefined);
+    inactive.runtime.loadTools(inactive.ctx, inactive.resolutionContext);
+    assert.deepEqual(inactive.registered, []);
+  } finally {
+    await rm(root, { force: true, recursive: true });
   }
 });
 

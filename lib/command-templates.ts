@@ -19,6 +19,31 @@ export interface CommandTemplateActorRecipeContext {
   role?: string;
 }
 
+/** Non-executing actor metadata: harness/model provenance for inspection and risk labeling, never execution authority. */
+export interface CommandTemplateActorProfile {
+  kind: "external_harness" | "builtin";
+  harness: string;
+  binary?: string;
+  harness_version?: string;
+  model?: string;
+  reasoning?: string;
+  capabilities?: string[];
+  isolation?: string;
+  auth_mode?: "native";
+  check_command?: string;
+}
+
+/** Declarative extraction of one leaf command's final answer from its stream or a written file. */
+export interface CommandTemplateResultExtract {
+  from: "stdout" | "file";
+  path?: string;
+  format?: "text" | "json";
+  text_path?: string;
+  status_path?: string;
+  ok_values?: string[];
+  error_path?: string;
+}
+
 export interface CommandTemplateObjectConfig {
   actorRecipeContext?: CommandTemplateActorRecipeContext;
   label?: string;
@@ -37,6 +62,11 @@ export interface CommandTemplateObjectConfig {
   failure?: CommandTemplateFailureScope;
   recover?: CommandTemplateValue;
   repeat?: number | string;
+  cwd?: string;
+  stdin?: string;
+  env?: Record<string, string | null>;
+  result_extract?: CommandTemplateResultExtract;
+  profile?: CommandTemplateActorProfile;
 }
 
 export type CommandTemplateValue =
@@ -70,6 +100,7 @@ export interface CommandTemplateExecOptions {
   /** Flat naming inside `captureDir`: `<name>.stdout.txt`, with `.retry-<n>` before the stream for later attempts. */
   captureName?: string;
   captureLimitBytes?: number;
+  env?: Record<string, string | null>;
 }
 
 export interface CommandTemplateExecResult {
@@ -108,6 +139,281 @@ export type CommandTemplateRiskLabel =
   | "risk.secret_touching";
 
 const DEFAULT_COMMAND_CAPTURE_LIMIT_BYTES = 1024 * 1024;
+
+/** Kernel delivery-lineage variables a Recipe `env` overlay may never set or unset. */
+export const PROTECTED_DELIVERY_ENV_KEYS: ReadonlySet<string> = new Set([
+  "PI_ACTORS_DELIVERY_OWNER_ID",
+  "PI_ACTORS_DELIVERY_PARENT_RUN",
+  "PI_ACTORS_DELIVERY_PARENT_INSTANCE",
+  "PI_ACTORS_DELIVERY_PARENT_STATE_DIR",
+]);
+
+function isProtectedDeliveryEnvKey(key: string): boolean {
+  if (PROTECTED_DELIVERY_ENV_KEYS.has(key)) return true;
+  // Windows child environments are case-insensitive; a case variant would still override lineage.
+  if (process.platform !== "win32") return false;
+  const lower = key.toLowerCase();
+  for (const name of PROTECTED_DELIVERY_ENV_KEYS)
+    if (name.toLowerCase() === lower) return true;
+  return false;
+}
+
+/**
+ * Pure validator for declarative child-environment overlays: `string` sets a variable,
+ * `null` unsets it. Rejects non-plain objects, invalid variable names, protected kernel
+ * lineage keys, and values that are neither `string` nor `null`.
+ */
+export function assertValidCommandTemplateEnv(
+  env: unknown,
+): Record<string, string | null> {
+  if (!env || typeof env !== "object" || Array.isArray(env)) {
+    throw new Error(
+      "Command template env must be a plain object of string values or null unsets.",
+    );
+  }
+  const result: Record<string, string | null> = {};
+  for (const [key, value] of Object.entries(env as Record<string, unknown>)) {
+    if (
+      !key ||
+      key === "__proto__" ||
+      key.includes("=") ||
+      key.includes("\0")
+    ) {
+      throw new Error(
+        `Invalid command template env variable name: ${JSON.stringify(key)}`,
+      );
+    }
+    if (isProtectedDeliveryEnvKey(key)) {
+      throw new Error(
+        `Command template env cannot override kernel delivery lineage: ${key}`,
+      );
+    }
+    if (value !== null && typeof value !== "string") {
+      throw new Error(
+        `Command template env value must be a string or null (unset): ${key}`,
+      );
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+const COMMAND_TEMPLATE_RESULT_EXTRACT_KEYS: ReadonlySet<string> = new Set([
+  "from",
+  "path",
+  "format",
+  "text_path",
+  "status_path",
+  "ok_values",
+  "error_path",
+]);
+
+/** Dot-path segments that would reach a prototype object rather than recorded data. */
+const UNSAFE_RESULT_PATH_SEGMENTS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "prototype",
+  "constructor",
+]);
+
+/** One dot-path grammar for both admission and lookup: no empty or prototype-mutating segments. */
+function parseCommandTemplateResultPath(
+  value: string,
+): string[] | undefined {
+  const segments = value.split(".");
+  return segments.every(
+    (segment) =>
+      segment.length > 0 && !UNSAFE_RESULT_PATH_SEGMENTS.has(segment),
+  )
+    ? segments
+    : undefined;
+}
+
+/** Own-property dot-path lookup over recorded data; absent paths stay `undefined` and never throw. */
+export function readCommandTemplateResultPath(
+  source: unknown,
+  dotPath: string,
+): unknown {
+  let current = source;
+  for (const segment of parseCommandTemplateResultPath(dotPath) ?? []) {
+    if (
+      !current ||
+      typeof current !== "object" ||
+      !Object.hasOwn(current, segment)
+    )
+      return undefined;
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return current;
+}
+
+function assertResultExtractDotPath(field: string, value: unknown): string {
+  if (typeof value !== "string" || !value.trim())
+    throw new Error(
+      `Command template result_extract.${field} must be a non-empty dot path.`,
+    );
+  if (!parseCommandTemplateResultPath(value))
+    throw new Error(
+      `Command template result_extract.${field} must use non-empty data path segments.`,
+    );
+  return value;
+}
+
+/**
+ * Pure validator for declarative result extraction: an explicit source, one text format,
+ * and an explicit status contract so an exit-0 error envelope still fails the Run closed.
+ */
+export function assertValidCommandTemplateResultExtract(
+  value: unknown,
+): CommandTemplateResultExtract {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error(
+      "Command template result_extract must be a plain object.",
+    );
+  const node = value as Record<string, unknown>;
+  for (const key of Object.keys(node)) {
+    if (!COMMAND_TEMPLATE_RESULT_EXTRACT_KEYS.has(key))
+      throw new Error(
+        `Unknown command template result_extract key: ${JSON.stringify(key)}`,
+      );
+  }
+  if (node.from !== "stdout" && node.from !== "file")
+    throw new Error(
+      'Command template result_extract.from must be "stdout" or "file".',
+    );
+  const from = node.from;
+  if (from === "file") {
+    if (typeof node.path !== "string" || !node.path.trim())
+      throw new Error(
+        'Command template result_extract.path is required for from: "file".',
+      );
+  } else if (node.path !== undefined) {
+    throw new Error(
+      'Command template result_extract.path is only valid for from: "file".',
+    );
+  }
+  const format = node.format ?? "text";
+  if (format !== "text" && format !== "json")
+    throw new Error(
+      'Command template result_extract.format must be "text" or "json".',
+    );
+  if (format !== "json") {
+    for (const field of ["text_path", "status_path", "ok_values", "error_path"])
+      if (node[field] !== undefined)
+        throw new Error(
+          `Command template result_extract.${field} requires format: "json".`,
+        );
+    return { from, ...(from === "file" ? { path: node.path as string } : {}), format };
+  }
+  const textPath = assertResultExtractDotPath("text_path", node.text_path);
+  if (node.status_path !== undefined)
+    assertResultExtractDotPath("status_path", node.status_path);
+  if (node.ok_values !== undefined) {
+    if (node.status_path === undefined)
+      throw new Error(
+        "Command template result_extract.ok_values requires status_path.",
+      );
+    if (
+      !Array.isArray(node.ok_values) ||
+      node.ok_values.length === 0 ||
+      !node.ok_values.every((item) => typeof item === "string")
+    )
+      throw new Error(
+        "Command template result_extract.ok_values must be a non-empty array of strings.",
+      );
+  } else if (node.status_path !== undefined) {
+    throw new Error(
+      "Command template result_extract.status_path requires ok_values.",
+    );
+  }
+  if (node.error_path !== undefined)
+    assertResultExtractDotPath("error_path", node.error_path);
+  return {
+    from,
+    ...(from === "file" ? { path: node.path as string } : {}),
+    format,
+    text_path: textPath,
+    ...(node.status_path !== undefined
+      ? { status_path: node.status_path as string }
+      : {}),
+    ...(node.ok_values !== undefined
+      ? { ok_values: [...(node.ok_values as string[])] }
+      : {}),
+    ...(node.error_path !== undefined
+      ? { error_path: node.error_path as string }
+      : {}),
+  };
+}
+
+const COMMAND_TEMPLATE_PROFILE_KEYS: ReadonlySet<string> = new Set([
+  "kind",
+  "harness",
+  "binary",
+  "harness_version",
+  "model",
+  "reasoning",
+  "capabilities",
+  "isolation",
+  "auth_mode",
+  "check_command",
+]);
+
+/**
+ * Pure validator for non-executing actor profile metadata. Rejects unknown keys,
+ * enforces the two profile kinds, non-empty scalar fields, real capability
+ * sequences, and fails closed on any auth_mode other than "native".
+ */
+export function assertValidCommandTemplateProfile(
+  value: unknown,
+): CommandTemplateActorProfile {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Command template profile must be a plain object.");
+  const node = value as Record<string, unknown>;
+  for (const key of Object.keys(node)) {
+    if (!COMMAND_TEMPLATE_PROFILE_KEYS.has(key))
+      throw new Error(
+        `Unknown command template profile key: ${JSON.stringify(key)}`,
+      );
+  }
+  if (node.kind !== "external_harness" && node.kind !== "builtin")
+    throw new Error(
+      'Command template profile.kind must be "external_harness" or "builtin".',
+    );
+  if (typeof node.harness !== "string" || !node.harness.trim())
+    throw new Error(
+      "Command template profile.harness must be a non-empty string.",
+    );
+  for (const key of [
+    "binary",
+    "harness_version",
+    "model",
+    "reasoning",
+    "isolation",
+    "check_command",
+  ]) {
+    if (
+      node[key] !== undefined &&
+      (typeof node[key] !== "string" || !(node[key] as string).trim())
+    )
+      throw new Error(
+        `Command template profile.${key} must be a non-empty string when present.`,
+      );
+  }
+  if (node.capabilities !== undefined) {
+    if (
+      !Array.isArray(node.capabilities) ||
+      node.capabilities.length === 0 ||
+      !node.capabilities.every(
+        (item) => typeof item === "string" && item.trim(),
+      )
+    )
+      throw new Error(
+        "Command template profile.capabilities must be a non-empty array of non-empty strings.",
+      );
+  }
+  if (node.auth_mode !== undefined && node.auth_mode !== "native")
+    throw new Error('Command template profile.auth_mode must be "native".');
+  return node as unknown as CommandTemplateActorProfile;
+}
 
 const COMMAND_TEMPLATE_RISK_LABEL_ORDER: CommandTemplateRiskLabel[] = [
   "risk.shell",
@@ -270,6 +576,10 @@ function getLeafCommandTemplateRiskLabels(
   const command = getExecutableName(parts[0]);
   const args = parts.slice(1);
   const labels = new Set<CommandTemplateRiskLabel>();
+  if (config.profile?.kind === "external_harness") {
+    labels.add("risk.network");
+    labels.add("risk.external_side_effect");
+  }
   if (["bash", "sh", "zsh", "fish"].includes(command) || command.endsWith(".sh")) {
     labels.add("risk.shell");
     if (hasAnyFlag(args, ["-c"])) labels.add("risk.eval");
@@ -330,6 +640,15 @@ function getLeafCommandTemplateRiskLabels(
     labels.add("risk.platform_specific");
   }
   if (["pass", "gpg", "ssh-add"].includes(command) || hasSecretTouchingText(parts)) {
+    labels.add("risk.secret_touching");
+  }
+  if (
+    config.env &&
+    Object.entries(config.env).some(
+      ([key, value]) =>
+        typeof value === "string" && hasSecretTouchingText([key, value]),
+    )
+  ) {
     labels.add("risk.secret_touching");
   }
   return sortRiskLabels(labels);
@@ -782,6 +1101,39 @@ function resolveCommandTemplateCondition(
   return negated ? isFalsyCommandTemplateValue(value) : value;
 }
 
+const COMMAND_TEMPLATE_COMPARISON = /^(.*?)\s*(==|!=)\s*(.*)$/;
+
+function resolveCommandTemplateQuotedLiteral(token: string): string | undefined {
+  const quoted = token.match(/^(?:"([^"]*)"|'([^']*)')$/);
+  return quoted ? (quoted[1] ?? quoted[2] ?? "") : undefined;
+}
+
+/**
+ * One compared operand: a quoted literal, `{placeholder}`, or the bare token itself. A bare left
+ * operand names a declared argument; a bare right operand is the literal text it is compared with.
+ */
+function resolveCommandTemplateComparisonOperand(
+  raw: string,
+  values: Record<string, unknown>,
+  bareIsArg: boolean,
+): string {
+  const token = raw.trim();
+  const literal = resolveCommandTemplateQuotedLiteral(token);
+  if (literal !== undefined) return literal;
+  const placeholder = /^\{([^{}]+)\}$/.exec(token);
+  if (placeholder)
+    return (
+      resolveCommandTemplateValue(
+        placeholder[1],
+        values,
+        "command template when",
+      ) ?? ""
+    );
+  if (bareIsArg && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(token))
+    return String(values[token] ?? "");
+  return token;
+}
+
 export function shouldRunCommandTemplateNode(
   value: boolean | string | undefined,
   values: Record<string, unknown>,
@@ -790,6 +1142,13 @@ export function shouldRunCommandTemplateNode(
   if (typeof value === "boolean") return value;
   const trimmed = value.trim();
   if (!trimmed) return false;
+  const comparison = COMMAND_TEMPLATE_COMPARISON.exec(trimmed);
+  if (comparison) {
+    const equal =
+      resolveCommandTemplateComparisonOperand(comparison[1], values, true) ===
+      resolveCommandTemplateComparisonOperand(comparison[3], values, false);
+    return comparison[2] === "==" ? equal : !equal;
+  }
   const exact = /^\{([^{}]+)\}$/.exec(trimmed);
   const resolved = exact
     ? resolveCommandTemplateValue(exact[1], values, "command template when")
@@ -1126,8 +1485,18 @@ function execCommandTemplateOnce(
         if (failure) reject(failure.error);
         else resolve(result);
       };
+      const childEnv = options.env === undefined ? undefined : (() => {
+        const validated = assertValidCommandTemplateEnv(options.env);
+        const merged: NodeJS.ProcessEnv = { ...process.env };
+        for (const [key, value] of Object.entries(validated)) {
+          if (value === null) delete merged[key];
+          else merged[key] = value;
+        }
+        return merged;
+      })();
       const proc = spawn(command, args, {
         cwd: options.cwd,
+        ...(childEnv !== undefined ? { env: childEnv } : {}),
         shell: false,
         stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });

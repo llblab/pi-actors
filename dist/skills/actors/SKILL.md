@@ -69,6 +69,9 @@ Write or compose a reusable capability
 Coordinate several independent actors or subagents
 → also read the swarm Skill
 
+Configure subagent profiles or enroll an external CLI harness
+→ read the swarm Skill
+
 Choose capability-specific behavior
 → read the owning capability Skill
 ```
@@ -160,4 +163,4 @@ Never recover by copying maintained Recipe args, defaults, Control, artifacts, o
 ## When to read another Skill
 
 - Read the owning capability Skill when choosing or operating that capability pack.
-- Read `swarm` for multi-actor or subagent methodology.
+- Read `swarm` for multi-actor or subagent methodology, or to enroll and update the `subagent` tool's profiles.

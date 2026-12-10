@@ -13,13 +13,18 @@ import {
   describe,
 } from "node:test";
 import {
+  assertValidCommandTemplateEnv,
+  assertValidCommandTemplateProfile,
+  assertValidCommandTemplateResultExtract,
   buildCommandTemplateInvocation,
   execCommandTemplate,
   expandCommandTemplateConfigs,
   getCommandTemplateRiskLabels,
   getCommandTemplateWarnings,
+  PROTECTED_DELIVERY_ENV_KEYS,
   resolveCommandTemplateScriptInvocation,
   resolveInheritedDefaultReferences,
+  shouldRunCommandTemplateNode,
   splitCommandTemplate,
   type CommandTemplateExecResult,
 } from "../lib/command-templates.ts";
@@ -631,6 +636,100 @@ test("Command templates report missing required placeholders", () => {
   );
 });
 
+test("Command template when guards compare exact values", () => {
+  const values = {
+    empty: "",
+    expected: "pi",
+    profile: "agy-neon-high",
+  };
+  // Equality and inequality across a bare arg, its placeholder, and literal spellings.
+  assert.equal(shouldRunCommandTemplateNode("profile == agy-neon-high", values), true);
+  assert.equal(shouldRunCommandTemplateNode("profile==agy-neon-high", values), true);
+  assert.equal(shouldRunCommandTemplateNode('{profile} == "agy-neon-high"', values), true);
+  assert.equal(shouldRunCommandTemplateNode("profile == 'pi'", values), false);
+  assert.equal(shouldRunCommandTemplateNode("profile != pi", values), true);
+  assert.equal(shouldRunCommandTemplateNode("profile != agy-neon-high", values), false);
+  assert.equal(shouldRunCommandTemplateNode("{profile} != {expected}", values), true);
+  assert.equal(shouldRunCommandTemplateNode("{profile} == {expected}", values), false);
+  // Undeclared names compare as empty text rather than throwing.
+  assert.equal(shouldRunCommandTemplateNode("missing == ''", values), true);
+  assert.equal(shouldRunCommandTemplateNode('{missing} == ""', values), true);
+  assert.equal(shouldRunCommandTemplateNode("missing != \"\"", values), false);
+  assert.equal(shouldRunCommandTemplateNode("{empty} == ''", values), true);
+  // Legacy truthiness is unchanged.
+  assert.equal(shouldRunCommandTemplateNode(undefined, values), true);
+  assert.equal(shouldRunCommandTemplateNode(true, values), true);
+  assert.equal(shouldRunCommandTemplateNode(false, values), false);
+  assert.equal(shouldRunCommandTemplateNode("profile", values), true);
+  assert.equal(shouldRunCommandTemplateNode("!profile", values), false);
+  assert.equal(shouldRunCommandTemplateNode("{profile}", values), true);
+  assert.equal(shouldRunCommandTemplateNode("{empty}", values), false);
+  assert.equal(shouldRunCommandTemplateNode("", values), false);
+  assert.equal(shouldRunCommandTemplateNode("!missing", values), true);
+});
+
+test("Command template result_extract admits only complete explicit shapes", () => {
+  assert.deepEqual(
+    assertValidCommandTemplateResultExtract({ from: "stdout" }),
+    { from: "stdout", format: "text" },
+  );
+  assert.deepEqual(
+    assertValidCommandTemplateResultExtract({
+      error_path: "is_error",
+      format: "json",
+      from: "stdout",
+      ok_values: ["SUCCESS"],
+      status_path: "status",
+      text_path: "response.nested.text",
+    }),
+    {
+      error_path: "is_error",
+      format: "json",
+      from: "stdout",
+      ok_values: ["SUCCESS"],
+      status_path: "status",
+      text_path: "response.nested.text",
+    },
+  );
+  assert.deepEqual(
+    assertValidCommandTemplateResultExtract({
+      format: "text",
+      from: "file",
+      path: "{state_dir}/final.md",
+    }),
+    { format: "text", from: "file", path: "{state_dir}/final.md" },
+  );
+  for (const invalid of [
+    null,
+    undefined,
+    [],
+    "stdout",
+    { from: "stdin" },
+    { from: "file" },
+    { from: "file", path: "" },
+    { from: "stdout", path: "final.md" },
+    { from: "stdout", format: "yaml" },
+    { from: "stdout", format: "json" },
+    { from: "stdout", format: "json", text_path: "" },
+    { from: "stdout", format: "json", text_path: "a..b" },
+    { from: "stdout", format: "json", text_path: "__proto__.text" },
+    { from: "stdout", format: "json", text_path: "constructor" },
+    { from: "stdout", format: "json", text_path: "text", error_path: "a.prototype.b" },
+    { from: "stdout", text_path: "response" },
+    { from: "stdout", ok_values: ["SUCCESS"] },
+    { from: "stdout", format: "text", status_path: "status" },
+    { from: "stdout", format: "json", text_path: "r", status_path: "status" },
+    { from: "stdout", format: "json", text_path: "r", ok_values: ["SUCCESS"] },
+    { from: "stdout", format: "json", text_path: "r", status_path: "s", ok_values: [] },
+    { from: "stdout", format: "json", text_path: "r", status_path: "s", ok_values: [1] },
+    { from: "stdout", format: "json", text_path: "r", ok_values: "SUCCESS" },
+    { from: "stdout", extract_result: true },
+    { from: "stdout", unknown: true },
+  ]) {
+    assert.throws(() => assertValidCommandTemplateResultExtract(invalid));
+  }
+});
+
 });
 
 await describe("Native attempt management", { concurrency: false }, async () => {
@@ -870,6 +969,173 @@ test("Normal retries admit each attempt and spawn errors fabricate no native exi
   assert.equal(failed.code, 1);
   assert.equal(unknownBirth, true);
   assert.equal(unknownExit, true);
+});
+
+
+test("Command template env validation fails closed on malformed overlays", () => {
+  assert.deepEqual(assertValidCommandTemplateEnv({}), {});
+  assert.deepEqual(assertValidCommandTemplateEnv({ A: "x", B: null }), { A: "x", B: null });
+  assert.throws(() => assertValidCommandTemplateEnv("PATH=/x"), /plain object/);
+  assert.throws(() => assertValidCommandTemplateEnv(["A=b"]), /plain object/);
+  assert.throws(() => assertValidCommandTemplateEnv(null), /plain object/);
+  assert.throws(() => assertValidCommandTemplateEnv({ "": "x" }), /variable name/);
+  assert.throws(() => assertValidCommandTemplateEnv({ "A=B": "x" }), /variable name/);
+  assert.throws(() => assertValidCommandTemplateEnv({ "A\0B": "x" }), /variable name/);
+  assert.throws(
+    () => assertValidCommandTemplateEnv(JSON.parse('{"__proto__":"x"}')),
+    /variable name/,
+  );
+  assert.throws(() => assertValidCommandTemplateEnv({ NUM: 5 }), /string or null/);
+  assert.throws(() => assertValidCommandTemplateEnv({ FLAG: false }), /string or null/);
+});
+
+test("Command template env refuses protected delivery lineage keys", async () => {
+  for (const key of PROTECTED_DELIVERY_ENV_KEYS) {
+    assert.throws(
+      () => assertValidCommandTemplateEnv({ [key]: "spoof" }),
+      /kernel delivery lineage/,
+    );
+    assert.throws(
+      () => assertValidCommandTemplateEnv({ [key]: null }),
+      /kernel delivery lineage/,
+    );
+  }
+  await assert.rejects(
+    () =>
+      execCommandTemplate(process.execPath, ["-e", "console.log('never')"], {
+        env: { PI_ACTORS_DELIVERY_OWNER_ID: "spoof" },
+      }),
+    /kernel delivery lineage/,
+  );
+});
+
+test("Command template execution applies env overlays with null unsets", async () => {
+  const previousSet = process.env.PI_ACTORS_TEST_ENV_SET;
+  const previousUnset = process.env.PI_ACTORS_TEST_ENV_UNSET;
+  process.env.PI_ACTORS_TEST_ENV_UNSET = "ambient";
+  try {
+    const script =
+      "process.stdout.write(JSON.stringify({set: process.env.PI_ACTORS_TEST_ENV_SET, unset: typeof process.env.PI_ACTORS_TEST_ENV_UNSET}))";
+    const result = await execCommandTemplate(process.execPath, ["-e", script], {
+      env: {
+        PI_ACTORS_TEST_ENV_SET: "marker-value",
+        PI_ACTORS_TEST_ENV_UNSET: null,
+      },
+    });
+    assert.equal(result.code, 0);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      set: "marker-value",
+      unset: "undefined",
+    });
+  } finally {
+    if (previousSet === undefined) delete process.env.PI_ACTORS_TEST_ENV_SET;
+    else process.env.PI_ACTORS_TEST_ENV_SET = previousSet;
+    if (previousUnset === undefined) delete process.env.PI_ACTORS_TEST_ENV_UNSET;
+    else process.env.PI_ACTORS_TEST_ENV_UNSET = previousUnset;
+  }
+});
+
+test("Command template env overlays mark secret-touching values, not null unsets", () => {
+  assert.deepEqual(
+    getCommandTemplateRiskLabels({
+      template: "node --version",
+      env: { OPENAI_API_KEY: "sk-literal-value" },
+    }),
+    ["risk.secret_touching"],
+  );
+  assert.deepEqual(
+    getCommandTemplateRiskLabels({
+      template: "node --version",
+      env: { OPENAI_API_KEY: null },
+    }),
+    [],
+  );
+  assert.deepEqual(
+    getCommandTemplateRiskLabels({
+      template: "node --version",
+      env: { CI: "1", NO_COLOR: "1" },
+    }),
+    [],
+  );
+});
+
+test("Command template execution feeds large UTF-8 CRLF stdin beyond argv limits", async () => {
+  const line = "\u{1F30D} stdin payload line for declarative transport";
+  const stdin = `${line}\r\n`.repeat(3000);
+  assert.ok(Buffer.byteLength(stdin) > 128 * 1024);
+  const script = `
+    const chunks = [];
+    process.stdin.on("data", (chunk) => chunks.push(chunk));
+    process.stdin.on("end", () => {
+      const buf = Buffer.concat(chunks);
+      let crlf = 0;
+      for (let i = 0; i + 1 < buf.length; i += 1)
+        if (buf[i] === 13 && buf[i + 1] === 10) crlf += 1;
+      process.stdout.write(JSON.stringify({ bytes: buf.length, crlf }));
+    });
+  `;
+  const result = await execCommandTemplate(process.execPath, ["-e", script], {
+    stdin,
+  });
+  assert.equal(result.code, 0);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    bytes: Buffer.byteLength(stdin),
+    crlf: 3000,
+  });
+});
+
+test("Command template profiles validate declarative actor metadata fail closed", () => {
+  const valid = {
+    kind: "external_harness",
+    harness: "antigravity",
+    binary: "agy",
+    harness_version: "1.5.27",
+    model: "gemini-4-neon-high",
+    reasoning: "high",
+    capabilities: ["research", "execution"],
+    isolation: "sandbox",
+    auth_mode: "native",
+    check_command: "agy usage --output-format json",
+  };
+  assert.deepEqual(assertValidCommandTemplateProfile(valid), valid);
+  assert.deepEqual(
+    assertValidCommandTemplateProfile({ kind: "builtin", harness: "pi" }),
+    { kind: "builtin", harness: "pi" },
+  );
+  for (const [label, value] of [
+    ["non-object", "profile"],
+    ["array", [{ kind: "builtin", harness: "pi" }]],
+    ["unknown key", { kind: "builtin", harness: "pi", extra: 1 }],
+    ["invalid kind", { kind: "daemon", harness: "pi" }],
+    ["missing kind", { harness: "pi" }],
+    ["empty harness", { kind: "builtin", harness: " " }],
+    ["non-string harness", { kind: "builtin", harness: 7 }],
+    ["empty binary", { kind: "builtin", harness: "pi", binary: "" }],
+    ["empty model", { kind: "builtin", harness: "pi", model: " \t" }],
+    ["empty capabilities", { kind: "builtin", harness: "pi", capabilities: [] }],
+    ["non-string capabilities", { kind: "builtin", harness: "pi", capabilities: ["ok", 1] }],
+    ["invalid auth_mode", { kind: "external_harness", harness: "pi", auth_mode: "api_key" }],
+  ] as const) {
+    assert.throws(() => assertValidCommandTemplateProfile(value), Error, label);
+  }
+});
+
+test("Command template external-harness profiles add network and external side-effect risk", () => {
+  const profile = { kind: "external_harness" as const, harness: "antigravity" };
+  // The canonical label order keeps external_side_effect ahead of network.
+  assert.deepEqual(
+    getCommandTemplateRiskLabels({ profile, template: "echo ok" }),
+    ["risk.external_side_effect", "risk.network"],
+  );
+  const nested = {
+    profile: { kind: "builtin" as const, harness: "pi" },
+    template: [{ profile, template: "agy --prompt {task}" }],
+  };
+  assert.deepEqual(getCommandTemplateRiskLabels(nested), [
+    "risk.external_side_effect",
+    "risk.network",
+  ]);
+  assert.deepEqual(getCommandTemplateRiskLabels("echo ok"), []);
 });
 
 });

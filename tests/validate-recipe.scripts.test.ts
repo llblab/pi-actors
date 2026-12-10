@@ -301,3 +301,199 @@ test("validate-recipe qa fails exact shipped Recipe diagnostics", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("validate-recipe QA rejects unknown Recipe and command-template keys", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-validate-recipe-keys-"));
+  try {
+    await mkdir(join(root, "recipes"));
+    await writeFile(
+      join(root, "recipes", "top.json"),
+      JSON.stringify({ template: "echo ok", working_dir: "/tmp" }),
+    );
+    await writeFile(
+      join(root, "recipes", "nested.json"),
+      JSON.stringify({
+        template: ["echo first", { extract_result: { from: "stdout" }, template: "echo second" }],
+      }),
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [
+        ...nodeArgs,
+        join(root, "recipes"),
+        "--all",
+        "--qa",
+      ]),
+      (error: unknown) => {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        const diagnostics = new Map<string, string>(
+          report.results.map((result: { name: string; qa?: { diagnostics?: string[] } }) => [
+            result.name,
+            (result.qa?.diagnostics ?? []).join("\n"),
+          ]),
+        );
+        assert.match(diagnostics.get("top") ?? "", /recipe: unknown key "working_dir"/);
+        assert.match(
+          diagnostics.get("nested") ?? "",
+          /template\[1\]: unknown key "extract_result"/,
+        );
+        return true;
+      },
+    );
+    // Supported declarative keys stay clean, including result_extract and a when comparison.
+    const clean = join(root, "recipes", "clean.json");
+    await writeFile(
+      clean,
+      JSON.stringify({
+        args: ["profile:string=pi"],
+        result_extract: { from: "file", format: "text", path: "{state_dir}/final.md" },
+        template: [
+          { when: "profile == pi", template: "echo pi" },
+          { when: "profile != pi", template: "echo other" },
+        ],
+      }),
+    );
+    const { stdout } = await execFileAsync(process.execPath, [
+      ...nodeArgs,
+      "--qa",
+      clean,
+    ]);
+    const report = JSON.parse(stdout);
+    assert.equal(report.ok, true);
+    assert.deepEqual(report.results[0].qa.diagnostics, []);
+    assert.deepEqual(report.results[0].qa.warnings, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("validate-recipe QA rejects literal credential env values and accepts null unsets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-validate-recipe-"));
+  try {
+    const secretFile = join(root, "secret-env.json");
+    await writeFile(
+      secretFile,
+      JSON.stringify({
+        env: { MY_API_KEY: "sk-literal-secret" },
+        template: "echo ok",
+      }),
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [...nodeArgs, "--qa", secretFile]),
+      (error: unknown) => {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        assert.equal(report.ok, false);
+        assert.equal(report.failed, 1);
+        assert.match(
+          report.results[0].qa.diagnostics.join("\n"),
+          /env\.MY_API_KEY/,
+        );
+        return true;
+      },
+    );
+
+    const nestedFile = join(root, "nested-secret-env.json");
+    await writeFile(
+      nestedFile,
+      JSON.stringify({
+        template: [{ env: { PASSWORD: "literal-value" }, template: "echo x" }],
+      }),
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [...nodeArgs, "--qa", nestedFile]),
+      (error: unknown) => {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        assert.equal(report.ok, false);
+        assert.match(
+          report.results[0].qa.diagnostics.join("\n"),
+          /env\.PASSWORD/,
+        );
+        return true;
+      },
+    );
+
+    const cleanFile = join(root, "clean-env.json");
+    await writeFile(
+      cleanFile,
+      JSON.stringify({
+        env: { OPENAI_API_KEY: null, MY_TOKEN: "{token_value}", CI: "1" },
+        template: "echo ok",
+      }),
+    );
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [...nodeArgs, "--qa", cleanFile],
+    );
+    const clean = JSON.parse(stdout);
+    assert.equal(clean.ok, true);
+    assert.equal(clean.failed, 0);
+    assert.deepEqual(clean.results[0].qa.diagnostics, []);
+    assert.deepEqual(clean.results[0].qa.warnings, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("validate-recipe QA requires explicit timeouts on external_harness profiles", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-validate-recipe-profile-"));
+  const profile = { kind: "external_harness", harness: "antigravity", binary: "agy" };
+  try {
+    const write = async (name: string, recipe: Record<string, unknown>) => {
+      const file = join(root, name);
+      await writeFile(file, JSON.stringify(recipe));
+      return file;
+    };
+    const run = async (file: string) => {
+      try {
+        const { stdout } = await execFileAsync(process.execPath, [...nodeArgs, "--qa", file]);
+        return { ok: true, diagnostics: [] as string[] };
+      } catch (error) {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        return { ok: false, diagnostics: report.results[0].qa.diagnostics as string[] };
+      }
+    };
+    // A timeout on the profile node itself satisfies the guard.
+    const onNode = await write("on-node.json", {
+      profile,
+      timeout: 600000,
+      template: { profile, timeout: 600000, template: "agy --prompt {task}" },
+    });
+    const nodeReport = await run(onNode);
+    assert.equal(nodeReport.ok, true);
+    assert.deepEqual(nodeReport.diagnostics, []);
+    // An enclosing node's timeout also covers the profiled branch.
+    const onParent = await write("on-parent.json", {
+      timeout: 600000,
+      template: [{ profile, template: "agy --prompt {task}" }],
+    });
+    const parentReport = await run(onParent);
+    assert.equal(parentReport.ok, true);
+    assert.deepEqual(parentReport.diagnostics, []);
+    // No timeout anywhere fails QA.
+    const missing = await write("missing-timeout.json", {
+      profile,
+      template: "agy --prompt {task}",
+    });
+    const missingReport = await run(missing);
+    assert.equal(missingReport.ok, false);
+    assert.match(
+      missingReport.diagnostics.join("\n"),
+      /profile: external_harness recipes must declare an explicit timeout/,
+    );
+    // Non-native auth_mode is refused by admission before QA can run; admission owns the rejection.
+    const authFile = await write("bad-auth.json", {
+      profile: { ...profile, auth_mode: "api_key" },
+      timeout: 600000,
+      template: "agy --prompt {task}",
+    });
+    await assert.rejects(
+      execFileAsync(process.execPath, [...nodeArgs, "--qa", authFile]),
+      (error: unknown) => {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        assert.match(report.results[0].error, /profile\.auth_mode must be "native"/);
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -19,6 +19,13 @@ export declare const REGISTER_TOOL_PARAM_DESCRIPTIONS: {
     readonly templateNull: "Delete the tool when template is null.";
     readonly args: "Optional comma-separated placeholder declarations. Usually omit because args are derived from template placeholders. Interactive shorthand defaults are accepted and normalized. Example: file,lang,mode=fast";
     readonly update: "Set to true to overwrite an existing tool registration.";
+    readonly disabled: "Set true with update=true to disable a persisted tool without deleting its Recipe, or false with update=true to re-enable it.";
 };
 export declare function formatRegisteredToolPromptSnippet(template: unknown): string;
 export declare function formatRecipeToolPromptSnippet(recipe: string, asyncRecipe: boolean): string;
+/**
+ * Authored Recipe description projected into Pi <tools>: one collapsed single-line
+ * snippet bounded at 2048 characters, with the generic recipe/command-template
+ * snippet only as fallback when the description is absent or whitespace-only.
+ */
+export declare function formatToolPromptSnippet(description: string | undefined, fallback: () => string): string;

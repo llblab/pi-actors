@@ -16,6 +16,7 @@ export interface RegisterToolInput {
     draft?: string;
     args?: string;
     update?: boolean;
+    disabled?: boolean;
 }
 export interface RegisterToolResultDetails {
     active_tool?: boolean;
@@ -25,6 +26,7 @@ export interface RegisterToolResultDetails {
     async?: boolean;
     callable_now?: boolean;
     defaults?: Record<string, string>;
+    disabled?: boolean;
     host_registered?: boolean;
     recipe?: string;
     result?: "retained";

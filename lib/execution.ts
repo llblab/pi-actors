@@ -4,7 +4,10 @@
  * Owns command-template invocation execution and pi tool-result payload formatting
  */
 
+import { lstatSync, readFileSync, statSync, type Stats } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, resolve as resolvePath, win32 } from "node:path";
 
 import * as CommandTemplates from "./command-templates.ts";
 import type { RegisteredTool } from "./config.ts";
@@ -13,6 +16,7 @@ import {
   formatOutput,
   formatToolText,
 } from "./execution-output.ts";
+import * as Limits from "./limits.ts";
 import * as Schema from "./schema.ts";
 
 export interface ToolExecOptions {
@@ -29,6 +33,7 @@ export interface ToolExecOptions {
   retry?: number;
   captureDir?: string;
   captureLimitBytes?: number;
+  env?: Record<string, string | null>;
 }
 
 export interface ToolExecResult {
@@ -45,6 +50,10 @@ export interface ToolExecResult {
   stderrTruncated?: boolean;
   /** Complete internal stdout for downstream pipeline stdin; never returned to model-facing output. */
   pipelineStdout?: string;
+  /** The answer came from a declared `result_extract`, not from a raw command capture. */
+  extractedResponse?: true;
+  /** Extraction-specific failure cause; unowned failures keep the shared command classification. */
+  failureReason?: string;
 }
 
 export interface BranchReport {
@@ -121,6 +130,8 @@ type TemplateExecution = {
   failureScope?: CommandTemplates.CommandTemplateFailureScope;
   failures: Array<{ code: number; command: string; killed: boolean }>;
   result: ToolExecResult;
+  /** A `when` guard refused the node, so it neither produced a command nor consumed sequence stdin. */
+  skipped?: true;
 };
 
 function textContent(text: string) {
@@ -228,21 +239,215 @@ export async function applyOutputAcceptancePolicy(
   };
 }
 
+/** Complete stdout as produced: the tail itself or its spill file; `undefined` when neither is available. */
+async function resolveCompleteStdout(
+  result: ToolExecResult,
+): Promise<string | undefined> {
+  if (result.pipelineStdout !== undefined) return result.pipelineStdout;
+  if (!result.stdoutTruncated) return result.stdout;
+  if (!result.stdoutFile) return undefined;
+  try {
+    return await readFile(result.stdoutFile, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
 async function resolvePipelineStdout(
   result: ToolExecResult,
 ): Promise<string | undefined> {
-  let stdout = result.pipelineStdout ?? result.stdout;
-  if (result.pipelineStdout === undefined && result.stdoutTruncated) {
-    if (!result.stdoutFile) return undefined;
-    try {
-      stdout = await readFile(result.stdoutFile, "utf8");
-    } catch {
-      return undefined;
-    }
-  }
+  const stdout = await resolveCompleteStdout(result);
+  if (stdout === undefined) return undefined;
   return result.evidenceRef
     ? `${stdout}\nACTOR_EVIDENCE_REF: ${result.evidenceRef}`
     : stdout;
+}
+
+/** One declared `result_extract` file: a bounded, non-symlink regular file with strict UTF-8. */
+function readResultExtractFile(path: string): string {
+  let stat: Stats;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    throw new Error(`file is missing or unreadable: ${path}`);
+  }
+  if (!stat.isFile())
+    throw new Error(`file is not a regular file: ${path}`);
+  if (stat.size > Limits.RUN_RESULT_EXTRACT_MAX_BYTES)
+    throw new Error(
+      `file exceeds ${Limits.RUN_RESULT_EXTRACT_MAX_BYTES} bytes: ${path}`,
+    );
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(path);
+  } catch {
+    throw new Error(`file is missing or unreadable: ${path}`);
+  }
+  if (bytes.byteLength > Limits.RUN_RESULT_EXTRACT_MAX_BYTES)
+    throw new Error(
+      `file exceeds ${Limits.RUN_RESULT_EXTRACT_MAX_BYTES} bytes: ${path}`,
+    );
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error(`file is not valid UTF-8: ${path}`);
+  }
+}
+
+function resolveResultExtractPath(
+  template: string,
+  cwd: string,
+  values: Record<string, unknown>,
+): string {
+  const expanded = CommandTemplates.substituteCommandTemplateToken(
+    template,
+    values,
+    "command template result_extract path",
+  ).trim();
+  if (!expanded) throw new Error("result_extract path is empty");
+  if (expanded === "~") return homedir();
+  if (expanded.startsWith("~/"))
+    return resolvePath(homedir(), expanded.slice(2));
+  if (isAbsolute(expanded) || win32.isAbsolute(expanded))
+    return resolvePath(expanded);
+  return resolvePath(cwd, expanded);
+}
+
+const RESULT_EXTRACT_ERROR_PREVIEW_CHARS = 500;
+
+function describeResultExtractError(value: unknown): string {
+  if (typeof value === "string") {
+    const shown =
+      value.length > RESULT_EXTRACT_ERROR_PREVIEW_CHARS
+        ? `${value.slice(0, RESULT_EXTRACT_ERROR_PREVIEW_CHARS)}...`
+        : value;
+    return JSON.stringify(shown);
+  }
+  return value !== null && typeof value === "object"
+    ? "an error object"
+    : "true";
+}
+
+function failedResultExtract(stderr: string, failureReason: string): ToolExecResult {
+  return { code: 1, killed: false, stderr, stdout: "", failureReason };
+}
+
+function extractedResult(
+  text: string,
+  rawResult: ToolExecResult,
+): ToolExecResult {
+  return {
+    code: 0,
+    killed: false,
+    stdout: text,
+    pipelineStdout: text,
+    stdoutBytes: Buffer.byteLength(text, "utf8"),
+    stderr: rawResult.stderr,
+    ...(rawResult.stderrBytes !== undefined
+      ? { stderrBytes: rawResult.stderrBytes }
+      : {}),
+    ...(rawResult.stderrFile ? { stderrFile: rawResult.stderrFile } : {}),
+    ...(rawResult.stderrTruncated ? { stderrTruncated: true } : {}),
+    extractedResponse: true,
+  };
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Bind one leaf command's declared final answer. Failures stay ordinary failed results so the Run
+ * fails closed while the command's own captures remain intact in `steps.json`/`step-N.*` files.
+ */
+async function applyCommandTemplateResultExtract(
+  config: unknown,
+  rawResult: ToolExecResult,
+  cwd: string,
+  values: Record<string, unknown>,
+): Promise<ToolExecResult> {
+  let extract: CommandTemplates.CommandTemplateResultExtract;
+  try {
+    extract = CommandTemplates.assertValidCommandTemplateResultExtract(config);
+  } catch (error) {
+    return failedResultExtract(
+      `result_extract failed: ${errorText(error)}`,
+      "result_extract_failed",
+    );
+  }
+  let text: string;
+  if (extract.from === "stdout") {
+    const complete = await resolveCompleteStdout(rawResult);
+    if (complete === undefined)
+      return failedResultExtract(
+        "result_extract failed: complete stdout is unavailable",
+        "result_extract_failed",
+      );
+    text = complete;
+  } else {
+    try {
+      text = readResultExtractFile(
+        resolveResultExtractPath(extract.path!, cwd, values),
+      );
+    } catch (error) {
+      return failedResultExtract(
+        `result_extract failed: ${errorText(error)}`,
+        "result_extract_failed",
+      );
+    }
+  }
+  if (extract.format !== "json") return extractedResult(text, rawResult);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return failedResultExtract(
+      "result_extract failed: JSON output is malformed",
+      "result_extract_failed",
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return failedResultExtract(
+      "result_extract failed: JSON output is not an object",
+      "result_extract_failed",
+    );
+  if (extract.error_path !== undefined) {
+    const error = CommandTemplates.readCommandTemplateResultPath(
+      parsed,
+      extract.error_path,
+    );
+    if (
+      error === true ||
+      (typeof error === "string" && error.trim().length > 0) ||
+      (error !== null && typeof error === "object")
+    )
+      return failedResultExtract(
+        `result_extract failed: error_path ${JSON.stringify(extract.error_path)} reported ${describeResultExtractError(error)}`,
+        "result_extract_error",
+      );
+  }
+  if (extract.status_path !== undefined) {
+    const status = CommandTemplates.readCommandTemplateResultPath(
+      parsed,
+      extract.status_path,
+    );
+    const okValues = extract.ok_values ?? [];
+    if (typeof status !== "string" || !okValues.includes(status))
+      return failedResultExtract(
+        `result_extract failed: status ${JSON.stringify(typeof status === "string" ? status : String(status ?? ""))} is not in ok_values`,
+        "result_extract_status",
+      );
+  }
+  const answer = CommandTemplates.readCommandTemplateResultPath(
+    parsed,
+    extract.text_path!,
+  );
+  if (typeof answer !== "string")
+    return failedResultExtract(
+      `result_extract failed: text_path ${JSON.stringify(extract.text_path!)} did not resolve to a string`,
+      "result_extract_failed",
+    );
+  return extractedResult(answer, rawResult);
 }
 
 function rejectIncompletePipelineOutput(result: ToolExecResult): ToolExecResult {
@@ -564,6 +769,7 @@ async function executeRetriableTemplateConfig(
   cwd: string,
   signal: AbortSignal | undefined,
   stdin: string | undefined,
+  env: Record<string, string | null> | undefined,
   isRoot: boolean,
   actorRecipeContext: CommandTemplates.CommandTemplateActorRecipeContext | undefined,
 ): Promise<TemplateExecution> {
@@ -592,6 +798,7 @@ async function executeRetriableTemplateConfig(
       cwd,
       signal,
       stdin,
+      env,
       isRoot,
       actorRecipeContext,
     );
@@ -611,6 +818,7 @@ async function executeRetriableTemplateConfig(
       cwd,
       signal,
       executed.result.stdout,
+      env,
       false,
       actorRecipeContext,
     );
@@ -628,6 +836,28 @@ async function executeRetriableTemplateConfig(
   return aggregate;
 }
 
+/** Resolve one node's declarative cwd against its base; fail closed unless it is an existing directory. */
+function resolveTemplateWorkingDirectory(value: string, base: string): string {
+  const trimmed = value.trim();
+  let resolved: string;
+  if (trimmed === "~") resolved = homedir();
+  else if (trimmed.startsWith("~/"))
+    resolved = resolvePath(homedir(), trimmed.slice(2));
+  else if (isAbsolute(trimmed) || win32.isAbsolute(trimmed))
+    resolved = resolvePath(trimmed);
+  else resolved = resolvePath(base, trimmed);
+  let stat: ReturnType<typeof statSync>;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    throw new Error(`Command template cwd is not an existing directory: ${resolved}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Command template cwd is not an existing directory: ${resolved}`);
+  }
+  return resolved;
+}
+
 async function executeTemplateConfig(
   config: CommandTemplates.CommandTemplateConfig,
   inherited: Pick<
@@ -639,6 +869,7 @@ async function executeTemplateConfig(
   cwd: string,
   signal: AbortSignal | undefined,
   stdin: string | undefined,
+  env: Record<string, string | null> | undefined,
   isRoot: boolean,
   inheritedActorRecipeContext: CommandTemplates.CommandTemplateActorRecipeContext | undefined,
 ): Promise<TemplateExecution> {
@@ -672,9 +903,52 @@ async function executeTemplateConfig(
       commands: [],
       failures: [],
       result: { code: 0, killed: false, stderr: "", stdout: stdin ?? "" },
+      skipped: true,
     };
   }
   getFailureScope(normalized);
+  const expansionValues = {
+    ...CommandTemplates.getCommandTemplateDefaults({
+      ...normalized,
+      ...context,
+    }),
+    ...params,
+  };
+  const effectiveCwd =
+    typeof normalized.cwd === "string" && normalized.cwd.trim()
+      ? resolveTemplateWorkingDirectory(
+          CommandTemplates.substituteCommandTemplateToken(
+            normalized.cwd,
+            expansionValues,
+            "command template cwd",
+          ),
+          cwd,
+        )
+      : cwd;
+  const effectiveStdin =
+    normalized.stdin === undefined
+      ? stdin
+      : CommandTemplates.substituteCommandTemplateToken(
+          normalized.stdin,
+          expansionValues,
+          "command template stdin",
+        );
+  let effectiveEnv = env;
+  if (normalized.env !== undefined) {
+    const nodeEnv = CommandTemplates.assertValidCommandTemplateEnv(normalized.env);
+    const expanded: Record<string, string | null> = { ...(env ?? {}) };
+    for (const [key, value] of Object.entries(nodeEnv)) {
+      expanded[key] =
+        value === null
+          ? null
+          : CommandTemplates.substituteCommandTemplateToken(
+              value,
+              expansionValues,
+              "command template env",
+            );
+    }
+    effectiveEnv = expanded;
+  }
   if (normalized.repeat !== undefined) {
     const repeat = CommandTemplates.resolveCommandTemplateRepeat(
       normalized.repeat,
@@ -709,9 +983,10 @@ async function executeTemplateConfig(
       context,
       params,
       exec,
-      cwd,
+      effectiveCwd,
       signal,
-      stdin,
+      effectiveStdin,
+      effectiveEnv,
       isRoot,
       actorRecipeContext,
     );
@@ -728,6 +1003,7 @@ async function executeTemplateConfig(
       cwd,
       signal,
       stdin,
+      env,
       isRoot,
       actorRecipeContext,
     );
@@ -742,9 +1018,10 @@ async function executeTemplateConfig(
       context,
       params,
       exec,
-      cwd,
+      effectiveCwd,
       signal,
-      stdin,
+      effectiveStdin,
+      effectiveEnv,
       false,
       actorRecipeContext,
     );
@@ -769,9 +1046,10 @@ async function executeTemplateConfig(
     const rawResult = await exec(invocation.command, invocation.args, {
       ...(actorRecipeContext ? { actorRecipeContext } : {}),
       ...(Object.keys(evidenceContext).length > 0 ? { evidenceContext } : {}),
-      cwd,
+      cwd: effectiveCwd,
       signal,
-      stdin,
+      stdin: effectiveStdin,
+      env: effectiveEnv,
       ...(resolveNumericControlField(
         normalized.timeout,
         controlValues,
@@ -789,10 +1067,18 @@ async function executeTemplateConfig(
         ? { retry: normalizeRetry(normalized.retry, controlValues) }
         : {}),
     });
-    const result = await applyOutputAcceptancePolicy(
+    let result = await applyOutputAcceptancePolicy(
       rawResult,
       normalized.accept_output,
     );
+    if (result.code === 0 && normalized.result_extract !== undefined) {
+      result = await applyCommandTemplateResultExtract(
+        normalized.result_extract,
+        rawResult,
+        effectiveCwd,
+        expansionValues,
+      );
+    }
     return {
       branches: [],
       commands: [formatInvocationDetail(invocation)],
@@ -821,9 +1107,10 @@ async function executeTemplateConfig(
         context,
         params,
         exec,
-        cwd,
+        effectiveCwd,
         signal,
-        stdin,
+        effectiveStdin,
+        effectiveEnv,
         false,
         actorRecipeContext,
       ),
@@ -972,7 +1259,7 @@ async function executeTemplateConfig(
   const commands: string[] = [];
   const failures: Array<{ code: number; command: string; killed: boolean }> =
     [];
-  let nextStdin = stdin;
+  let nextStdin = effectiveStdin;
   let result: ToolExecResult | undefined;
   for (const [stepIndex, step] of steps.entries()) {
     const executed = await executeTemplateConfig(
@@ -980,15 +1267,18 @@ async function executeTemplateConfig(
       context,
       params,
       exec,
-      cwd,
+      effectiveCwd,
       signal,
       nextStdin,
+      effectiveEnv,
       false,
       actorRecipeContext,
     );
     branches.push(...executed.branches);
     commands.push(...executed.commands);
     failures.push(...executed.failures);
+    // A skipped step kept the sequence stdin undefined and left the previous step's result alone.
+    if (executed.skipped) continue;
     const pipelineStdout = await resolvePipelineStdout(executed.result);
     const incompletePipelineInput =
       stepIndex < steps.length - 1 && pipelineStdout === undefined;
@@ -1042,7 +1332,20 @@ async function executeTemplateConfig(
     }
     nextStdin = pipelineStdout;
   }
-  return { branches, commands, failures, result: result! };
+  if (result === undefined)
+    return {
+      branches,
+      commands,
+      failures,
+      result: {
+        code: 0,
+        killed: false,
+        stderr: "",
+        stdout: effectiveStdin ?? "",
+      },
+      skipped: true,
+    };
+  return { branches, commands, failures, result };
 }
 
 async function executeTemplateSteps(
@@ -1059,6 +1362,7 @@ async function executeTemplateSteps(
     exec,
     cwd,
     signal,
+    undefined,
     undefined,
     true,
     undefined,
@@ -1117,11 +1421,13 @@ export async function executeRegisteredTool(
           ? { nonCriticalFailures: executed.failures }
           : {}),
         ...(softQuorum ? { softQuorum } : {}),
-        failureReason: getExecutionFailureReason(
-          executed.branches,
-          softQuorum,
-          result.stderr,
-        ),
+        failureReason:
+          result.failureReason ??
+          getExecutionFailureReason(
+            executed.branches,
+            softQuorum,
+            result.stderr,
+          ),
         template: cfg.template!,
         tool: cfg.name,
         truncated: formatted.truncated,
@@ -1129,7 +1435,8 @@ export async function executeRegisteredTool(
     });
   }
   // Only the plain successful leaf is admitted initially; compositions/acceptance policies are separate contracts.
-  if (typeof cfg.template === "string" && executed.commands.length === 1 && !executed.failures.length) {
+  // A declared `result_extract` yields a fresh answer, never a raw stream to promote as the Run's output.
+  if (typeof cfg.template === "string" && executed.commands.length === 1 && !executed.failures.length && result.extractedResponse !== true) {
     await kernel?.onPrimaryCommandSelected?.(result);
   }
   await kernel?.onFinalResponseSelected?.(result.stdout, result.stdoutTruncated === true || executed.branches.some(branch =>

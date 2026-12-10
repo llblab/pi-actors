@@ -1,0 +1,14 @@
+{
+  "description": "Quietly wait for GitHub PR checks to finish and print only the final summary",
+  "async": true,
+  "args": [
+    "pr:string",
+    "repo:string",
+    "interval:number"
+  ],
+  "defaults": {
+    "repo": "",
+    "interval": 30
+  },
+  "template": "{skill_dir}/scripts/gh-watch.mjs pr {pr} --interval {interval} {repo?--repo:} {repo}"
+}

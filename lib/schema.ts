@@ -286,7 +286,10 @@ function parseTemplatePlaceholderDeclaration(
   const nullish = content.match(/^([A-Za-z_][A-Za-z0-9_-]*)\?\?.*$/);
   if (nullish) return parseToolArgToken(nullish[1]);
   const ternary = content.match(/^([A-Za-z_][A-Za-z0-9_-]*)\?[^:]*:.*$/);
-  if (ternary) return parseToolArgToken(`${ternary[1]}:bool=false`);
+  // A ternary condition is a truthiness test over the declared value, never a bool type
+  // declaration: an explicitly typed argument such as tools:string= stays compatible,
+  // matching runtime ternary resolution and Recipe-level admission.
+  if (ternary) return { ...parseToolArgToken(ternary[1]), defaultValue: "false" };
   const typedMatch = content.match(
     /^([A-Za-z_][A-Za-z0-9_-]*)(?::(?:string|path|int|number|bool|array|enum\([^)]*\)))?(?:=([^}]*))?$/,
   );
@@ -315,9 +318,18 @@ function collectWhenDeclarations(
   declarations: ParsedToolArgToken[],
 ): void {
   collectTemplatePlaceholderDeclarations(source, declarations);
-  const bareCondition = source.match(/^!?([A-Za-z_][A-Za-z0-9_-]*)$/);
+  // `lhs == rhs` / `lhs != rhs`: a compared bare name is data, never a boolean guard.
+  const comparison = /^(.*?)\s*(?:==|!=)\s*(.*)$/.exec(source.trim());
+  const condition = comparison ? comparison[1].trim() : source;
+  const bareCondition = condition.match(
+    comparison ? /^([A-Za-z_][A-Za-z0-9_-]*)$/ : /^!?([A-Za-z_][A-Za-z0-9_-]*)$/,
+  );
   if (bareCondition)
-    declarations.push(parseToolArgToken(`${bareCondition[1]}:bool=false`));
+    declarations.push(
+      parseToolArgToken(
+        comparison ? bareCondition[1] : `${bareCondition[1]}:bool=false`,
+      ),
+    );
 }
 
 function collectCommandTemplateConfigDeclarations(
@@ -342,7 +354,26 @@ function collectCommandTemplateConfigDeclarations(
     if (typeof field === "string")
       collectTemplatePlaceholderDeclarations(field, declarations);
   }
+  if (typeof config.cwd === "string")
+    collectTemplatePlaceholderDeclarations(config.cwd, declarations);
+  if (typeof config.stdin === "string")
+    collectTemplatePlaceholderDeclarations(config.stdin, declarations);
+  if (
+    config.env &&
+    typeof config.env === "object" &&
+    !Array.isArray(config.env)
+  ) {
+    for (const value of Object.values(config.env)) {
+      if (typeof value === "string")
+        collectTemplatePlaceholderDeclarations(value, declarations);
+    }
+  }
   if (typeof config.when === "string") collectWhenDeclarations(config.when, declarations);
+  if (typeof config.result_extract?.path === "string")
+    collectTemplatePlaceholderDeclarations(
+      config.result_extract.path,
+      declarations,
+    );
 }
 
 function getTemplatePlaceholderDeclarations(

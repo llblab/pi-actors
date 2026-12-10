@@ -61,6 +61,7 @@ import { createRecipeResolutionContext } from "../lib/recipes-context.ts";
 import { createActiveSkillRecipeContext, RUNTIME_OWNED_RECIPE_INPUT_NAMES } from "../lib/recipes-references.ts";
 import * as Limits from "../lib/limits.ts";
 import { executeRegisterTool } from "../lib/registry.ts";
+import { admitUserRecipe } from "../lib/recipes-discovery.ts";
 import { createRegisterToolDefinition } from "../lib/tools-register.ts";
 import { createAutoToolsRuntime } from "../lib/runtime.ts";
 import { renderYamlMetadata } from "../lib/tools-response.ts";
@@ -2330,5 +2331,179 @@ test("Registry mutations delete tools and deactivate them", async () => {
     assert.match(result.content[0].text, /tool: "smoke"\nresult: "deleted"/);
   } finally {
     await harness.cleanup();
+  }
+});
+
+test("actors_tool_register disables a persisted tool without deleting its Recipe", async () => {
+  const h = await createHarness();
+  const admissionContext = createRecipeResolutionContext("disabled-toggle", h.root, createActiveSkillRecipeContext([]));
+  const recipePath = join(h.root, "toggle_case.json");
+  try {
+    await executeRegisterTool({ name: "toggle_case", description: "Toggle tool", args: "file", template: "echo {file}" }, {}, h.deps);
+    h.deps.setActiveTools([...h.activeTools(), "toggle_case"]);
+    h.notifications.length = 0;
+    const stored = JSON.parse(await readFile(recipePath, "utf8"));
+    assert.equal(stored.disabled, undefined);
+    assert.equal(h.tools.has("toggle_case"), true);
+    // Disabling an existing tool requires update=true, exactly like an overwrite.
+    await assert.rejects(
+      executeRegisterTool({ name: "toggle_case", disabled: true }, {}, h.deps),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, registryDocument({ field: "name", value: "toggle_case", result: "Tool already registered.", instruction: "Use update=true to overwrite." }));
+        return true;
+      },
+    );
+    const disabled = await executeRegisterTool({ name: "toggle_case", disabled: true, update: true }, {}, h.deps);
+    const persisted = JSON.parse(await readFile(recipePath, "utf8"));
+    assert.equal(persisted.disabled, true);
+    assert.equal(persisted.description, "Toggle tool");
+    assert.equal(persisted.template, "echo {file}");
+    assert.equal(persisted.args[0], "file");
+    assert.equal(h.tools.has("toggle_case"), false);
+    assert.deepEqual(h.activeTools(), ["read", "smoke"]);
+    assert.deepEqual(h.notifications, ["- report: Tool disabled\n- tool: toggle_case"]);
+    assert.deepEqual(registryYaml(disabled.content[0].text), {
+      tool: "toggle_case",
+      outcome: "disabled",
+      disabled: true,
+      callable_now: false,
+      next_action: "actors_tool_register name=toggle_case update=true disabled=false",
+    });
+    assert.deepEqual(disabled.details, {
+      tool: "toggle_case",
+      callable_now: false,
+      disabled: true,
+      persisted: true,
+      source: "template",
+    });
+    assert.ok(Buffer.byteLength(disabled.content[0].text) <= 16384);
+    // A disabled Recipe refuses launch admission: actors_spawn cannot run it.
+    const refused = admitUserRecipe(recipePath, admissionContext);
+    assert.equal(refused.validated, false);
+    assert.deepEqual(refused.diagnostics, ["Recipe is disabled."]);
+    assert.equal(refused.tool, undefined);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("actors_tool_register re-enables a disabled Recipe through admission and activation", async () => {
+  const h = await createHarness();
+  const recipePath = join(h.root, "toggle_case.json");
+  try {
+    await executeRegisterTool({ name: "toggle_case", description: "Toggle tool", args: "file", template: "echo {file}" }, {}, h.deps);
+    await executeRegisterTool({ name: "toggle_case", disabled: true, update: true }, {}, h.deps);
+    h.notifications.length = 0;
+    h.runtimeRegistered.length = 0;
+    const enabled = await executeRegisterTool({ name: "toggle_case", disabled: false, update: true }, {}, h.deps);
+    const persisted = JSON.parse(await readFile(recipePath, "utf8"));
+    assert.equal(Object.hasOwn(persisted, "disabled"), false);
+    assert.equal(persisted.template, "echo {file}");
+    assert.equal(h.tools.has("toggle_case"), true);
+    assert.deepEqual(h.runtimeRegistered, ["toggle_case"]);
+    assert.deepEqual(h.notifications, ["- report: Tool activated\n- tool: toggle_case"]);
+    assert.equal(enabled.details.callable_now, false);
+    assert.equal(enabled.details.persisted, true);
+    assert.equal(enabled.details.registry_active, true);
+    assert.deepEqual(registryYaml(enabled.content[0].text), {
+      tool: "toggle_case",
+      result: "persisted",
+      source: "template",
+      callable_now: false,
+      activation_boundary: "session_activation_unverified",
+      required_args: ["file"],
+      optional_args: [],
+      instruction: "actors_tool_register name=toggle_case update=true",
+    });
+    // A failed re-enable rolls back to the disabled Recipe and never registers its shape.
+    await executeRegisterTool({ name: "toggle_case", disabled: true, update: true }, {}, h.deps);
+    h.notifications.length = 0;
+    await assert.rejects(
+      executeRegisterTool({ name: "toggle_case", disabled: false, update: true }, {}, {
+        ...h.deps,
+        registerRuntimeTool(): never { throw new Error("ACTIVATION_REFUSED"); },
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /runtime_activation/);
+        assert.match(error.message, /ACTIVATION_REFUSED/);
+        return true;
+      },
+    );
+    assert.equal(JSON.parse(await readFile(recipePath, "utf8")).disabled, true);
+    assert.equal(h.tools.has("toggle_case"), false);
+    assert.deepEqual(h.notifications, []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("actors_tool_register persists disabled sources without activating them", async () => {
+  const h = await createHarness();
+  try {
+    const fresh = await executeRegisterTool({ name: "fresh_disabled", description: "Held back", template: "echo held", disabled: true }, {}, h.deps);
+    const stored = JSON.parse(await readFile(join(h.root, "fresh_disabled.json"), "utf8"));
+    assert.equal(stored.disabled, true);
+    assert.equal(stored.description, "Held back");
+    assert.equal(h.tools.has("fresh_disabled"), false);
+    assert.deepEqual(h.runtimeRegistered, []);
+    assert.equal(fresh.details.callable_now, false);
+    assert.equal(fresh.details.disabled, true);
+    assert.equal(fresh.details.persisted, true);
+    assert.equal(registryYaml(fresh.content[0].text).outcome, "disabled");
+    const draft = join(h.root, "drafts", "held.json");
+    await mkdir(dirname(draft), { recursive: true });
+    await writeFile(draft, JSON.stringify({ description: "Held draft", template: "echo {file}", args: ["file"] }));
+    const promoted = await executeRegisterTool({ name: "held_draft", draft, disabled: true }, {}, h.deps);
+    const promotedStored = JSON.parse(await readFile(join(h.root, "held_draft.json"), "utf8"));
+    assert.equal(promotedStored.disabled, true);
+    assert.equal(promotedStored.template, "echo {file}");
+    assert.equal(await readFile(draft, "utf8"), JSON.stringify({ description: "Held draft", template: "echo {file}", args: ["file"] }));
+    assert.equal(h.tools.has("held_draft"), false);
+    assert.deepEqual(h.runtimeRegistered, []);
+    assert.deepEqual(h.notifications, [
+      "- report: Tool disabled\n- tool: fresh_disabled",
+      "- report: Tool disabled\n- tool: held_draft",
+    ]);
+    assert.deepEqual(promoted.details, {
+      tool: "held_draft",
+      callable_now: false,
+      disabled: true,
+      persisted: true,
+      promoted: true,
+      source: "draft",
+    });
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("actors_tool_register disabled guards reject malformed flags and preserve collision refusal", async () => {
+  const h = await createHarness();
+  try {
+    for (const flag of ["yes", 1, null, {}]) {
+      await assert.rejects(
+        executeRegisterTool({ name: "bad_flag", description: "Description", template: "echo", disabled: flag as unknown }, {}, h.deps),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.equal(error.message, registryDocument({ field: "disabled", result: "Tool disabled flag must be a boolean." }));
+          return true;
+        },
+      );
+    }
+    assert.equal(existsSync(join(h.root, "bad_flag.json")), false);
+    await executeRegisterTool({ name: "toggle_case", description: "Toggle tool", template: "echo" }, {}, h.deps);
+    await assert.rejects(
+      executeRegisterTool({ name: "toggle_case", disabled: true, update: true }, {}, { ...h.deps, getToolNameBlocker: () => "FOREIGN_TOOL_COLLISION" }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, "\nFOREIGN_TOOL_COLLISION");
+        return true;
+      },
+    );
+    assert.equal(JSON.parse(await readFile(join(h.root, "toggle_case.json"), "utf8")).disabled, undefined);
+  } finally {
+    await h.cleanup();
   }
 });

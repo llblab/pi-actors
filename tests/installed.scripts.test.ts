@@ -1148,11 +1148,11 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       "music_player",
     ]);
     assert.deepEqual(loaded.tools.map((tool: any) => tool.properties), [
-      ["args", "async", "defaults", "description", "draft", "from", "name", "template", "update"],
+      ["args", "async", "defaults", "description", "disabled", "draft", "from", "name", "template", "update"],
       ["artifacts", "as", "recipe", "template", "transport_context", "values", "verbose"],
       ["action", "input", "target", "verbose"],
       ["run"],
-      ["args", "async", "defaults", "description", "draft", "from", "name", "template", "update"],
+      ["args", "async", "defaults", "description", "disabled", "draft", "from", "name", "template", "update"],
       ["artifacts", "as", "recipe", "template", "transport_context", "values", "verbose"],
       ["action", "input", "target", "verbose"],
       ["run"],
@@ -1393,8 +1393,8 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["tools-message", ".*", 16, process.platform === "linux" ? 0 : 2],
       ["tools-spawn", ".*", 2],
       ["tools-local", ".*", 6],
-      ["registry", ".*", 55],
-      ["runtime", ".*", 13, windows || process.platform === "darwin" ? 1 : 0],
+      ["registry", ".*", 59],
+      ["runtime", ".*", 16, windows || process.platform === "darwin" ? 1 : 0],
       ["tools-response", ".*", 28],
       ["tools-inspect", ".*", 16],
       ["run-delivery", ".*", 61],
@@ -1407,10 +1407,10 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["inspector-command", ".*", 1],
       ["inspector-overlay", ".*", 53],
       ["trace-projection", ".*", 12],
-      ["session-evidence", ".*", 6],
+      ["session-evidence", ".*", 7],
       ["execution-sessions", ".*", 4],
       ["inspector", ".*", 45, windows ? 1 : 0],
-      ["agent-journeys", "^Recipe authoring example ", 1],
+      ["agent-journeys", "^Recipe authoring example |^Unified subagent tool journeys ", 2],
       ["review-swarm-dogfood", ".*", 2, windows ? 2 : 0],
     ] as const) {
       const sourceTest = await readFile(join(process.cwd(), "tests", owner + ".test.ts"), "utf8");
@@ -2449,7 +2449,7 @@ test("installed Skill Recipe QA matches the source capability inventory", async 
       ...args,
     ]);
     assert.deepEqual(JSON.parse(installed.stdout), JSON.parse(source.stdout));
-    assert.equal(JSON.parse(installed.stdout).total, 49);
+    assert.equal(JSON.parse(installed.stdout).total, 52);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

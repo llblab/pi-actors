@@ -19,6 +19,7 @@ export interface ToolExecOptions {
     retry?: number;
     captureDir?: string;
     captureLimitBytes?: number;
+    env?: Record<string, string | null>;
 }
 export interface ToolExecResult {
     stdout: string;
@@ -34,6 +35,10 @@ export interface ToolExecResult {
     stderrTruncated?: boolean;
     /** Complete internal stdout for downstream pipeline stdin; never returned to model-facing output. */
     pipelineStdout?: string;
+    /** The answer came from a declared `result_extract`, not from a raw command capture. */
+    extractedResponse?: true;
+    /** Extraction-specific failure cause; unowned failures keep the shared command classification. */
+    failureReason?: string;
 }
 export interface BranchReport {
     code: number;

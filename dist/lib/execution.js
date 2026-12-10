@@ -3,9 +3,13 @@
  * Zones: tool execution, command templates, output formatting
  * Owns command-template invocation execution and pi tool-result payload formatting
  */
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, resolve as resolvePath, win32 } from "node:path";
 import * as CommandTemplates from "./command-templates.js";
 import { formatFailureOutput, formatOutput, formatToolText, } from "./execution-output.js";
+import * as Limits from "./limits.js";
 import * as Schema from "./schema.js";
 const DEFAULT_MAX_PARALLEL_BRANCHES = 64;
 function textContent(text) {
@@ -94,21 +98,159 @@ export async function applyOutputAcceptancePolicy(result, output) {
         ].filter(Boolean).join("\n"),
     };
 }
-async function resolvePipelineStdout(result) {
-    let stdout = result.pipelineStdout ?? result.stdout;
-    if (result.pipelineStdout === undefined && result.stdoutTruncated) {
-        if (!result.stdoutFile)
-            return undefined;
-        try {
-            stdout = await readFile(result.stdoutFile, "utf8");
-        }
-        catch {
-            return undefined;
-        }
+/** Complete stdout as produced: the tail itself or its spill file; `undefined` when neither is available. */
+async function resolveCompleteStdout(result) {
+    if (result.pipelineStdout !== undefined)
+        return result.pipelineStdout;
+    if (!result.stdoutTruncated)
+        return result.stdout;
+    if (!result.stdoutFile)
+        return undefined;
+    try {
+        return await readFile(result.stdoutFile, "utf8");
     }
+    catch {
+        return undefined;
+    }
+}
+async function resolvePipelineStdout(result) {
+    const stdout = await resolveCompleteStdout(result);
+    if (stdout === undefined)
+        return undefined;
     return result.evidenceRef
         ? `${stdout}\nACTOR_EVIDENCE_REF: ${result.evidenceRef}`
         : stdout;
+}
+/** One declared `result_extract` file: a bounded, non-symlink regular file with strict UTF-8. */
+function readResultExtractFile(path) {
+    let stat;
+    try {
+        stat = lstatSync(path);
+    }
+    catch {
+        throw new Error(`file is missing or unreadable: ${path}`);
+    }
+    if (!stat.isFile())
+        throw new Error(`file is not a regular file: ${path}`);
+    if (stat.size > Limits.RUN_RESULT_EXTRACT_MAX_BYTES)
+        throw new Error(`file exceeds ${Limits.RUN_RESULT_EXTRACT_MAX_BYTES} bytes: ${path}`);
+    let bytes;
+    try {
+        bytes = readFileSync(path);
+    }
+    catch {
+        throw new Error(`file is missing or unreadable: ${path}`);
+    }
+    if (bytes.byteLength > Limits.RUN_RESULT_EXTRACT_MAX_BYTES)
+        throw new Error(`file exceeds ${Limits.RUN_RESULT_EXTRACT_MAX_BYTES} bytes: ${path}`);
+    try {
+        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    }
+    catch {
+        throw new Error(`file is not valid UTF-8: ${path}`);
+    }
+}
+function resolveResultExtractPath(template, cwd, values) {
+    const expanded = CommandTemplates.substituteCommandTemplateToken(template, values, "command template result_extract path").trim();
+    if (!expanded)
+        throw new Error("result_extract path is empty");
+    if (expanded === "~")
+        return homedir();
+    if (expanded.startsWith("~/"))
+        return resolvePath(homedir(), expanded.slice(2));
+    if (isAbsolute(expanded) || win32.isAbsolute(expanded))
+        return resolvePath(expanded);
+    return resolvePath(cwd, expanded);
+}
+const RESULT_EXTRACT_ERROR_PREVIEW_CHARS = 500;
+function describeResultExtractError(value) {
+    if (typeof value === "string") {
+        const shown = value.length > RESULT_EXTRACT_ERROR_PREVIEW_CHARS
+            ? `${value.slice(0, RESULT_EXTRACT_ERROR_PREVIEW_CHARS)}...`
+            : value;
+        return JSON.stringify(shown);
+    }
+    return value !== null && typeof value === "object"
+        ? "an error object"
+        : "true";
+}
+function failedResultExtract(stderr, failureReason) {
+    return { code: 1, killed: false, stderr, stdout: "", failureReason };
+}
+function extractedResult(text, rawResult) {
+    return {
+        code: 0,
+        killed: false,
+        stdout: text,
+        pipelineStdout: text,
+        stdoutBytes: Buffer.byteLength(text, "utf8"),
+        stderr: rawResult.stderr,
+        ...(rawResult.stderrBytes !== undefined
+            ? { stderrBytes: rawResult.stderrBytes }
+            : {}),
+        ...(rawResult.stderrFile ? { stderrFile: rawResult.stderrFile } : {}),
+        ...(rawResult.stderrTruncated ? { stderrTruncated: true } : {}),
+        extractedResponse: true,
+    };
+}
+function errorText(error) {
+    return error instanceof Error ? error.message : String(error);
+}
+/**
+ * Bind one leaf command's declared final answer. Failures stay ordinary failed results so the Run
+ * fails closed while the command's own captures remain intact in `steps.json`/`step-N.*` files.
+ */
+async function applyCommandTemplateResultExtract(config, rawResult, cwd, values) {
+    let extract;
+    try {
+        extract = CommandTemplates.assertValidCommandTemplateResultExtract(config);
+    }
+    catch (error) {
+        return failedResultExtract(`result_extract failed: ${errorText(error)}`, "result_extract_failed");
+    }
+    let text;
+    if (extract.from === "stdout") {
+        const complete = await resolveCompleteStdout(rawResult);
+        if (complete === undefined)
+            return failedResultExtract("result_extract failed: complete stdout is unavailable", "result_extract_failed");
+        text = complete;
+    }
+    else {
+        try {
+            text = readResultExtractFile(resolveResultExtractPath(extract.path, cwd, values));
+        }
+        catch (error) {
+            return failedResultExtract(`result_extract failed: ${errorText(error)}`, "result_extract_failed");
+        }
+    }
+    if (extract.format !== "json")
+        return extractedResult(text, rawResult);
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    }
+    catch {
+        return failedResultExtract("result_extract failed: JSON output is malformed", "result_extract_failed");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        return failedResultExtract("result_extract failed: JSON output is not an object", "result_extract_failed");
+    if (extract.error_path !== undefined) {
+        const error = CommandTemplates.readCommandTemplateResultPath(parsed, extract.error_path);
+        if (error === true ||
+            (typeof error === "string" && error.trim().length > 0) ||
+            (error !== null && typeof error === "object"))
+            return failedResultExtract(`result_extract failed: error_path ${JSON.stringify(extract.error_path)} reported ${describeResultExtractError(error)}`, "result_extract_error");
+    }
+    if (extract.status_path !== undefined) {
+        const status = CommandTemplates.readCommandTemplateResultPath(parsed, extract.status_path);
+        const okValues = extract.ok_values ?? [];
+        if (typeof status !== "string" || !okValues.includes(status))
+            return failedResultExtract(`result_extract failed: status ${JSON.stringify(typeof status === "string" ? status : String(status ?? ""))} is not in ok_values`, "result_extract_status");
+    }
+    const answer = CommandTemplates.readCommandTemplateResultPath(parsed, extract.text_path);
+    if (typeof answer !== "string")
+        return failedResultExtract(`result_extract failed: text_path ${JSON.stringify(extract.text_path)} did not resolve to a string`, "result_extract_failed");
+    return extractedResult(answer, rawResult);
 }
 function rejectIncompletePipelineOutput(result) {
     return {
@@ -336,7 +478,7 @@ async function mapConcurrent(items, concurrency, fn) {
     await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
     return results;
 }
-async function executeRetriableTemplateConfig(normalized, inherited, params, exec, cwd, signal, stdin, isRoot, actorRecipeContext) {
+async function executeRetriableTemplateConfig(normalized, inherited, params, exec, cwd, signal, stdin, env, isRoot, actorRecipeContext) {
     const maxAttempts = normalizeRetry(normalized.retry, {
         ...(inherited.defaults ?? {}),
         ...params,
@@ -354,7 +496,7 @@ async function executeRetriableTemplateConfig(normalized, inherited, params, exe
         result: { code: 1, killed: false, stderr: "", stdout: "" },
     };
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        const executed = await executeTemplateConfig(attemptConfig, inherited, params, exec, cwd, signal, stdin, isRoot, actorRecipeContext);
+        const executed = await executeTemplateConfig(attemptConfig, inherited, params, exec, cwd, signal, stdin, env, isRoot, actorRecipeContext);
         mergeExecution(aggregate, executed);
         aggregate.result = executed.result;
         aggregate.criticalFailure = executed.criticalFailure;
@@ -366,7 +508,7 @@ async function executeRetriableTemplateConfig(normalized, inherited, params, exe
             return aggregate;
         if (normalized.recover === undefined)
             continue;
-        const recovered = await executeTemplateConfig(getRecoverConfig(normalized.recover), inherited, params, exec, cwd, signal, executed.result.stdout, false, actorRecipeContext);
+        const recovered = await executeTemplateConfig(getRecoverConfig(normalized.recover), inherited, params, exec, cwd, signal, executed.result.stdout, env, false, actorRecipeContext);
         mergeExecution(aggregate, recovered);
         if (recovered.result.code === 0)
             continue;
@@ -378,7 +520,31 @@ async function executeRetriableTemplateConfig(normalized, inherited, params, exe
     }
     return aggregate;
 }
-async function executeTemplateConfig(config, inherited, params, exec, cwd, signal, stdin, isRoot, inheritedActorRecipeContext) {
+/** Resolve one node's declarative cwd against its base; fail closed unless it is an existing directory. */
+function resolveTemplateWorkingDirectory(value, base) {
+    const trimmed = value.trim();
+    let resolved;
+    if (trimmed === "~")
+        resolved = homedir();
+    else if (trimmed.startsWith("~/"))
+        resolved = resolvePath(homedir(), trimmed.slice(2));
+    else if (isAbsolute(trimmed) || win32.isAbsolute(trimmed))
+        resolved = resolvePath(trimmed);
+    else
+        resolved = resolvePath(base, trimmed);
+    let stat;
+    try {
+        stat = statSync(resolved);
+    }
+    catch {
+        throw new Error(`Command template cwd is not an existing directory: ${resolved}`);
+    }
+    if (!stat.isDirectory()) {
+        throw new Error(`Command template cwd is not an existing directory: ${resolved}`);
+    }
+    return resolved;
+}
+async function executeTemplateConfig(config, inherited, params, exec, cwd, signal, stdin, env, isRoot, inheritedActorRecipeContext) {
     const normalized = CommandTemplates.normalizeCommandTemplateConfig(config);
     const normalizedDefaults = CommandTemplates.resolveInheritedDefaultReferences(normalized.defaults, inherited.defaults, params);
     const context = {
@@ -400,9 +566,35 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
             commands: [],
             failures: [],
             result: { code: 0, killed: false, stderr: "", stdout: stdin ?? "" },
+            skipped: true,
         };
     }
     getFailureScope(normalized);
+    const expansionValues = {
+        ...CommandTemplates.getCommandTemplateDefaults({
+            ...normalized,
+            ...context,
+        }),
+        ...params,
+    };
+    const effectiveCwd = typeof normalized.cwd === "string" && normalized.cwd.trim()
+        ? resolveTemplateWorkingDirectory(CommandTemplates.substituteCommandTemplateToken(normalized.cwd, expansionValues, "command template cwd"), cwd)
+        : cwd;
+    const effectiveStdin = normalized.stdin === undefined
+        ? stdin
+        : CommandTemplates.substituteCommandTemplateToken(normalized.stdin, expansionValues, "command template stdin");
+    let effectiveEnv = env;
+    if (normalized.env !== undefined) {
+        const nodeEnv = CommandTemplates.assertValidCommandTemplateEnv(normalized.env);
+        const expanded = { ...(env ?? {}) };
+        for (const [key, value] of Object.entries(nodeEnv)) {
+            expanded[key] =
+                value === null
+                    ? null
+                    : CommandTemplates.substituteCommandTemplateToken(value, expansionValues, "command template env");
+        }
+        effectiveEnv = expanded;
+    }
     if (normalized.repeat !== undefined) {
         const repeat = CommandTemplates.resolveCommandTemplateRepeat(normalized.repeat, { ...(context.defaults ?? {}), ...params });
         if (repeat === undefined)
@@ -430,16 +622,16 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
                 : {}),
             ...(normalized.failure !== undefined ? { failure: normalized.failure } : {}),
             template: repeatedSteps,
-        }, context, params, exec, cwd, signal, stdin, isRoot, actorRecipeContext);
+        }, context, params, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, isRoot, actorRecipeContext);
     }
     if (normalized.retry !== undefined &&
         (Array.isArray(normalized.template) || normalized.recover !== undefined)) {
-        return executeRetriableTemplateConfig(normalized, context, params, exec, cwd, signal, stdin, isRoot, actorRecipeContext);
+        return executeRetriableTemplateConfig(normalized, context, params, exec, cwd, signal, stdin, env, isRoot, actorRecipeContext);
     }
     if (normalized.template &&
         typeof normalized.template === "object" &&
         !Array.isArray(normalized.template)) {
-        return executeTemplateConfig(normalized.template, context, params, exec, cwd, signal, stdin, false, actorRecipeContext);
+        return executeTemplateConfig(normalized.template, context, params, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext);
     }
     if (!Array.isArray(normalized.template)) {
         const leaf = { ...normalized, ...context };
@@ -456,9 +648,10 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         const rawResult = await exec(invocation.command, invocation.args, {
             ...(actorRecipeContext ? { actorRecipeContext } : {}),
             ...(Object.keys(evidenceContext).length > 0 ? { evidenceContext } : {}),
-            cwd,
+            cwd: effectiveCwd,
             signal,
-            stdin,
+            stdin: effectiveStdin,
+            env: effectiveEnv,
             ...(resolveNumericControlField(normalized.timeout, controlValues, "timeout") !== undefined
                 ? {
                     timeout: resolveNumericControlField(normalized.timeout, controlValues, "timeout"),
@@ -468,7 +661,10 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
                 ? { retry: normalizeRetry(normalized.retry, controlValues) }
                 : {}),
         });
-        const result = await applyOutputAcceptancePolicy(rawResult, normalized.accept_output);
+        let result = await applyOutputAcceptancePolicy(rawResult, normalized.accept_output);
+        if (result.code === 0 && normalized.result_extract !== undefined) {
+            result = await applyCommandTemplateResultExtract(normalized.result_extract, rawResult, effectiveCwd, expansionValues);
+        }
         return {
             branches: [],
             commands: [formatInvocationDetail(invocation)],
@@ -483,7 +679,7 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         assertParallelBranchLimit(steps.length);
         const concurrency = normalizeConcurrency(normalized.concurrency, controlValues, steps.length);
         const minSuccessful = normalizeMinSuccessful(normalized.min_successful, controlValues, steps.length);
-        const branchResults = await mapConcurrent(steps, concurrency, (step) => executeTemplateConfig(step, context, params, exec, cwd, signal, stdin, false, actorRecipeContext));
+        const branchResults = await mapConcurrent(steps, concurrency, (step) => executeTemplateConfig(step, context, params, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext));
         const branchPipelineStdouts = await Promise.all(branchResults.map((item) => resolvePipelineStdout(item.result)));
         for (const [index, item] of branchResults.entries()) {
             if (item.result.stdoutTruncated && branchPipelineStdouts[index] === undefined) {
@@ -604,13 +800,16 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
     const branches = [];
     const commands = [];
     const failures = [];
-    let nextStdin = stdin;
+    let nextStdin = effectiveStdin;
     let result;
     for (const [stepIndex, step] of steps.entries()) {
-        const executed = await executeTemplateConfig(step, context, params, exec, cwd, signal, nextStdin, false, actorRecipeContext);
+        const executed = await executeTemplateConfig(step, context, params, exec, effectiveCwd, signal, nextStdin, effectiveEnv, false, actorRecipeContext);
         branches.push(...executed.branches);
         commands.push(...executed.commands);
         failures.push(...executed.failures);
+        // A skipped step kept the sequence stdin undefined and left the previous step's result alone.
+        if (executed.skipped)
+            continue;
         const pipelineStdout = await resolvePipelineStdout(executed.result);
         const incompletePipelineInput = stepIndex < steps.length - 1 && pipelineStdout === undefined;
         result = incompletePipelineInput
@@ -657,10 +856,23 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         }
         nextStdin = pipelineStdout;
     }
-    return { branches, commands, failures, result: result };
+    if (result === undefined)
+        return {
+            branches,
+            commands,
+            failures,
+            result: {
+                code: 0,
+                killed: false,
+                stderr: "",
+                stdout: effectiveStdin ?? "",
+            },
+            skipped: true,
+        };
+    return { branches, commands, failures, result };
 }
 async function executeTemplateSteps(cfg, params, exec, cwd, signal) {
-    return executeTemplateConfig(createTemplateConfig(cfg), {}, params, exec, cwd, signal, undefined, true, undefined);
+    return executeTemplateConfig(createTemplateConfig(cfg), {}, params, exec, cwd, signal, undefined, undefined, true, undefined);
 }
 function getCaptureDetails(result) {
     return {
@@ -693,7 +905,8 @@ export async function executeRegisteredTool(cfg, params, exec, cwd, signal, kern
                     ? { nonCriticalFailures: executed.failures }
                     : {}),
                 ...(softQuorum ? { softQuorum } : {}),
-                failureReason: getExecutionFailureReason(executed.branches, softQuorum, result.stderr),
+                failureReason: result.failureReason ??
+                    getExecutionFailureReason(executed.branches, softQuorum, result.stderr),
                 template: cfg.template,
                 tool: cfg.name,
                 truncated: formatted.truncated,
@@ -701,7 +914,8 @@ export async function executeRegisteredTool(cfg, params, exec, cwd, signal, kern
         });
     }
     // Only the plain successful leaf is admitted initially; compositions/acceptance policies are separate contracts.
-    if (typeof cfg.template === "string" && executed.commands.length === 1 && !executed.failures.length) {
+    // A declared `result_extract` yields a fresh answer, never a raw stream to promote as the Run's output.
+    if (typeof cfg.template === "string" && executed.commands.length === 1 && !executed.failures.length && result.extractedResponse !== true) {
         await kernel?.onPrimaryCommandSelected?.(result);
     }
     await kernel?.onFinalResponseSelected?.(result.stdout, result.stdoutTruncated === true || executed.branches.some(branch => branch.status !== "done" && (branch.stderrTruncated === true || branch.stderrBytes > Buffer.byteLength(branch.stderr ?? ""))));

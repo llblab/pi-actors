@@ -1565,6 +1565,176 @@ test("Async runs write state files and finish", async () => {
   }
 });
 
+test("Async runs publish a declared JSON actor response and keep the raw step capture", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-json-"));
+  const stateDir = fixtureRunDir(root, "extract-json");
+  let settled = false;
+  try {
+    const envelope = join(root, "agy.mjs");
+    await writeFile(
+      envelope,
+      'process.stdout.write(JSON.stringify({ status: "SUCCESS", response: "CLEAN ANSWER", conversation_id: "c-1" }));',
+    );
+    startFixtureRun(root, {
+      run_id: "extract-json",
+      template: {
+        defaults: { profile: "agy" },
+        template: [
+          { when: "profile == pi", template: `${JSON.stringify(process.execPath)} -e "console.log('pi branch')"` },
+          {
+            result_extract: {
+              from: "stdout",
+              format: "json",
+              ok_values: ["SUCCESS"],
+              status_path: "status",
+              text_path: "response",
+            },
+            template: `${JSON.stringify(process.execPath)} ${JSON.stringify(envelope)}`,
+            when: "profile == agy",
+          },
+          { when: "profile != agy", template: `${JSON.stringify(process.execPath)} -e "console.log('other branch')"` },
+        ],
+      },
+    }, root);
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 0);
+    assert.equal(getRunStatus(stateDir).status, "done");
+    const output = result.output as Readonly<import("../lib/runs-outcomes.ts").RunPrimaryTextOutput>;
+    assert.equal(output.text_basis, "actor_response");
+    assert.equal(output.preview, "CLEAN ANSWER");
+    assert.equal(await readFile(output.source.path, "utf8"), "CLEAN ANSWER");
+    assert.match(
+      await readFile(join(stateDir, "step-1.stdout.txt"), "utf8"),
+      /"status":"SUCCESS"/,
+    );
+    const evidence = JSON.parse(
+      await readFile(join(stateDir, "steps.json"), "utf8"),
+    );
+    assert.equal(evidence.commands.length, 1);
+    assert.equal(evidence.commands[0].id, "command-001");
+    assert.deepEqual(evidence.commands[0].attempts[0].stdout, {
+      path: "step-1.stdout.txt",
+      bytes: Buffer.byteLength(await readFile(join(stateDir, "step-1.stdout.txt"), "utf8")),
+    });
+    await waitForRunProcessExit(stateDir);
+    settled = true;
+  } finally {
+    if (settled) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Async runs publish a declared result file and keep the raw step capture", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-file-"));
+  const stateDir = fixtureRunDir(root, "extract-file");
+  const script = join(root, "codex.mjs");
+  let settled = false;
+  try {
+    await writeFile(
+      script,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const stateDir = process.argv[2];',
+        'console.log("raw harness progress log");',
+        'writeFileSync(join(stateDir, "final.md"), "# Final\\nclean file answer\\n");',
+      ].join("\n"),
+    );
+    startFixtureRun(root, {
+      run_id: "extract-file",
+      template: {
+        result_extract: { format: "text", from: "file", path: "{state_dir}/final.md" },
+        template: `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} {state_dir}`,
+      },
+    }, root);
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 0);
+    const output = result.output as Readonly<import("../lib/runs-outcomes.ts").RunPrimaryTextOutput>;
+    assert.equal(output.text_basis, "actor_response");
+    assert.equal(output.preview, "# Final\nclean file answer\n");
+    assert.equal(await readFile(output.source.path, "utf8"), "# Final\nclean file answer\n");
+    assert.match(
+      await readFile(join(stateDir, "step-1.stdout.txt"), "utf8"),
+      /raw harness progress log/,
+    );
+    await waitForRunProcessExit(stateDir);
+    settled = true;
+  } finally {
+    if (settled) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Async runs keep an explicit identity result_extract bound as the actor response", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-identity-"));
+  const stateDir = fixtureRunDir(root, "extract-identity");
+  let settled = false;
+  try {
+    startFixtureRun(root, {
+      run_id: "extract-identity",
+      template: {
+        result_extract: { from: "stdout", format: "text" },
+        template: `${JSON.stringify(process.execPath)} -e "process.stdout.write('IDENTICAL ANSWER')"`,
+      },
+    }, root);
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 0);
+    const output = result.output as Readonly<import("../lib/runs-outcomes.ts").RunPrimaryTextOutput>;
+    // An explicit extraction is the answer even when its text equals the captured stream.
+    assert.equal(output.text_basis, "actor_response");
+    assert.equal(await readFile(join(stateDir, "stdout.txt"), "utf8"), "IDENTICAL ANSWER");
+    await waitForRunProcessExit(stateDir);
+    settled = true;
+  } finally {
+    if (settled) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Async runs fail closed when a declared result extraction rejects an exit-zero envelope", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-error-"));
+  const stateDir = fixtureRunDir(root, "extract-timeout");
+  let settled = false;
+  try {
+    const envelope = join(root, "agy-timeout.mjs");
+    await writeFile(
+      envelope,
+      'process.stdout.write(JSON.stringify({ status: "TIMEOUT", response: "partial output" }));',
+    );
+    startFixtureRun(root, {
+      run_id: "extract-timeout",
+      template: {
+        result_extract: {
+          from: "stdout",
+          format: "json",
+          ok_values: ["SUCCESS"],
+          status_path: "status",
+          text_path: "response",
+        },
+        template: `${JSON.stringify(process.execPath)} ${JSON.stringify(envelope)}`,
+      },
+    }, root);
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 1);
+    assert.equal(getRunStatus(stateDir).status, "failed");
+    assert.match(
+      await readFile(join(stateDir, "stderr.txt"), "utf8"),
+      /result_extract failed: status "TIMEOUT" is not in ok_values/,
+    );
+    // The rejected envelope stays as the raw captured step output, never as the answer.
+    assert.match(
+      await readFile(join(stateDir, "step-1.stdout.txt"), "utf8"),
+      /"status":"TIMEOUT"/,
+    );
+    assert.equal(existsSync(join(stateDir, "stdout.txt")), false);
+    const evidence = JSON.parse(
+      await readFile(join(stateDir, "steps.json"), "utf8"),
+    );
+    assert.deepEqual(evidence.commands[0].attempts[0].stdout.path, "step-1.stdout.txt");
+    await waitForRunProcessExit(stateDir);
+    settled = true;
+  } finally {
+    if (settled) await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Async review evidence rejects marker prefixes", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-review-marker-"));
   const stateDir = fixtureRunDir(root, "review-marker");

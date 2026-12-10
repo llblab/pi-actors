@@ -302,6 +302,70 @@ test("validate-recipe qa fails exact shipped Recipe diagnostics", async () => {
   }
 });
 
+test("validate-recipe QA rejects unknown Recipe and command-template keys", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-validate-recipe-keys-"));
+  try {
+    await mkdir(join(root, "recipes"));
+    await writeFile(
+      join(root, "recipes", "top.json"),
+      JSON.stringify({ template: "echo ok", working_dir: "/tmp" }),
+    );
+    await writeFile(
+      join(root, "recipes", "nested.json"),
+      JSON.stringify({
+        template: ["echo first", { extract_result: { from: "stdout" }, template: "echo second" }],
+      }),
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [
+        ...nodeArgs,
+        join(root, "recipes"),
+        "--all",
+        "--qa",
+      ]),
+      (error: unknown) => {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        const diagnostics = new Map<string, string>(
+          report.results.map((result: { name: string; qa?: { diagnostics?: string[] } }) => [
+            result.name,
+            (result.qa?.diagnostics ?? []).join("\n"),
+          ]),
+        );
+        assert.match(diagnostics.get("top") ?? "", /recipe: unknown key "working_dir"/);
+        assert.match(
+          diagnostics.get("nested") ?? "",
+          /template\[1\]: unknown key "extract_result"/,
+        );
+        return true;
+      },
+    );
+    // Supported declarative keys stay clean, including result_extract and a when comparison.
+    const clean = join(root, "recipes", "clean.json");
+    await writeFile(
+      clean,
+      JSON.stringify({
+        args: ["profile:string=pi"],
+        result_extract: { from: "file", format: "text", path: "{state_dir}/final.md" },
+        template: [
+          { when: "profile == pi", template: "echo pi" },
+          { when: "profile != pi", template: "echo other" },
+        ],
+      }),
+    );
+    const { stdout } = await execFileAsync(process.execPath, [
+      ...nodeArgs,
+      "--qa",
+      clean,
+    ]);
+    const report = JSON.parse(stdout);
+    assert.equal(report.ok, true);
+    assert.deepEqual(report.results[0].qa.diagnostics, []);
+    assert.deepEqual(report.results[0].qa.warnings, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("validate-recipe QA rejects literal credential env values and accepts null unsets", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-validate-recipe-"));
   try {

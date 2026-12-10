@@ -40,6 +40,7 @@ export interface TemplateRecipeDefinition {
     cwd?: string;
     stdin?: string;
     env?: Record<string, string | null>;
+    result_extract?: CommandTemplates.CommandTemplateResultExtract;
 }
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
     name?: string;

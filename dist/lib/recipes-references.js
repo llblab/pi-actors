@@ -227,6 +227,7 @@ function getRecipeCommandTemplate(raw) {
         "cwd",
         "stdin",
         "env",
+        "result_extract",
     ]) {
         if (raw[key] !== undefined)
             envelope[key] = raw[key];
@@ -259,6 +260,8 @@ function validateRecipeExecutionContext(value) {
         throw new Error("Recipe stdin must be a string.");
     if (node.env !== undefined)
         CommandTemplates.assertValidCommandTemplateEnv(node.env);
+    if (node.result_extract !== undefined)
+        CommandTemplates.assertValidCommandTemplateResultExtract(node.result_extract);
     if (node.template !== undefined)
         validateRecipeExecutionContext(node.template);
     if (node.recover !== undefined)
@@ -850,6 +853,7 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
             cwd: substituted.cwd,
             defaults: substituted.defaults,
             env: substituted.env,
+            result_extract: substituted.result_extract,
             stdin: substituted.stdin,
             template: substituted.template,
             values: substituted.values,
@@ -964,6 +968,11 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
             : {}),
         ...(isRecord(substituted.env)
             ? { env: substituted.env }
+            : {}),
+        ...(isRecord(substituted.result_extract)
+            ? {
+                result_extract: CommandTemplates.assertValidCommandTemplateResultExtract(substituted.result_extract),
+            }
             : {}),
         ...(isRecord(artifactSource)
             ? {

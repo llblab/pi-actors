@@ -178,15 +178,98 @@ function collectTemplateStrings(value, out = []) {
 }
 
 function hasPlatformNote(config) {
-  const text = [
-    config.description,
-    config.platforms,
-    config.platform_notes,
-    config.requirements,
-  ]
-    .filter(Boolean)
-    .join(" ");
-  return /linux|macos|darwin|windows|win32|unix|wsl|cross-platform|portable/i.test(text);
+  return /linux|macos|darwin|windows|win32|unix|wsl|cross-platform|portable/i.test(
+    typeof config.description === "string" ? config.description : "",
+  );
+}
+
+/** Supported Recipe fields; `mailbox` keeps its own dedicated removal diagnostic. */
+const RECIPE_KEYS = new Set([
+  "accept_output",
+  "args",
+  "artifacts",
+  "async",
+  "concurrency",
+  "control",
+  "cwd",
+  "defaults",
+  "delay",
+  "description",
+  "disabled",
+  "env",
+  "failure",
+  "imports",
+  "label",
+  "min_successful",
+  "output",
+  "parallel",
+  "recover",
+  "repeat",
+  "result_extract",
+  "retire_when",
+  "retry",
+  "singleton",
+  "stdin",
+  "template",
+  "timeout",
+  "values",
+  "when",
+]);
+
+const RECIPE_KEYS_WITH_OWN_DIAGNOSTIC = new Set(["mailbox"]);
+
+/** Supported command-template node fields, including import nodes and template-placeholder args. */
+const COMMAND_TEMPLATE_KEYS = new Set([
+  "accept_output",
+  "actorRecipeContext",
+  "args",
+  "concurrency",
+  "cwd",
+  "defaults",
+  "delay",
+  "env",
+  "failure",
+  "label",
+  "min_successful",
+  "name",
+  "output",
+  "parallel",
+  "profile",
+  "recover",
+  "repeat",
+  "result_extract",
+  "retry",
+  "stdin",
+  "template",
+  "timeout",
+  "values",
+  "when",
+]);
+
+/** QA guard: a misspelled declarative field must never silently no-op. */
+function validateKnownRecipeKeys(config) {
+  const diagnostics = [];
+  for (const key of Object.keys(config)) {
+    if (RECIPE_KEYS.has(key) || RECIPE_KEYS_WITH_OWN_DIAGNOSTIC.has(key)) continue;
+    diagnostics.push(`recipe: unknown key ${JSON.stringify(key)}`);
+  }
+  const visit = (value, path) => {
+    if (typeof value === "string") return;
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => visit(item, `${path}[${index}]`));
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    for (const key of Object.keys(value)) {
+      if (!COMMAND_TEMPLATE_KEYS.has(key))
+        diagnostics.push(`${path}: unknown key ${JSON.stringify(key)}`);
+    }
+    visit(value.template, `${path}.template`);
+    visit(value.recover, `${path}.recover`);
+  };
+  visit(config.template, "template");
+  visit(config.recover, "recover");
+  return diagnostics;
 }
 
 function validateArtifactDeclarations(config) {
@@ -270,6 +353,7 @@ function qaDiagnostics(file, config) {
     diagnostics.push("recipe.mailbox was removed; use control actions and Trace events");
   if (config.singleton === true && config.async !== true)
     diagnostics.push("singleton: requires async: true");
+  diagnostics.push(...validateKnownRecipeKeys(config));
   diagnostics.push(...validateArtifactDeclarations(config));
   diagnostics.push(...validatePortablePaths(config));
   diagnostics.push(...validateHelperPaths(file, config));

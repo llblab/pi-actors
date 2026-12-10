@@ -55,6 +55,7 @@ export interface TemplateRecipeDefinition {
   cwd?: string;
   stdin?: string;
   env?: Record<string, string | null>;
+  result_extract?: CommandTemplates.CommandTemplateResultExtract;
 }
 
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
@@ -410,6 +411,7 @@ function getRecipeCommandTemplate(
     "cwd",
     "stdin",
     "env",
+    "result_extract",
   ] as const) {
     if (raw[key] !== undefined) envelope[key] = raw[key];
   }
@@ -442,6 +444,8 @@ function validateRecipeExecutionContext(
     throw new Error("Recipe stdin must be a string.");
   if (node.env !== undefined)
     CommandTemplates.assertValidCommandTemplateEnv(node.env);
+  if (node.result_extract !== undefined)
+    CommandTemplates.assertValidCommandTemplateResultExtract(node.result_extract);
   if (node.template !== undefined)
     validateRecipeExecutionContext(node.template as CommandTemplateValue);
   if (node.recover !== undefined)
@@ -1272,6 +1276,7 @@ export function readResolvedRecipeConfig(
       cwd: substituted.cwd,
       defaults: substituted.defaults,
       env: substituted.env,
+      result_extract: substituted.result_extract,
       stdin: substituted.stdin,
       template: substituted.template,
       values: substituted.values,
@@ -1393,6 +1398,14 @@ export function readResolvedRecipeConfig(
       : {}),
     ...(isRecord(substituted.env)
       ? { env: substituted.env as Record<string, string | null> }
+      : {}),
+    ...(isRecord(substituted.result_extract)
+      ? {
+          result_extract:
+            CommandTemplates.assertValidCommandTemplateResultExtract(
+              substituted.result_extract,
+            ),
+        }
       : {}),
     ...(isRecord(artifactSource)
       ? {

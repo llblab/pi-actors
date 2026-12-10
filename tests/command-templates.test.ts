@@ -14,6 +14,7 @@ import {
 } from "node:test";
 import {
   assertValidCommandTemplateEnv,
+  assertValidCommandTemplateResultExtract,
   buildCommandTemplateInvocation,
   execCommandTemplate,
   expandCommandTemplateConfigs,
@@ -22,6 +23,7 @@ import {
   PROTECTED_DELIVERY_ENV_KEYS,
   resolveCommandTemplateScriptInvocation,
   resolveInheritedDefaultReferences,
+  shouldRunCommandTemplateNode,
   splitCommandTemplate,
   type CommandTemplateExecResult,
 } from "../lib/command-templates.ts";
@@ -631,6 +633,100 @@ test("Command templates report missing required placeholders", () => {
     () => buildCommandTemplateInvocation("tool {missing}", {}, "/work"),
     /Missing command template value: missing/,
   );
+});
+
+test("Command template when guards compare exact values", () => {
+  const values = {
+    empty: "",
+    expected: "pi",
+    profile: "agy-neon-high",
+  };
+  // Equality and inequality across a bare arg, its placeholder, and literal spellings.
+  assert.equal(shouldRunCommandTemplateNode("profile == agy-neon-high", values), true);
+  assert.equal(shouldRunCommandTemplateNode("profile==agy-neon-high", values), true);
+  assert.equal(shouldRunCommandTemplateNode('{profile} == "agy-neon-high"', values), true);
+  assert.equal(shouldRunCommandTemplateNode("profile == 'pi'", values), false);
+  assert.equal(shouldRunCommandTemplateNode("profile != pi", values), true);
+  assert.equal(shouldRunCommandTemplateNode("profile != agy-neon-high", values), false);
+  assert.equal(shouldRunCommandTemplateNode("{profile} != {expected}", values), true);
+  assert.equal(shouldRunCommandTemplateNode("{profile} == {expected}", values), false);
+  // Undeclared names compare as empty text rather than throwing.
+  assert.equal(shouldRunCommandTemplateNode("missing == ''", values), true);
+  assert.equal(shouldRunCommandTemplateNode('{missing} == ""', values), true);
+  assert.equal(shouldRunCommandTemplateNode("missing != \"\"", values), false);
+  assert.equal(shouldRunCommandTemplateNode("{empty} == ''", values), true);
+  // Legacy truthiness is unchanged.
+  assert.equal(shouldRunCommandTemplateNode(undefined, values), true);
+  assert.equal(shouldRunCommandTemplateNode(true, values), true);
+  assert.equal(shouldRunCommandTemplateNode(false, values), false);
+  assert.equal(shouldRunCommandTemplateNode("profile", values), true);
+  assert.equal(shouldRunCommandTemplateNode("!profile", values), false);
+  assert.equal(shouldRunCommandTemplateNode("{profile}", values), true);
+  assert.equal(shouldRunCommandTemplateNode("{empty}", values), false);
+  assert.equal(shouldRunCommandTemplateNode("", values), false);
+  assert.equal(shouldRunCommandTemplateNode("!missing", values), true);
+});
+
+test("Command template result_extract admits only complete explicit shapes", () => {
+  assert.deepEqual(
+    assertValidCommandTemplateResultExtract({ from: "stdout" }),
+    { from: "stdout", format: "text" },
+  );
+  assert.deepEqual(
+    assertValidCommandTemplateResultExtract({
+      error_path: "is_error",
+      format: "json",
+      from: "stdout",
+      ok_values: ["SUCCESS"],
+      status_path: "status",
+      text_path: "response.nested.text",
+    }),
+    {
+      error_path: "is_error",
+      format: "json",
+      from: "stdout",
+      ok_values: ["SUCCESS"],
+      status_path: "status",
+      text_path: "response.nested.text",
+    },
+  );
+  assert.deepEqual(
+    assertValidCommandTemplateResultExtract({
+      format: "text",
+      from: "file",
+      path: "{state_dir}/final.md",
+    }),
+    { format: "text", from: "file", path: "{state_dir}/final.md" },
+  );
+  for (const invalid of [
+    null,
+    undefined,
+    [],
+    "stdout",
+    { from: "stdin" },
+    { from: "file" },
+    { from: "file", path: "" },
+    { from: "stdout", path: "final.md" },
+    { from: "stdout", format: "yaml" },
+    { from: "stdout", format: "json" },
+    { from: "stdout", format: "json", text_path: "" },
+    { from: "stdout", format: "json", text_path: "a..b" },
+    { from: "stdout", format: "json", text_path: "__proto__.text" },
+    { from: "stdout", format: "json", text_path: "constructor" },
+    { from: "stdout", format: "json", text_path: "text", error_path: "a.prototype.b" },
+    { from: "stdout", text_path: "response" },
+    { from: "stdout", ok_values: ["SUCCESS"] },
+    { from: "stdout", format: "text", status_path: "status" },
+    { from: "stdout", format: "json", text_path: "r", status_path: "status" },
+    { from: "stdout", format: "json", text_path: "r", ok_values: ["SUCCESS"] },
+    { from: "stdout", format: "json", text_path: "r", status_path: "s", ok_values: [] },
+    { from: "stdout", format: "json", text_path: "r", status_path: "s", ok_values: [1] },
+    { from: "stdout", format: "json", text_path: "r", ok_values: "SUCCESS" },
+    { from: "stdout", extract_result: true },
+    { from: "stdout", unknown: true },
+  ]) {
+    assert.throws(() => assertValidCommandTemplateResultExtract(invalid));
+  }
 });
 
 });

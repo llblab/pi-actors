@@ -1282,6 +1282,110 @@ test("Recipe top-level cwd, stdin and env merge into the template envelope", asy
   }
 });
 
+test("Recipe when comparisons declare data args without coercing them to booleans", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const file = join(root, "compare.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        template: {
+          defaults: {},
+          template: [
+            { when: "profile == agy-neon-high", template: "echo agy" },
+            { when: "{model} != pi", template: "echo other" },
+            { when: "enabled", template: "echo legacy" },
+          ],
+        },
+      }),
+    );
+    const config = readResolvedRecipeConfig(file);
+    assert.ok(config);
+    const names = Schema.getTemplatePlaceholderNames(
+      config.template as unknown as CommandTemplateConfig,
+    ).sort();
+    assert.deepEqual(names, ["enabled", "model", "profile"]);
+    // A compared bare name is discovered as data; only a bare guard keeps the legacy boolean default.
+    assert.deepEqual(
+      Schema.getRequiredToolArgNames(config.template as unknown as CommandTemplateConfig),
+      new Set(["model", "profile"]),
+    );
+    assert.deepEqual(
+      Schema.getTemplateArgTypes(config.template as unknown as CommandTemplateConfig),
+      { enabled: { kind: "bool" } },
+    );
+    const args = Schema.getToolArgNames(config.template as unknown as CommandTemplateConfig);
+    assert.deepEqual(args.sort(), ["enabled", "model", "profile"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipes preserve and validate declarative result_extract with placeholder discovery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const file = join(root, "extract.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        result_extract: {
+          from: "file",
+          path: "{answer_dir}/final.md",
+          format: "json",
+          text_path: "response",
+          status_path: "status",
+          ok_values: ["SUCCESS"],
+        },
+        template: "echo extract",
+      }),
+    );
+    const config = readResolvedRecipeConfig(file);
+    assert.ok(config);
+    assert.deepEqual(config.result_extract, {
+      format: "json",
+      from: "file",
+      ok_values: ["SUCCESS"],
+      path: "{answer_dir}/final.md",
+      status_path: "status",
+      text_path: "response",
+    });
+    assert.deepEqual(
+      Schema.getTemplatePlaceholderNames(
+        config.template as unknown as CommandTemplateConfig,
+      ).sort(),
+      ["answer_dir"],
+    );
+    const nested = join(root, "nested.json");
+    await writeFile(
+      nested,
+      JSON.stringify({
+        template: {
+          result_extract: { from: "stdout", format: "text" },
+          template: "echo nested",
+        },
+      }),
+    );
+    const nestedConfig = readResolvedRecipeConfig(nested);
+    assert.ok(nestedConfig);
+    const node = nestedConfig.template as Record<string, unknown>;
+    assert.deepEqual(node.result_extract, { format: "text", from: "stdout" });
+    for (const result_extract of [
+      { from: "file" },
+      { from: "stdout", format: "json" },
+      { from: "stdout", extract_result: true },
+    ]) {
+      const invalid = join(root, `invalid-${String(Math.random()).slice(2)}.json`);
+      await writeFile(
+        invalid,
+        JSON.stringify({ result_extract, template: "echo invalid" }),
+      );
+      assert.throws(() => readResolvedRecipeConfig(invalid));
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Recipes refuse protected delivery-lineage env overrides at admission", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
   try {

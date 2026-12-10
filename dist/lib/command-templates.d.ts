@@ -12,6 +12,16 @@ export interface CommandTemplateActorRecipeContext {
     path?: string;
     role?: string;
 }
+/** Declarative extraction of one leaf command's final answer from its stream or a written file. */
+export interface CommandTemplateResultExtract {
+    from: "stdout" | "file";
+    path?: string;
+    format?: "text" | "json";
+    text_path?: string;
+    status_path?: string;
+    ok_values?: string[];
+    error_path?: string;
+}
 export interface CommandTemplateObjectConfig {
     actorRecipeContext?: CommandTemplateActorRecipeContext;
     label?: string;
@@ -33,6 +43,7 @@ export interface CommandTemplateObjectConfig {
     cwd?: string;
     stdin?: string;
     env?: Record<string, string | null>;
+    result_extract?: CommandTemplateResultExtract;
 }
 export type CommandTemplateValue = string | CommandTemplateConfig[] | CommandTemplateObjectConfig;
 export type CommandTemplateConfig = string | CommandTemplateObjectConfig;
@@ -91,6 +102,13 @@ export declare const PROTECTED_DELIVERY_ENV_KEYS: ReadonlySet<string>;
  * lineage keys, and values that are neither `string` nor `null`.
  */
 export declare function assertValidCommandTemplateEnv(env: unknown): Record<string, string | null>;
+/** Own-property dot-path lookup over recorded data; absent paths stay `undefined` and never throw. */
+export declare function readCommandTemplateResultPath(source: unknown, dotPath: string): unknown;
+/**
+ * Pure validator for declarative result extraction: an explicit source, one text format,
+ * and an explicit status contract so an exit-0 error envelope still fails the Run closed.
+ */
+export declare function assertValidCommandTemplateResultExtract(value: unknown): CommandTemplateResultExtract;
 export declare function normalizeCommandTemplateConfig(config: CommandTemplateConfig): CommandTemplateObjectConfig;
 export declare function resolveInheritedDefaultReferences(ownDefaults: Record<string, unknown> | undefined, inheritedDefaults: Record<string, unknown> | undefined, runtimeValues?: Record<string, unknown>): Record<string, unknown> | undefined;
 export declare function resolveCommandTemplateRepeat(value: number | string | undefined, values?: Record<string, unknown>): number | undefined;

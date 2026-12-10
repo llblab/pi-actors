@@ -54,6 +54,110 @@ export function assertValidCommandTemplateEnv(env) {
     }
     return result;
 }
+const COMMAND_TEMPLATE_RESULT_EXTRACT_KEYS = new Set([
+    "from",
+    "path",
+    "format",
+    "text_path",
+    "status_path",
+    "ok_values",
+    "error_path",
+]);
+/** Dot-path segments that would reach a prototype object rather than recorded data. */
+const UNSAFE_RESULT_PATH_SEGMENTS = new Set([
+    "__proto__",
+    "prototype",
+    "constructor",
+]);
+/** One dot-path grammar for both admission and lookup: no empty or prototype-mutating segments. */
+function parseCommandTemplateResultPath(value) {
+    const segments = value.split(".");
+    return segments.every((segment) => segment.length > 0 && !UNSAFE_RESULT_PATH_SEGMENTS.has(segment))
+        ? segments
+        : undefined;
+}
+/** Own-property dot-path lookup over recorded data; absent paths stay `undefined` and never throw. */
+export function readCommandTemplateResultPath(source, dotPath) {
+    let current = source;
+    for (const segment of parseCommandTemplateResultPath(dotPath) ?? []) {
+        if (!current ||
+            typeof current !== "object" ||
+            !Object.hasOwn(current, segment))
+            return undefined;
+        current = current[segment];
+    }
+    return current;
+}
+function assertResultExtractDotPath(field, value) {
+    if (typeof value !== "string" || !value.trim())
+        throw new Error(`Command template result_extract.${field} must be a non-empty dot path.`);
+    if (!parseCommandTemplateResultPath(value))
+        throw new Error(`Command template result_extract.${field} must use non-empty data path segments.`);
+    return value;
+}
+/**
+ * Pure validator for declarative result extraction: an explicit source, one text format,
+ * and an explicit status contract so an exit-0 error envelope still fails the Run closed.
+ */
+export function assertValidCommandTemplateResultExtract(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        throw new Error("Command template result_extract must be a plain object.");
+    const node = value;
+    for (const key of Object.keys(node)) {
+        if (!COMMAND_TEMPLATE_RESULT_EXTRACT_KEYS.has(key))
+            throw new Error(`Unknown command template result_extract key: ${JSON.stringify(key)}`);
+    }
+    if (node.from !== "stdout" && node.from !== "file")
+        throw new Error('Command template result_extract.from must be "stdout" or "file".');
+    const from = node.from;
+    if (from === "file") {
+        if (typeof node.path !== "string" || !node.path.trim())
+            throw new Error('Command template result_extract.path is required for from: "file".');
+    }
+    else if (node.path !== undefined) {
+        throw new Error('Command template result_extract.path is only valid for from: "file".');
+    }
+    const format = node.format ?? "text";
+    if (format !== "text" && format !== "json")
+        throw new Error('Command template result_extract.format must be "text" or "json".');
+    if (format !== "json") {
+        for (const field of ["text_path", "status_path", "ok_values", "error_path"])
+            if (node[field] !== undefined)
+                throw new Error(`Command template result_extract.${field} requires format: "json".`);
+        return { from, ...(from === "file" ? { path: node.path } : {}), format };
+    }
+    const textPath = assertResultExtractDotPath("text_path", node.text_path);
+    if (node.status_path !== undefined)
+        assertResultExtractDotPath("status_path", node.status_path);
+    if (node.ok_values !== undefined) {
+        if (node.status_path === undefined)
+            throw new Error("Command template result_extract.ok_values requires status_path.");
+        if (!Array.isArray(node.ok_values) ||
+            node.ok_values.length === 0 ||
+            !node.ok_values.every((item) => typeof item === "string"))
+            throw new Error("Command template result_extract.ok_values must be a non-empty array of strings.");
+    }
+    else if (node.status_path !== undefined) {
+        throw new Error("Command template result_extract.status_path requires ok_values.");
+    }
+    if (node.error_path !== undefined)
+        assertResultExtractDotPath("error_path", node.error_path);
+    return {
+        from,
+        ...(from === "file" ? { path: node.path } : {}),
+        format,
+        text_path: textPath,
+        ...(node.status_path !== undefined
+            ? { status_path: node.status_path }
+            : {}),
+        ...(node.ok_values !== undefined
+            ? { ok_values: [...node.ok_values] }
+            : {}),
+        ...(node.error_path !== undefined
+            ? { error_path: node.error_path }
+            : {}),
+    };
+}
 const COMMAND_TEMPLATE_RISK_LABEL_ORDER = [
     "risk.shell",
     "risk.eval",
@@ -591,6 +695,27 @@ function resolveCommandTemplateCondition(condition, values) {
         : undefined;
     return negated ? isFalsyCommandTemplateValue(value) : value;
 }
+const COMMAND_TEMPLATE_COMPARISON = /^(.*?)\s*(==|!=)\s*(.*)$/;
+function resolveCommandTemplateQuotedLiteral(token) {
+    const quoted = token.match(/^(?:"([^"]*)"|'([^']*)')$/);
+    return quoted ? (quoted[1] ?? quoted[2] ?? "") : undefined;
+}
+/**
+ * One compared operand: a quoted literal, `{placeholder}`, or the bare token itself. A bare left
+ * operand names a declared argument; a bare right operand is the literal text it is compared with.
+ */
+function resolveCommandTemplateComparisonOperand(raw, values, bareIsArg) {
+    const token = raw.trim();
+    const literal = resolveCommandTemplateQuotedLiteral(token);
+    if (literal !== undefined)
+        return literal;
+    const placeholder = /^\{([^{}]+)\}$/.exec(token);
+    if (placeholder)
+        return (resolveCommandTemplateValue(placeholder[1], values, "command template when") ?? "");
+    if (bareIsArg && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(token))
+        return String(values[token] ?? "");
+    return token;
+}
 export function shouldRunCommandTemplateNode(value, values) {
     if (value === undefined)
         return true;
@@ -599,6 +724,12 @@ export function shouldRunCommandTemplateNode(value, values) {
     const trimmed = value.trim();
     if (!trimmed)
         return false;
+    const comparison = COMMAND_TEMPLATE_COMPARISON.exec(trimmed);
+    if (comparison) {
+        const equal = resolveCommandTemplateComparisonOperand(comparison[1], values, true) ===
+            resolveCommandTemplateComparisonOperand(comparison[3], values, false);
+        return comparison[2] === "==" ? equal : !equal;
+    }
     const exact = /^\{([^{}]+)\}$/.exec(trimmed);
     const resolved = exact
         ? resolveCommandTemplateValue(exact[1], values, "command template when")

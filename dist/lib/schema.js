@@ -266,9 +266,12 @@ function collectTemplatePlaceholderDeclarations(source, declarations) {
 }
 function collectWhenDeclarations(source, declarations) {
     collectTemplatePlaceholderDeclarations(source, declarations);
-    const bareCondition = source.match(/^!?([A-Za-z_][A-Za-z0-9_-]*)$/);
+    // `lhs == rhs` / `lhs != rhs`: a compared bare name is data, never a boolean guard.
+    const comparison = /^(.*?)\s*(?:==|!=)\s*(.*)$/.exec(source.trim());
+    const condition = comparison ? comparison[1].trim() : source;
+    const bareCondition = condition.match(comparison ? /^([A-Za-z_][A-Za-z0-9_-]*)$/ : /^!?([A-Za-z_][A-Za-z0-9_-]*)$/);
     if (bareCondition)
-        declarations.push(parseToolArgToken(`${bareCondition[1]}:bool=false`));
+        declarations.push(parseToolArgToken(comparison ? bareCondition[1] : `${bareCondition[1]}:bool=false`));
 }
 function collectCommandTemplateConfigDeclarations(config, declarations) {
     if (typeof config === "string") {
@@ -304,6 +307,8 @@ function collectCommandTemplateConfigDeclarations(config, declarations) {
     }
     if (typeof config.when === "string")
         collectWhenDeclarations(config.when, declarations);
+    if (typeof config.result_extract?.path === "string")
+        collectTemplatePlaceholderDeclarations(config.result_extract.path, declarations);
 }
 function getTemplatePlaceholderDeclarations(config) {
     const declarations = [];

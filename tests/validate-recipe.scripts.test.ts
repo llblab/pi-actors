@@ -301,3 +301,70 @@ test("validate-recipe qa fails exact shipped Recipe diagnostics", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("validate-recipe QA rejects literal credential env values and accepts null unsets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-validate-recipe-"));
+  try {
+    const secretFile = join(root, "secret-env.json");
+    await writeFile(
+      secretFile,
+      JSON.stringify({
+        env: { MY_API_KEY: "sk-literal-secret" },
+        template: "echo ok",
+      }),
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [...nodeArgs, "--qa", secretFile]),
+      (error: unknown) => {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        assert.equal(report.ok, false);
+        assert.equal(report.failed, 1);
+        assert.match(
+          report.results[0].qa.diagnostics.join("\n"),
+          /env\.MY_API_KEY/,
+        );
+        return true;
+      },
+    );
+
+    const nestedFile = join(root, "nested-secret-env.json");
+    await writeFile(
+      nestedFile,
+      JSON.stringify({
+        template: [{ env: { PASSWORD: "literal-value" }, template: "echo x" }],
+      }),
+    );
+    await assert.rejects(
+      execFileAsync(process.execPath, [...nodeArgs, "--qa", nestedFile]),
+      (error: unknown) => {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        assert.equal(report.ok, false);
+        assert.match(
+          report.results[0].qa.diagnostics.join("\n"),
+          /env\.PASSWORD/,
+        );
+        return true;
+      },
+    );
+
+    const cleanFile = join(root, "clean-env.json");
+    await writeFile(
+      cleanFile,
+      JSON.stringify({
+        env: { OPENAI_API_KEY: null, MY_TOKEN: "{token_value}", CI: "1" },
+        template: "echo ok",
+      }),
+    );
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [...nodeArgs, "--qa", cleanFile],
+    );
+    const clean = JSON.parse(stdout);
+    assert.equal(clean.ok, true);
+    assert.equal(clean.failed, 0);
+    assert.deepEqual(clean.results[0].qa.diagnostics, []);
+    assert.deepEqual(clean.results[0].qa.warnings, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

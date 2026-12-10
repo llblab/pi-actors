@@ -19,6 +19,7 @@ export interface ToolExecOptions {
     retry?: number;
     captureDir?: string;
     captureLimitBytes?: number;
+    env?: Record<string, string | null>;
 }
 export interface ToolExecResult {
     stdout: string;

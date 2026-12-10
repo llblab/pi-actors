@@ -21,6 +21,7 @@ Living index of all documentation in the `/docs` directory.
 
 - [run-supervision.md](./run-supervision.md) — Future supervision design and historical evidence; also owns the current same-session file-investigation contract
 - [composition-transport.md](./composition-transport.md) — Recorded design intake: portable JSONL Recipe bundles and optional host CodeMode orchestration, with launch/outcome separation; bundle grammar and asset scope remain unadopted and outside the current UX/AX release
+- [external-harness-actors.md](./external-harness-actors.md) — Proposed architecture and `2.1.0` backlog intake: unified `subagent` top-level Recipe tool/configurator (`~/.pi/agent/recipes/subagent.json`) owned by `swarm`, harness-agnostic Recipe primitives (`cwd`, `stdin`, `env`, `when ==/!=`, `result_extract`, `profile`, `disabled`), and Antigravity (`agy`) practical case study
 
 ## Historical evidence
 

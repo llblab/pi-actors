@@ -52,6 +52,9 @@ export interface TemplateRecipeDefinition {
   recover?: CommandTemplateValue;
   repeat?: number;
   values?: Record<string, unknown>;
+  cwd?: string;
+  stdin?: string;
+  env?: Record<string, string | null>;
 }
 
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
@@ -404,6 +407,9 @@ function getRecipeCommandTemplate(
     "failure",
     "recover",
     "repeat",
+    "cwd",
+    "stdin",
+    "env",
   ] as const) {
     if (raw[key] !== undefined) envelope[key] = raw[key];
   }
@@ -416,6 +422,30 @@ function getRecipeCommandTemplate(
     });
   }
   return normalizeRecipeTemplate({ ...envelope, template });
+}
+
+/** Fail closed on invalid declarative execution context anywhere in the resolved Recipe tree. */
+function validateRecipeExecutionContext(
+  value: CommandTemplateValue,
+): void {
+  if (typeof value === "string") return;
+  if (Array.isArray(value)) {
+    for (const item of value)
+      validateRecipeExecutionContext(item as CommandTemplateValue);
+    return;
+  }
+  if (!isRecord(value)) return;
+  const node = value as Record<string, unknown>;
+  if (node.cwd !== undefined && typeof node.cwd !== "string")
+    throw new Error("Recipe cwd must be a string.");
+  if (node.stdin !== undefined && typeof node.stdin !== "string")
+    throw new Error("Recipe stdin must be a string.");
+  if (node.env !== undefined)
+    CommandTemplates.assertValidCommandTemplateEnv(node.env);
+  if (node.template !== undefined)
+    validateRecipeExecutionContext(node.template as CommandTemplateValue);
+  if (node.recover !== undefined)
+    validateRecipeExecutionContext(node.recover as CommandTemplateValue);
 }
 
 function parseMarkdownScalar(value: string): unknown {
@@ -818,7 +848,7 @@ function assertRecipeDefaultsDeclared(
 function assertRecipeArgumentContract(
   config: Pick<
     TemplateRecipeDefinition,
-    "args" | "defaults" | "values" | "template"
+    "args" | "defaults" | "values" | "template" | "cwd" | "stdin" | "env"
   >,
   label = "Recipe default",
 ): void {
@@ -827,7 +857,9 @@ function assertRecipeArgumentContract(
   if (spec.error) throw new Error(spec.error);
   Schema.assertCompatibleToolArgTypes(
     spec.argTypes,
-    Schema.getTemplateArgTypes({ template: config.template }),
+    Schema.getTemplateArgTypes(
+      config as unknown as CommandTemplates.CommandTemplateConfig,
+    ),
   );
   const staticValues = Object.fromEntries(
     Object.entries({ ...config.defaults, ...config.values }).filter(
@@ -1229,6 +1261,7 @@ export function readResolvedRecipeConfig(
           : {},
       )
     : expandRecipeDelegations(expandedImportsTemplate, path, stack, options);
+  validateRecipeExecutionContext(expandedTemplate);
   const recipeName = getRecipeIdFromPath(path);
   const recipeDir = dirname(path);
   const skillDir = findOwningSkillDir(path);
@@ -1236,7 +1269,10 @@ export function readResolvedRecipeConfig(
     !skillDir &&
     JSON.stringify({
       artifacts: substituted.artifacts,
+      cwd: substituted.cwd,
       defaults: substituted.defaults,
+      env: substituted.env,
+      stdin: substituted.stdin,
       template: substituted.template,
       values: substituted.values,
     }).includes("{skill_dir}")
@@ -1348,6 +1384,15 @@ export function readResolvedRecipeConfig(
       : {}),
     ...(typeof substituted.output === "string"
       ? { output: substituted.output }
+      : {}),
+    ...(typeof substituted.cwd === "string"
+      ? { cwd: substituted.cwd }
+      : {}),
+    ...(typeof substituted.stdin === "string"
+      ? { stdin: substituted.stdin }
+      : {}),
+    ...(isRecord(substituted.env)
+      ? { env: substituted.env as Record<string, string | null> }
       : {}),
     ...(isRecord(artifactSource)
       ? {

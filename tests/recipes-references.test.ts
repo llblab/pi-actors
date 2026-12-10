@@ -11,6 +11,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { listSkillRecipes } from "./fixtures/skill-recipes.ts";
+import type { CommandTemplateConfig } from "../lib/command-templates.ts";
+import * as Schema from "../lib/schema.ts";
 import {
   buildRecipeContextRecords,
   createActiveSkillRecipeContext,
@@ -1203,6 +1205,199 @@ test("Template recipe imports reject cycles", async () => {
       JSON.stringify({ imports: { a: "a.json" }, template: "echo b" }),
     );
     assert.throws(() => readResolvedRecipeConfig(a), /Cyclic recipe import/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipes preserve declarative cwd, stdin and env with placeholder discovery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const file = join(root, "context.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        template: {
+          cwd: "{workdir:path}",
+          stdin: "{text}",
+          env: { CI: "1", OPENAI_API_KEY: null, MARKER: "{marker:int}" },
+          template: "echo ready",
+        },
+      }),
+    );
+    const config = readResolvedRecipeConfig(file);
+    assert.ok(config);
+    const node = config.template as Record<string, unknown>;
+    assert.equal(node.cwd, "{workdir:path}");
+    assert.equal(node.stdin, "{text}");
+    assert.deepEqual(node.env, {
+      CI: "1",
+      OPENAI_API_KEY: null,
+      MARKER: "{marker:int}",
+    });
+    assert.deepEqual(
+      Schema.getTemplatePlaceholderNames(
+        config.template as unknown as CommandTemplateConfig,
+      ).sort(),
+      ["marker", "text", "workdir"],
+    );
+    assert.deepEqual(
+      Schema.getTemplateArgTypes(
+        config.template as unknown as CommandTemplateConfig,
+      ),
+      {
+        workdir: { kind: "path" },
+        marker: { kind: "int" },
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipe top-level cwd, stdin and env merge into the template envelope", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const file = join(root, "envelope.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        cwd: "{base}",
+        stdin: "{text}",
+        env: { CI: "1", OPENAI_API_KEY: null },
+        template: "echo {base}",
+      }),
+    );
+    const config = readResolvedRecipeConfig(file);
+    assert.ok(config);
+    assert.equal(config.cwd, "{base}");
+    assert.equal(config.stdin, "{text}");
+    assert.deepEqual(config.env, { CI: "1", OPENAI_API_KEY: null });
+    const node = config.template as Record<string, unknown>;
+    assert.equal(node.cwd, "{base}");
+    assert.equal(node.stdin, "{text}");
+    assert.deepEqual(node.env, { CI: "1", OPENAI_API_KEY: null });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipes refuse protected delivery-lineage env overrides at admission", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    let index = 0;
+    for (const key of [
+      "PI_ACTORS_DELIVERY_OWNER_ID",
+      "PI_ACTORS_DELIVERY_PARENT_RUN",
+      "PI_ACTORS_DELIVERY_PARENT_INSTANCE",
+      "PI_ACTORS_DELIVERY_PARENT_STATE_DIR",
+    ]) {
+      for (const value of ["spoof", null]) {
+        const file = join(root, `protected-${(index += 1)}.json`);
+        await writeFile(
+          file,
+          JSON.stringify({ env: { [key]: value }, template: "echo ok" }),
+        );
+        assert.throws(
+          () => readResolvedRecipeConfig(file),
+          /kernel delivery lineage/,
+        );
+      }
+    }
+    const nested = join(root, "nested.json");
+    await writeFile(
+      nested,
+      JSON.stringify({
+        template: [
+          { env: { PI_ACTORS_DELIVERY_PARENT_RUN: "spoof" }, template: "echo x" },
+        ],
+      }),
+    );
+    assert.throws(() => readResolvedRecipeConfig(nested), /kernel delivery lineage/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipes reject invalid declarative execution context", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const cases: Array<[string, unknown, RegExp]> = [
+      ["cwd-number.json", { cwd: 5, template: "echo ok" }, /Recipe cwd must be a string/],
+      ["stdin-array.json", { stdin: [], template: "echo ok" }, /Recipe stdin must be a string/],
+      ["env-string.json", { env: "PATH=x", template: "echo ok" }, /plain object/],
+      ["env-value.json", { env: { A: 5 }, template: "echo ok" }, /string or null/],
+      ["env-name.json", { env: { "A=B": "x" }, template: "echo ok" }, /variable name/],
+      [
+        "env-node.json",
+        { template: { env: { X: true }, template: "echo ok" } },
+        /string or null/,
+      ],
+    ];
+    for (const [name, recipe, pattern] of cases) {
+      const file = join(root, name);
+      await writeFile(file, JSON.stringify(recipe));
+      assert.throws(() => readResolvedRecipeConfig(file), pattern, name);
+    }
+    const skillDir = join(root, "cwd-skill-dir.json");
+    await writeFile(
+      skillDir,
+      JSON.stringify({ cwd: "{skill_dir}/work", template: "echo ok" }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(skillDir),
+      /skill_dir} outside an owning Skill directory/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Recipe imports and direct delegation preserve declarative execution context", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipes-"));
+  try {
+    const child = join(root, "child.json");
+    await writeFile(
+      child,
+      JSON.stringify({
+        env: { CI: "1" },
+        cwd: "work",
+        stdin: "{text}",
+        template: "echo child",
+      }),
+    );
+    const parent = join(root, "parent.json");
+    await writeFile(
+      parent,
+      JSON.stringify({
+        imports: { child: { from: "child.json" } },
+        template: [{ name: "child" }],
+      }),
+    );
+    const parentConfig = readResolvedRecipeConfig(parent);
+    assert.ok(parentConfig);
+    const importedNode = (parentConfig.template as unknown[])[0] as Record<
+      string,
+      unknown
+    >;
+    assert.equal(importedNode.cwd, "work");
+    assert.equal(importedNode.stdin, "{text}");
+    assert.deepEqual(importedNode.env, { CI: "1" });
+
+    const delegate = join(root, "delegate.json");
+    await writeFile(
+      delegate,
+      JSON.stringify({
+        env: { CI: "1", OPENAI_API_KEY: null },
+        template: "echo delegated",
+      }),
+    );
+    const wrapper = join(root, "wrapper.json");
+    await writeFile(wrapper, JSON.stringify({ template: "delegate.json" }));
+    const wrapperConfig = readResolvedRecipeConfig(wrapper);
+    assert.ok(wrapperConfig);
+    const delegatedNode = wrapperConfig.template as Record<string, unknown>;
+    assert.deepEqual(delegatedNode.env, { CI: "1", OPENAI_API_KEY: null });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

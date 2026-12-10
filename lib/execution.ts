@@ -4,7 +4,10 @@
  * Owns command-template invocation execution and pi tool-result payload formatting
  */
 
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, resolve as resolvePath, win32 } from "node:path";
 
 import * as CommandTemplates from "./command-templates.ts";
 import type { RegisteredTool } from "./config.ts";
@@ -29,6 +32,7 @@ export interface ToolExecOptions {
   retry?: number;
   captureDir?: string;
   captureLimitBytes?: number;
+  env?: Record<string, string | null>;
 }
 
 export interface ToolExecResult {
@@ -564,6 +568,7 @@ async function executeRetriableTemplateConfig(
   cwd: string,
   signal: AbortSignal | undefined,
   stdin: string | undefined,
+  env: Record<string, string | null> | undefined,
   isRoot: boolean,
   actorRecipeContext: CommandTemplates.CommandTemplateActorRecipeContext | undefined,
 ): Promise<TemplateExecution> {
@@ -592,6 +597,7 @@ async function executeRetriableTemplateConfig(
       cwd,
       signal,
       stdin,
+      env,
       isRoot,
       actorRecipeContext,
     );
@@ -611,6 +617,7 @@ async function executeRetriableTemplateConfig(
       cwd,
       signal,
       executed.result.stdout,
+      env,
       false,
       actorRecipeContext,
     );
@@ -628,6 +635,28 @@ async function executeRetriableTemplateConfig(
   return aggregate;
 }
 
+/** Resolve one node's declarative cwd against its base; fail closed unless it is an existing directory. */
+function resolveTemplateWorkingDirectory(value: string, base: string): string {
+  const trimmed = value.trim();
+  let resolved: string;
+  if (trimmed === "~") resolved = homedir();
+  else if (trimmed.startsWith("~/"))
+    resolved = resolvePath(homedir(), trimmed.slice(2));
+  else if (isAbsolute(trimmed) || win32.isAbsolute(trimmed))
+    resolved = resolvePath(trimmed);
+  else resolved = resolvePath(base, trimmed);
+  let stat: ReturnType<typeof statSync>;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    throw new Error(`Command template cwd is not an existing directory: ${resolved}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`Command template cwd is not an existing directory: ${resolved}`);
+  }
+  return resolved;
+}
+
 async function executeTemplateConfig(
   config: CommandTemplates.CommandTemplateConfig,
   inherited: Pick<
@@ -639,6 +668,7 @@ async function executeTemplateConfig(
   cwd: string,
   signal: AbortSignal | undefined,
   stdin: string | undefined,
+  env: Record<string, string | null> | undefined,
   isRoot: boolean,
   inheritedActorRecipeContext: CommandTemplates.CommandTemplateActorRecipeContext | undefined,
 ): Promise<TemplateExecution> {
@@ -675,6 +705,48 @@ async function executeTemplateConfig(
     };
   }
   getFailureScope(normalized);
+  const expansionValues = {
+    ...CommandTemplates.getCommandTemplateDefaults({
+      ...normalized,
+      ...context,
+    }),
+    ...params,
+  };
+  const effectiveCwd =
+    typeof normalized.cwd === "string" && normalized.cwd.trim()
+      ? resolveTemplateWorkingDirectory(
+          CommandTemplates.substituteCommandTemplateToken(
+            normalized.cwd,
+            expansionValues,
+            "command template cwd",
+          ),
+          cwd,
+        )
+      : cwd;
+  const effectiveStdin =
+    normalized.stdin === undefined
+      ? stdin
+      : CommandTemplates.substituteCommandTemplateToken(
+          normalized.stdin,
+          expansionValues,
+          "command template stdin",
+        );
+  let effectiveEnv = env;
+  if (normalized.env !== undefined) {
+    const nodeEnv = CommandTemplates.assertValidCommandTemplateEnv(normalized.env);
+    const expanded: Record<string, string | null> = { ...(env ?? {}) };
+    for (const [key, value] of Object.entries(nodeEnv)) {
+      expanded[key] =
+        value === null
+          ? null
+          : CommandTemplates.substituteCommandTemplateToken(
+              value,
+              expansionValues,
+              "command template env",
+            );
+    }
+    effectiveEnv = expanded;
+  }
   if (normalized.repeat !== undefined) {
     const repeat = CommandTemplates.resolveCommandTemplateRepeat(
       normalized.repeat,
@@ -709,9 +781,10 @@ async function executeTemplateConfig(
       context,
       params,
       exec,
-      cwd,
+      effectiveCwd,
       signal,
-      stdin,
+      effectiveStdin,
+      effectiveEnv,
       isRoot,
       actorRecipeContext,
     );
@@ -728,6 +801,7 @@ async function executeTemplateConfig(
       cwd,
       signal,
       stdin,
+      env,
       isRoot,
       actorRecipeContext,
     );
@@ -742,9 +816,10 @@ async function executeTemplateConfig(
       context,
       params,
       exec,
-      cwd,
+      effectiveCwd,
       signal,
-      stdin,
+      effectiveStdin,
+      effectiveEnv,
       false,
       actorRecipeContext,
     );
@@ -769,9 +844,10 @@ async function executeTemplateConfig(
     const rawResult = await exec(invocation.command, invocation.args, {
       ...(actorRecipeContext ? { actorRecipeContext } : {}),
       ...(Object.keys(evidenceContext).length > 0 ? { evidenceContext } : {}),
-      cwd,
+      cwd: effectiveCwd,
       signal,
-      stdin,
+      stdin: effectiveStdin,
+      env: effectiveEnv,
       ...(resolveNumericControlField(
         normalized.timeout,
         controlValues,
@@ -821,9 +897,10 @@ async function executeTemplateConfig(
         context,
         params,
         exec,
-        cwd,
+        effectiveCwd,
         signal,
-        stdin,
+        effectiveStdin,
+        effectiveEnv,
         false,
         actorRecipeContext,
       ),
@@ -972,7 +1049,7 @@ async function executeTemplateConfig(
   const commands: string[] = [];
   const failures: Array<{ code: number; command: string; killed: boolean }> =
     [];
-  let nextStdin = stdin;
+  let nextStdin = effectiveStdin;
   let result: ToolExecResult | undefined;
   for (const [stepIndex, step] of steps.entries()) {
     const executed = await executeTemplateConfig(
@@ -980,9 +1057,10 @@ async function executeTemplateConfig(
       context,
       params,
       exec,
-      cwd,
+      effectiveCwd,
       signal,
       nextStdin,
+      effectiveEnv,
       false,
       actorRecipeContext,
     );
@@ -1059,6 +1137,7 @@ async function executeTemplateSteps(
     exec,
     cwd,
     signal,
+    undefined,
     undefined,
     true,
     undefined,

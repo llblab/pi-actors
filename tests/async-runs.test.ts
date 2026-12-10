@@ -35,6 +35,10 @@ import {
 import test, { type TestContext } from "node:test";
 import { parseDocument } from "yaml";
 import { readObservedTrace, readTraceTail } from "./fixtures/trace-tail.ts";
+import {
+  capturedSecretMask,
+  createRunRecipeEvidenceRedactor,
+} from "../lib/recipe-projection.ts";
 import { fixtureRunDir, startFixtureRun } from "./fixtures/flat-launch.ts";
 import {
   describe,
@@ -2830,6 +2834,104 @@ test("Real ordinary Runs publish their own output files once and never retry a f
       if (pid && !settled) throw Error("Captured fixture runner exit remains unproven; retaining state");
       await rm(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("Run recipe projection preserves env null unsets and redacts secret literals", () => {
+  const meta = {
+    template: {
+      env: { CI: "1", OPENAI_API_KEY: "sk-projection-secret", OTHER_KEY: null },
+      template: "echo ok",
+    },
+  };
+  const projected = createRunRecipeEvidenceRedactor(meta)({
+    env: {
+      CI: "1",
+      OPENAI_API_KEY: "sk-projection-secret",
+      OTHER_KEY: null,
+      ANTHROPIC_API_KEY: null,
+    },
+  }) as Record<string, unknown>;
+  const env = projected.env as Record<string, unknown>;
+  assert.equal(env.CI, "1");
+  assert.equal(env.OPENAI_API_KEY, "[REDACTED]");
+  assert.equal(env.OTHER_KEY, null);
+  assert.equal(env.ANTHROPIC_API_KEY, null);
+  const mask = capturedSecretMask(meta);
+  assert.equal(
+    mask("token=sk-projection-secret"),
+    "token=[REDACTED]",
+  );
+});
+
+test("Async runs apply declarative cwd, large stdin and env with lineage intact", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-context-"));
+  const workRoot = await mkdtemp(join(tmpdir(), "pi-actors-runs-context-work-"));
+  const stateDir = fixtureRunDir(root, "exec-context");
+  const previousKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "ambient-paid-key";
+  try {
+    const line = "\u{1F30D} stdin payload line for declarative transport";
+    const prompt = `${line}\r\n`.repeat(3000);
+    assert.ok(Buffer.byteLength(prompt) > 128 * 1024);
+    // The helper lives in a file: command templates expand {...} placeholders, so a
+    // brace-bearing inline "-e" script would be parsed as template content.
+    const helper = join(root, "read-context.mjs");
+    await writeFile(
+      helper,
+      [
+        "const chunks = [];",
+        "process.stdin.on('data', (chunk) => chunks.push(chunk));",
+        "process.stdin.on('end', () => {",
+        "  const buf = Buffer.concat(chunks);",
+        "  let crlf = 0;",
+        "  for (let i = 0; i + 1 < buf.length; i += 1)",
+        "    if (buf[i] === 13 && buf[i + 1] === 10) crlf += 1;",
+        "  process.stdout.write(JSON.stringify({",
+        "    cwd: process.cwd(),",
+        "    marker: process.env.PI_ACTORS_TEST_MARKER,",
+        "    openai: typeof process.env.OPENAI_API_KEY,",
+        "    lineage: process.env.PI_ACTORS_DELIVERY_OWNER_ID,",
+        "    bytes: buf.length,",
+        "    crlf,",
+        "  }));",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    const meta = startFixtureRun(
+      root,
+      {
+        run_id: "exec-context",
+        template: {
+          cwd: workRoot,
+          stdin: "{prompt}",
+          env: {
+            PI_ACTORS_TEST_MARKER: "context-ok",
+            OPENAI_API_KEY: null,
+          },
+          template: `${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}`,
+        },
+        values: { prompt },
+      },
+      process.cwd(),
+    );
+    const result = await waitForResult(stateDir);
+    assert.equal(result.code, 0);
+    const observed = JSON.parse(
+      await readFile(join(stateDir, "stdout.txt"), "utf8"),
+    );
+    assert.equal(observed.cwd, workRoot);
+    assert.equal(observed.marker, "context-ok");
+    assert.equal(observed.openai, "undefined");
+    assert.equal(observed.lineage, meta.delivery_owner_id);
+    assert.equal(observed.bytes, Buffer.byteLength(prompt));
+    assert.equal(observed.crlf, 3000);
+  } finally {
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+    await rm(root, { recursive: true, force: true });
+    await rm(workRoot, { recursive: true, force: true });
   }
 });
 

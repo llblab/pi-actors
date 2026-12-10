@@ -13,11 +13,13 @@ import {
   describe,
 } from "node:test";
 import {
+  assertValidCommandTemplateEnv,
   buildCommandTemplateInvocation,
   execCommandTemplate,
   expandCommandTemplateConfigs,
   getCommandTemplateRiskLabels,
   getCommandTemplateWarnings,
+  PROTECTED_DELIVERY_ENV_KEYS,
   resolveCommandTemplateScriptInvocation,
   resolveInheritedDefaultReferences,
   splitCommandTemplate,
@@ -870,6 +872,119 @@ test("Normal retries admit each attempt and spawn errors fabricate no native exi
   assert.equal(failed.code, 1);
   assert.equal(unknownBirth, true);
   assert.equal(unknownExit, true);
+});
+
+
+test("Command template env validation fails closed on malformed overlays", () => {
+  assert.deepEqual(assertValidCommandTemplateEnv({}), {});
+  assert.deepEqual(assertValidCommandTemplateEnv({ A: "x", B: null }), { A: "x", B: null });
+  assert.throws(() => assertValidCommandTemplateEnv("PATH=/x"), /plain object/);
+  assert.throws(() => assertValidCommandTemplateEnv(["A=b"]), /plain object/);
+  assert.throws(() => assertValidCommandTemplateEnv(null), /plain object/);
+  assert.throws(() => assertValidCommandTemplateEnv({ "": "x" }), /variable name/);
+  assert.throws(() => assertValidCommandTemplateEnv({ "A=B": "x" }), /variable name/);
+  assert.throws(() => assertValidCommandTemplateEnv({ "A\0B": "x" }), /variable name/);
+  assert.throws(
+    () => assertValidCommandTemplateEnv(JSON.parse('{"__proto__":"x"}')),
+    /variable name/,
+  );
+  assert.throws(() => assertValidCommandTemplateEnv({ NUM: 5 }), /string or null/);
+  assert.throws(() => assertValidCommandTemplateEnv({ FLAG: false }), /string or null/);
+});
+
+test("Command template env refuses protected delivery lineage keys", async () => {
+  for (const key of PROTECTED_DELIVERY_ENV_KEYS) {
+    assert.throws(
+      () => assertValidCommandTemplateEnv({ [key]: "spoof" }),
+      /kernel delivery lineage/,
+    );
+    assert.throws(
+      () => assertValidCommandTemplateEnv({ [key]: null }),
+      /kernel delivery lineage/,
+    );
+  }
+  await assert.rejects(
+    () =>
+      execCommandTemplate(process.execPath, ["-e", "console.log('never')"], {
+        env: { PI_ACTORS_DELIVERY_OWNER_ID: "spoof" },
+      }),
+    /kernel delivery lineage/,
+  );
+});
+
+test("Command template execution applies env overlays with null unsets", async () => {
+  const previousSet = process.env.PI_ACTORS_TEST_ENV_SET;
+  const previousUnset = process.env.PI_ACTORS_TEST_ENV_UNSET;
+  process.env.PI_ACTORS_TEST_ENV_UNSET = "ambient";
+  try {
+    const script =
+      "process.stdout.write(JSON.stringify({set: process.env.PI_ACTORS_TEST_ENV_SET, unset: typeof process.env.PI_ACTORS_TEST_ENV_UNSET}))";
+    const result = await execCommandTemplate(process.execPath, ["-e", script], {
+      env: {
+        PI_ACTORS_TEST_ENV_SET: "marker-value",
+        PI_ACTORS_TEST_ENV_UNSET: null,
+      },
+    });
+    assert.equal(result.code, 0);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      set: "marker-value",
+      unset: "undefined",
+    });
+  } finally {
+    if (previousSet === undefined) delete process.env.PI_ACTORS_TEST_ENV_SET;
+    else process.env.PI_ACTORS_TEST_ENV_SET = previousSet;
+    if (previousUnset === undefined) delete process.env.PI_ACTORS_TEST_ENV_UNSET;
+    else process.env.PI_ACTORS_TEST_ENV_UNSET = previousUnset;
+  }
+});
+
+test("Command template env overlays mark secret-touching values, not null unsets", () => {
+  assert.deepEqual(
+    getCommandTemplateRiskLabels({
+      template: "node --version",
+      env: { OPENAI_API_KEY: "sk-literal-value" },
+    }),
+    ["risk.secret_touching"],
+  );
+  assert.deepEqual(
+    getCommandTemplateRiskLabels({
+      template: "node --version",
+      env: { OPENAI_API_KEY: null },
+    }),
+    [],
+  );
+  assert.deepEqual(
+    getCommandTemplateRiskLabels({
+      template: "node --version",
+      env: { CI: "1", NO_COLOR: "1" },
+    }),
+    [],
+  );
+});
+
+test("Command template execution feeds large UTF-8 CRLF stdin beyond argv limits", async () => {
+  const line = "\u{1F30D} stdin payload line for declarative transport";
+  const stdin = `${line}\r\n`.repeat(3000);
+  assert.ok(Buffer.byteLength(stdin) > 128 * 1024);
+  const script = `
+    const chunks = [];
+    process.stdin.on("data", (chunk) => chunks.push(chunk));
+    process.stdin.on("end", () => {
+      const buf = Buffer.concat(chunks);
+      let crlf = 0;
+      for (let i = 0; i + 1 < buf.length; i += 1)
+        if (buf[i] === 13 && buf[i + 1] === 10) crlf += 1;
+      process.stdout.write(JSON.stringify({ bytes: buf.length, crlf }));
+    });
+  `;
+  const result = await execCommandTemplate(process.execPath, ["-e", script], {
+    stdin,
+  });
+  assert.equal(result.code, 0);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    bytes: Buffer.byteLength(stdin),
+    crlf: 3000,
+  });
 });
 
 });

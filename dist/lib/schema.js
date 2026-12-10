@@ -290,6 +290,18 @@ function collectCommandTemplateConfigDeclarations(config, declarations) {
         if (typeof field === "string")
             collectTemplatePlaceholderDeclarations(field, declarations);
     }
+    if (typeof config.cwd === "string")
+        collectTemplatePlaceholderDeclarations(config.cwd, declarations);
+    if (typeof config.stdin === "string")
+        collectTemplatePlaceholderDeclarations(config.stdin, declarations);
+    if (config.env &&
+        typeof config.env === "object" &&
+        !Array.isArray(config.env)) {
+        for (const value of Object.values(config.env)) {
+            if (typeof value === "string")
+                collectTemplatePlaceholderDeclarations(value, declarations);
+        }
+    }
     if (typeof config.when === "string")
         collectWhenDeclarations(config.when, declarations);
 }

@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import test from "node:test";
@@ -1395,4 +1395,151 @@ test("Primary command selection is an explicit kernel-only pre-format port, not 
   await assert.rejects(executeRegisteredTool(cfg, {}, async () => ({ ...raw, stdout: "short", code: 3 }), root, undefined, {
     onPrimaryCommandSelected: () => assert.fail("Failure stderr is outside primary stdout selection"),
   }));
+});
+
+test("Registered tool execution resolves declarative cwd relative, absolute and home", async () => {
+  const base = mkdtempSync(join(tmpdir(), "pi-actors-exec-cwd-"));
+  const sub = join(base, "sub");
+  mkdirSync(sub, { recursive: true });
+  const filePath = join(base, "plain-file.txt");
+  writeFileSync(filePath, "x");
+  const observed: Array<string | undefined> = [];
+  const run = (template: RegisteredTool["template"], params: Record<string, unknown> = {}) =>
+    executeRegisteredTool(
+      { ...tool, template },
+      params,
+      async (_command, _args, options) => {
+        observed.push(options?.cwd);
+        return { stdout: "ok", stderr: "", code: 0, killed: false };
+      },
+      base,
+    );
+  try {
+    await run({ cwd: "sub", template: "echo hello" });
+    assert.equal(observed.at(-1), sub);
+    await run({ cwd: sub, template: "echo hello" });
+    assert.equal(observed.at(-1), sub);
+    await run({ cwd: "{workdir}", template: "echo hello" }, { workdir: "sub" });
+    assert.equal(observed.at(-1), sub);
+    await run({ cwd: "~", template: "echo hello" });
+    assert.equal(observed.at(-1), homedir());
+    await run({ cwd: "sub", template: ["echo one", "echo two"] });
+    assert.deepEqual(observed.slice(-2), [sub, sub]);
+    await assert.rejects(
+      () => run({ cwd: "missing", template: "echo hello" }),
+      /Command template cwd is not an existing directory/,
+    );
+    await assert.rejects(
+      () => run({ cwd: "plain-file.txt", template: "echo hello" }),
+      /Command template cwd is not an existing directory/,
+    );
+    await assert.rejects(
+      () => run({ cwd: "{absent}", template: "echo hello" }, {}),
+      /Missing command template cwd value: absent/,
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("Registered tool execution overrides pipe stdin with declarative node stdin", async () => {
+  const stdinSeen: Array<string | undefined> = [];
+  const exec = async (_command: string, _args: string[], options?: { stdin?: string }) => {
+    stdinSeen.push(options?.stdin);
+    return { stdout: "out", stderr: "", code: 0, killed: false };
+  };
+  await executeRegisteredTool({ ...tool, template: ["echo one", "echo two"] }, {}, exec, "/work");
+  assert.deepEqual(stdinSeen, [undefined, "out"]);
+  stdinSeen.length = 0;
+  await executeRegisteredTool(
+    { ...tool, template: ["echo one", { stdin: "{text}", template: "consume" }] },
+    { text: "explicit-input" },
+    exec,
+    "/work",
+  );
+  assert.deepEqual(stdinSeen, [undefined, "explicit-input"]);
+});
+
+test("Registered tool execution threads env overlays with inheritance and null unsets", async () => {
+  const envs: Array<Record<string, string | null> | undefined> = [];
+  const exec = async (
+    _command: string,
+    _args: string[],
+    options?: { env?: Record<string, string | null> },
+  ) => {
+    envs.push(options?.env);
+    return { stdout: "ok", stderr: "", code: 0, killed: false };
+  };
+  await executeRegisteredTool(
+    {
+      ...tool,
+      template: {
+        env: { A: "root", B: "root", C: "root" },
+        template: [
+          { label: "override", env: { B: "step", C: null }, template: "echo b" },
+          { label: "inherit", template: "echo c" },
+        ],
+      },
+    },
+    {},
+    exec,
+    "/work",
+  );
+  assert.deepEqual(envs, [
+    { A: "root", B: "step", C: null },
+    { A: "root", B: "root", C: "root" },
+  ]);
+  envs.length = 0;
+  await executeRegisteredTool(
+    {
+      ...tool,
+      template: {
+        env: { A: "root" },
+        parallel: true,
+        template: [
+          { env: { A: "left" }, template: "echo left" },
+          { env: { B: "b" }, template: "echo right" },
+        ],
+      },
+    },
+    {},
+    exec,
+    "/work",
+  );
+  assert.deepEqual(envs, [{ A: "left" }, { A: "root", B: "b" }]);
+  envs.length = 0;
+  await executeRegisteredTool(
+    { ...tool, template: { env: { X: "leaf" }, template: "echo leaf" } },
+    {},
+    exec,
+    "/work",
+  );
+  assert.deepEqual(envs, [{ X: "leaf" }]);
+  envs.length = 0;
+  await executeRegisteredTool(
+    {
+      ...tool,
+      template: { env: { R: "repeated" }, repeat: 2, template: "echo {index}" },
+    },
+    {},
+    exec,
+    "/work",
+  );
+  assert.deepEqual(envs, [{ R: "repeated" }, { R: "repeated" }]);
+  await assert.rejects(
+    () =>
+      executeRegisteredTool(
+        {
+          ...tool,
+          template: {
+            env: { PI_ACTORS_DELIVERY_OWNER_ID: "spoof" },
+            template: "echo never",
+          },
+        },
+        {},
+        exec,
+        "/work",
+      ),
+    /kernel delivery lineage/,
+  );
 });

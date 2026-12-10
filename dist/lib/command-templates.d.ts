@@ -30,6 +30,9 @@ export interface CommandTemplateObjectConfig {
     failure?: CommandTemplateFailureScope;
     recover?: CommandTemplateValue;
     repeat?: number | string;
+    cwd?: string;
+    stdin?: string;
+    env?: Record<string, string | null>;
 }
 export type CommandTemplateValue = string | CommandTemplateConfig[] | CommandTemplateObjectConfig;
 export type CommandTemplateConfig = string | CommandTemplateObjectConfig;
@@ -55,6 +58,7 @@ export interface CommandTemplateExecOptions {
     /** Flat naming inside `captureDir`: `<name>.stdout.txt`, with `.retry-<n>` before the stream for later attempts. */
     captureName?: string;
     captureLimitBytes?: number;
+    env?: Record<string, string | null>;
 }
 export interface CommandTemplateExecResult {
     stdout: string;
@@ -79,6 +83,14 @@ export interface CommandTemplateAttemptReceipt {
     readonly nativeSignal?: NodeJS.Signals | null;
 }
 export type CommandTemplateRiskLabel = "risk.shell" | "risk.eval" | "risk.broad_fs_write" | "risk.destructive_fs" | "risk.network" | "risk.external_side_effect" | "risk.long_running" | "risk.platform_specific" | "risk.secret_touching";
+/** Kernel delivery-lineage variables a Recipe `env` overlay may never set or unset. */
+export declare const PROTECTED_DELIVERY_ENV_KEYS: ReadonlySet<string>;
+/**
+ * Pure validator for declarative child-environment overlays: `string` sets a variable,
+ * `null` unsets it. Rejects non-plain objects, invalid variable names, protected kernel
+ * lineage keys, and values that are neither `string` nor `null`.
+ */
+export declare function assertValidCommandTemplateEnv(env: unknown): Record<string, string | null>;
 export declare function normalizeCommandTemplateConfig(config: CommandTemplateConfig): CommandTemplateObjectConfig;
 export declare function resolveInheritedDefaultReferences(ownDefaults: Record<string, unknown> | undefined, inheritedDefaults: Record<string, unknown> | undefined, runtimeValues?: Record<string, unknown>): Record<string, unknown> | undefined;
 export declare function resolveCommandTemplateRepeat(value: number | string | undefined, values?: Record<string, unknown>): number | undefined;

@@ -37,6 +37,9 @@ export interface CommandTemplateObjectConfig {
   failure?: CommandTemplateFailureScope;
   recover?: CommandTemplateValue;
   repeat?: number | string;
+  cwd?: string;
+  stdin?: string;
+  env?: Record<string, string | null>;
 }
 
 export type CommandTemplateValue =
@@ -70,6 +73,7 @@ export interface CommandTemplateExecOptions {
   /** Flat naming inside `captureDir`: `<name>.stdout.txt`, with `.retry-<n>` before the stream for later attempts. */
   captureName?: string;
   captureLimitBytes?: number;
+  env?: Record<string, string | null>;
 }
 
 export interface CommandTemplateExecResult {
@@ -108,6 +112,64 @@ export type CommandTemplateRiskLabel =
   | "risk.secret_touching";
 
 const DEFAULT_COMMAND_CAPTURE_LIMIT_BYTES = 1024 * 1024;
+
+/** Kernel delivery-lineage variables a Recipe `env` overlay may never set or unset. */
+export const PROTECTED_DELIVERY_ENV_KEYS: ReadonlySet<string> = new Set([
+  "PI_ACTORS_DELIVERY_OWNER_ID",
+  "PI_ACTORS_DELIVERY_PARENT_RUN",
+  "PI_ACTORS_DELIVERY_PARENT_INSTANCE",
+  "PI_ACTORS_DELIVERY_PARENT_STATE_DIR",
+]);
+
+function isProtectedDeliveryEnvKey(key: string): boolean {
+  if (PROTECTED_DELIVERY_ENV_KEYS.has(key)) return true;
+  // Windows child environments are case-insensitive; a case variant would still override lineage.
+  if (process.platform !== "win32") return false;
+  const lower = key.toLowerCase();
+  for (const name of PROTECTED_DELIVERY_ENV_KEYS)
+    if (name.toLowerCase() === lower) return true;
+  return false;
+}
+
+/**
+ * Pure validator for declarative child-environment overlays: `string` sets a variable,
+ * `null` unsets it. Rejects non-plain objects, invalid variable names, protected kernel
+ * lineage keys, and values that are neither `string` nor `null`.
+ */
+export function assertValidCommandTemplateEnv(
+  env: unknown,
+): Record<string, string | null> {
+  if (!env || typeof env !== "object" || Array.isArray(env)) {
+    throw new Error(
+      "Command template env must be a plain object of string values or null unsets.",
+    );
+  }
+  const result: Record<string, string | null> = {};
+  for (const [key, value] of Object.entries(env as Record<string, unknown>)) {
+    if (
+      !key ||
+      key === "__proto__" ||
+      key.includes("=") ||
+      key.includes("\0")
+    ) {
+      throw new Error(
+        `Invalid command template env variable name: ${JSON.stringify(key)}`,
+      );
+    }
+    if (isProtectedDeliveryEnvKey(key)) {
+      throw new Error(
+        `Command template env cannot override kernel delivery lineage: ${key}`,
+      );
+    }
+    if (value !== null && typeof value !== "string") {
+      throw new Error(
+        `Command template env value must be a string or null (unset): ${key}`,
+      );
+    }
+    result[key] = value;
+  }
+  return result;
+}
 
 const COMMAND_TEMPLATE_RISK_LABEL_ORDER: CommandTemplateRiskLabel[] = [
   "risk.shell",
@@ -330,6 +392,15 @@ function getLeafCommandTemplateRiskLabels(
     labels.add("risk.platform_specific");
   }
   if (["pass", "gpg", "ssh-add"].includes(command) || hasSecretTouchingText(parts)) {
+    labels.add("risk.secret_touching");
+  }
+  if (
+    config.env &&
+    Object.entries(config.env).some(
+      ([key, value]) =>
+        typeof value === "string" && hasSecretTouchingText([key, value]),
+    )
+  ) {
     labels.add("risk.secret_touching");
   }
   return sortRiskLabels(labels);
@@ -1126,8 +1197,18 @@ function execCommandTemplateOnce(
         if (failure) reject(failure.error);
         else resolve(result);
       };
+      const childEnv = options.env === undefined ? undefined : (() => {
+        const validated = assertValidCommandTemplateEnv(options.env);
+        const merged: NodeJS.ProcessEnv = { ...process.env };
+        for (const [key, value] of Object.entries(validated)) {
+          if (value === null) delete merged[key];
+          else merged[key] = value;
+        }
+        return merged;
+      })();
       const proc = spawn(command, args, {
         cwd: options.cwd,
+        ...(childEnv !== undefined ? { env: childEnv } : {}),
         shell: false,
         stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });

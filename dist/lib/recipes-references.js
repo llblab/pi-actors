@@ -224,6 +224,9 @@ function getRecipeCommandTemplate(raw) {
         "failure",
         "recover",
         "repeat",
+        "cwd",
+        "stdin",
+        "env",
     ]) {
         if (raw[key] !== undefined)
             envelope[key] = raw[key];
@@ -237,6 +240,29 @@ function getRecipeCommandTemplate(raw) {
         });
     }
     return normalizeRecipeTemplate({ ...envelope, template });
+}
+/** Fail closed on invalid declarative execution context anywhere in the resolved Recipe tree. */
+function validateRecipeExecutionContext(value) {
+    if (typeof value === "string")
+        return;
+    if (Array.isArray(value)) {
+        for (const item of value)
+            validateRecipeExecutionContext(item);
+        return;
+    }
+    if (!isRecord(value))
+        return;
+    const node = value;
+    if (node.cwd !== undefined && typeof node.cwd !== "string")
+        throw new Error("Recipe cwd must be a string.");
+    if (node.stdin !== undefined && typeof node.stdin !== "string")
+        throw new Error("Recipe stdin must be a string.");
+    if (node.env !== undefined)
+        CommandTemplates.assertValidCommandTemplateEnv(node.env);
+    if (node.template !== undefined)
+        validateRecipeExecutionContext(node.template);
+    if (node.recover !== undefined)
+        validateRecipeExecutionContext(node.recover);
 }
 function parseMarkdownScalar(value) {
     const trimmed = value.trim();
@@ -591,7 +617,7 @@ function assertRecipeArgumentContract(config, label = "Recipe default") {
     const spec = Schema.parseToolArgDeclarationList(config.args ?? []);
     if (spec.error)
         throw new Error(spec.error);
-    Schema.assertCompatibleToolArgTypes(spec.argTypes, Schema.getTemplateArgTypes({ template: config.template }));
+    Schema.assertCompatibleToolArgTypes(spec.argTypes, Schema.getTemplateArgTypes(config));
     const staticValues = Object.fromEntries(Object.entries({ ...config.defaults, ...config.values }).filter(([, value]) => typeof value !== "string" || !/\{[^{}]+\}/.test(value)));
     Schema.normalizeRuntimeValues(staticValues, spec.argTypes);
 }
@@ -814,13 +840,17 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
             ? expandedImportsTemplate
             : {})
         : expandRecipeDelegations(expandedImportsTemplate, path, stack, options);
+    validateRecipeExecutionContext(expandedTemplate);
     const recipeName = getRecipeIdFromPath(path);
     const recipeDir = dirname(path);
     const skillDir = findOwningSkillDir(path);
     if (!skillDir &&
         JSON.stringify({
             artifacts: substituted.artifacts,
+            cwd: substituted.cwd,
             defaults: substituted.defaults,
+            env: substituted.env,
+            stdin: substituted.stdin,
             template: substituted.template,
             values: substituted.values,
         }).includes("{skill_dir}")) {
@@ -925,6 +955,15 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
             : {}),
         ...(typeof substituted.output === "string"
             ? { output: substituted.output }
+            : {}),
+        ...(typeof substituted.cwd === "string"
+            ? { cwd: substituted.cwd }
+            : {}),
+        ...(typeof substituted.stdin === "string"
+            ? { stdin: substituted.stdin }
+            : {}),
+        ...(isRecord(substituted.env)
+            ? { env: substituted.env }
             : {}),
         ...(isRecord(artifactSource)
             ? {

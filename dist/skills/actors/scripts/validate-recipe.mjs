@@ -231,6 +231,38 @@ function validatePortablePaths(config) {
   return diagnostics;
 }
 
+const CREDENTIAL_LIKE_ENV_KEY =
+  /(?:secret|token|password|passwd|credential|api[_-]?key|private[_-]?key)/i;
+
+/** QA guard: Recipes must never bake literal credential values into env; null unsets and placeholders are clean. */
+function validateEnvSecrets(config) {
+  const diagnostics = [];
+  const visit = (value) => {
+    if (typeof value === "string") return;
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const env = value.env;
+    if (env && typeof env === "object" && !Array.isArray(env)) {
+      for (const [key, entry] of Object.entries(env)) {
+        if (entry === null || entry === undefined) continue;
+        if (typeof entry !== "string") continue;
+        if (/^\{[^{}]*\}$/.test(entry.trim())) continue;
+        if (CREDENTIAL_LIKE_ENV_KEY.test(key))
+          diagnostics.push(
+            `env.${key}: credential-like env key must use null (unset) or a placeholder value, not a literal secret`,
+          );
+      }
+    }
+    visit(value.template);
+    visit(value.recover);
+  };
+  visit(config);
+  return diagnostics;
+}
+
 function qaDiagnostics(file, config) {
   const diagnostics = [];
   const warnings = [];
@@ -241,6 +273,7 @@ function qaDiagnostics(file, config) {
   diagnostics.push(...validateArtifactDeclarations(config));
   diagnostics.push(...validatePortablePaths(config));
   diagnostics.push(...validateHelperPaths(file, config));
+  diagnostics.push(...validateEnvSecrets(config));
   const platformSpecificTemplate = collectTemplateStrings(config.template).some(
     (template) =>
       /(^|\s)(?:systemctl|launchctl|osascript|powershell|pwsh|cmd\.exe|apt|apt-get|dnf|yum|brew|pacman|apk)(\s|$)/i.test(

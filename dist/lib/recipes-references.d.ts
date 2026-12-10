@@ -37,6 +37,9 @@ export interface TemplateRecipeDefinition {
     recover?: CommandTemplateValue;
     repeat?: number;
     values?: Record<string, unknown>;
+    cwd?: string;
+    stdin?: string;
+    env?: Record<string, string | null>;
 }
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
     name?: string;

@@ -1407,7 +1407,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["inspector-command", ".*", 1],
       ["inspector-overlay", ".*", 53],
       ["trace-projection", ".*", 12],
-      ["session-evidence", ".*", 6],
+      ["session-evidence", ".*", 7],
       ["execution-sessions", ".*", 4],
       ["inspector", ".*", 45, windows ? 1 : 0],
       ["agent-journeys", "^Recipe authoring example ", 1],

@@ -214,3 +214,18 @@ test("session evidence redaction handles nested values and circular objects", ()
     assert.equal(redactSessionEvidenceValue(value, value.length), value);
   }
 });
+
+test("session evidence redaction preserves null unsets under sensitive keys", () => {
+  assert.deepEqual(
+    redactSessionEvidenceValue({
+      env: { OPENAI_API_KEY: null, ANTHROPIC_API_KEY: "sk-live", CI: "1" },
+    }),
+    {
+      env: { OPENAI_API_KEY: null, ANTHROPIC_API_KEY: "[REDACTED]", CI: "1" },
+    },
+  );
+  assert.deepEqual(
+    redactSessionEvidenceValue({ password: null, token: null }),
+    { password: null, token: null },
+  );
+});

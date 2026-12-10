@@ -186,6 +186,7 @@ Not registered automatically; illustrates how `~/.pi/agent/recipes/subagent.json
     {
       "name": "pi_subagent",
       "when": "profile == pi",
+      "failure": "root",
       "values": {
         "prompt": "{prompt}",
         "tools": "{tools}"
@@ -194,6 +195,7 @@ Not registered automatically; illustrates how `~/.pi/agent/recipes/subagent.json
     {
       "label": "agy-neon-high",
       "when": "profile == agy-neon-high",
+      "failure": "root",
       "timeout": 600000,
       "env": {
         "NO_COLOR": "1",

@@ -18,6 +18,7 @@
     {
       "label": "pi",
       "when": "profile == pi",
+      "failure": "root",
       "timeout": 600000,
       "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} {prompt}",
       "profile": {

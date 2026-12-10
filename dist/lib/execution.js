@@ -802,6 +802,8 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
     const failures = [];
     let nextStdin = effectiveStdin;
     let result;
+    let executedStepCount = 0;
+    let soleSwallowedFailure;
     for (const [stepIndex, step] of steps.entries()) {
         const executed = await executeTemplateConfig(step, context, params, exec, effectiveCwd, signal, nextStdin, effectiveEnv, false, actorRecipeContext);
         branches.push(...executed.branches);
@@ -810,6 +812,7 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         // A skipped step kept the sequence stdin undefined and left the previous step's result alone.
         if (executed.skipped)
             continue;
+        executedStepCount += 1;
         const pipelineStdout = await resolvePipelineStdout(executed.result);
         const incompletePipelineInput = stepIndex < steps.length - 1 && pipelineStdout === undefined;
         result = incompletePipelineInput
@@ -828,7 +831,13 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
             };
         }
         if (result.code !== 0) {
-            const failureScope = maxFailureScope(executed.failureScope, executed.criticalFailure ? "root" : undefined, getFailureScope(step), getFailureScope(normalized), isRoot && steps.length === 1 ? "root" : undefined);
+            const normalizedStep = CommandTemplates.normalizeCommandTemplateConfig(step);
+            const explicitContinue = normalizedStep.failure === "continue" ||
+                normalized.failure === "continue";
+            const resultExtractFailure = typeof result.failureReason === "string" &&
+                result.failureReason.startsWith("result_extract_") &&
+                !explicitContinue;
+            const failureScope = maxFailureScope(executed.failureScope, executed.criticalFailure ? "root" : undefined, getFailureScope(step), getFailureScope(normalized), isRoot && steps.length === 1 ? "root" : undefined, resultExtractFailure ? "root" : undefined);
             if (failureScope === "root") {
                 return {
                     branches,
@@ -849,11 +858,17 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
                     result,
                 };
             }
+            const failuresBefore = failures.length;
             addResultFailure(failures, executed);
+            soleSwallowedFailure =
+                executedStepCount === 1
+                    ? { explicitContinue, failuresBefore, result }
+                    : undefined;
             result = { ...result, code: 0, stdout: "" };
             nextStdin = "";
             continue;
         }
+        soleSwallowedFailure = undefined;
         nextStdin = pipelineStdout;
     }
     if (result === undefined)
@@ -869,6 +884,20 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
             },
             skipped: true,
         };
+    if (isRoot &&
+        executedStepCount === 1 &&
+        soleSwallowedFailure &&
+        !soleSwallowedFailure.explicitContinue) {
+        failures.length = soleSwallowedFailure.failuresBefore;
+        return {
+            branches,
+            commands,
+            criticalFailure: true,
+            failureScope: "root",
+            failures,
+            result: soleSwallowedFailure.result,
+        };
+    }
     return { branches, commands, failures, result };
 }
 async function executeTemplateSteps(cfg, params, exec, cwd, signal) {

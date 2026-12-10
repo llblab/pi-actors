@@ -62,6 +62,7 @@ Fields worth pinning per external branch:
 | `stdin: "{prompt}"` | Prompt transport when the CLI reads stdin cleanly; avoids argv length limits for large briefs. |
 | `cwd: "{cwd}"` | Per-call working directory for harnesses that inherit the process cwd; the isolation boundary for parallel writers. |
 | `env` | `"NO_COLOR": "1"` style sets, and `null` unsets that remove ambient paid API keys so only native auth can answer. |
+| `failure: "root"` | Explicit fail-closed failure propagation on every profile branch so a non-zero exit, quota error, or `result_extract` error always fails the Run instead of continuing a multi-branch sequence. |
 | `timeout` | Authoritative wall-clock bound in milliseconds; the kernel kills the process tree. Ignore harness-internal timeout flags that exit `0` on expiry. |
 | `result_extract` | Final answer selection from `stdout` or a file: `format: "text" \| "json"`, `text_path`, optional `status_path` + `ok_values`, optional `error_path`. Missing file, invalid JSON or a failed status fails the launch instead of publishing a partial answer. |
 | `profile` | Non-executing metadata: `kind: "external_harness"`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode: "native"`, optional read-only `check_command`. |
@@ -100,6 +101,8 @@ Antigravity, `agy` 1.5.27 — `-p` takes the prompt as its value, JSON envelope 
 {
   "label": "agy-neon-high",
   "when": "profile == agy-neon-high",
+  "cwd": "{cwd}",
+  "failure": "root",
   "timeout": 600000,
   "env": {
     "NO_COLOR": "1",

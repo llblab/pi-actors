@@ -1,6 +1,6 @@
 # External Harness Actors
 
-Status: Recipe primitives, registry lifecycle metadata and the unified `subagent` tool are implemented (E1–E4) and awaiting end-to-end stub-harness and live Antigravity acceptance (E5). Implemented: Recipe/Template Recipe fields `cwd`, `stdin`, `env`, `when` equality, `result_extract`, `profile`, the `actors_tool_register` `disabled` toggle, `description` → `promptSnippet` projection, automatic seeding of `~/.pi/agent/recipes/subagent.json` from the logical `swarm/subagent` component, and the `swarm` enrollment reference. [BACKLOG.md](../BACKLOG.md) is the canonical open-work surface; the acceptance gate is tracked there.
+Status: Shipped in `2.1.0`. Implemented: Recipe/Template Recipe fields `cwd`, `stdin`, `env`, `when` equality, `result_extract`, `profile`, the `actors_tool_register` `disabled` toggle, Active Recipe Memory (`description` → `promptSnippet` projection into `<tools>`), automatic seeding of `~/.pi/agent/recipes/subagent.json` from the logical `swarm/subagent` component, `swarm`/`actors` Skill integration, deterministic source/packed stub-harness journeys, and live Antigravity `agy` JSON-envelope verification.
 
 ## Concept and Architectural Thesis
 
@@ -161,7 +161,7 @@ Observed strictly read-only (`--version`, `--help`, subcommand `--help`, and doc
 5. **No `--tools` allowlist; print mode soft-denies unapproved interactive tool prompts.** Research actors enroll with `--sandbox --disable-slash-commands`. If the user requests non-interactive execution/write authority, the enrollment flow must disclose the trade-off and obtain explicit user authorization for the chosen permission mode (`--sandbox` + `--settings` vs `--dangerously-skip-permissions`) — never enabling bypass flags silently.
 6. **No ephemeral flag.** Print runs persist conversation history in Antigravity's store; disclose this at enrollment (users may clean manually via `agy conversations clean`).
 7. **Ambient API-key fallback guard.** Set `env` unsets (`"GEMINI_API_KEY": null`, `"GOOGLE_API_KEY": null`, `"GOOGLE_AI_API_KEY": null`, `"ANTHROPIC_API_KEY": null`, `"OPENAI_API_KEY": null`) so `agy` cannot silently fall back to ambient paid API keys.
-8. **Model verification & quota check.** Enrollment runs read-only `agy models` (verified models include `gemini-4-neon-{low,medium,high,xhigh}`) and records optional `agy usage --output-format json` as `profile.check_command`.
+8. **Model verification & quota check.** Enrollment runs read-only `agy models` (verified models include `gemini-4-neon-{low,medium,high,xhigh}` — note that effort-suffixed model IDs already encode reasoning effort and reject a conflicting `--effort` flag) and records optional `agy usage --output-format json` as `profile.check_command`. Verified live on `agy` 1.5.27: `agy -p ... --model gemini-4-neon-high --sandbox --disable-slash-commands --output-format json` returns `{"conversation_id":"...","status":"SUCCESS","response":"...","duration_seconds":...,"num_turns":1,"usage":{...}}` (and `"error"` on failure).
 9. **Large prompts & background daemons.** Keep inline `-p` prompts well below Linux's 128 KiB `MAX_ARG_STRLEN` (write large briefs to a file in the workspace and pass a concise prompt pointing to it). Note in the task contract that Antigravity background tasks (such as dev servers) can outlive a turn and must not be left running; `pi-actors` process-tree cleanup remains cooperative until C1–C3 OS-sealed scope closure ships.
 
 ### Illustrative Unified `subagent` Configurator Profile (Target `2.1.0` Schema)
@@ -203,13 +203,14 @@ Not registered automatically; illustrates how `~/.pi/agent/recipes/subagent.json
         "ANTHROPIC_API_KEY": null,
         "OPENAI_API_KEY": null
       },
-      "template": "agy -p {prompt} --model gemini-4-neon-high --effort high --sandbox --disable-slash-commands --output-format json",
+      "template": "agy -p {prompt} --model gemini-4-neon-high --sandbox --disable-slash-commands --output-format json",
       "result_extract": {
         "from": "stdout",
         "format": "json",
         "text_path": "response",
         "status_path": "status",
-        "ok_values": ["SUCCESS"]
+        "ok_values": ["SUCCESS"],
+        "error_path": "error"
       },
       "profile": {
         "kind": "external_harness",

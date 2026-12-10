@@ -1410,7 +1410,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["session-evidence", ".*", 7],
       ["execution-sessions", ".*", 4],
       ["inspector", ".*", 45, windows ? 1 : 0],
-      ["agent-journeys", "^Recipe authoring example ", 1],
+      ["agent-journeys", "^Recipe authoring example |^Unified subagent tool journeys ", 2],
       ["review-swarm-dogfood", ".*", 2, windows ? 2 : 0],
     ] as const) {
       const sourceTest = await readFile(join(process.cwd(), "tests", owner + ".test.ts"), "utf8");

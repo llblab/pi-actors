@@ -109,13 +109,14 @@ Antigravity, `agy` 1.5.27 — `-p` takes the prompt as its value, JSON envelope 
     "ANTHROPIC_API_KEY": null,
     "OPENAI_API_KEY": null
   },
-  "template": "agy -p {prompt} --model gemini-4-neon-high --effort high --sandbox --disable-slash-commands --output-format json",
+  "template": "agy -p {prompt} --model gemini-4-neon-high --sandbox --disable-slash-commands --output-format json",
   "result_extract": {
     "from": "stdout",
     "format": "json",
     "text_path": "response",
     "status_path": "status",
-    "ok_values": ["SUCCESS"]
+    "ok_values": ["SUCCESS"],
+    "error_path": "error"
   },
   "profile": {
     "kind": "external_harness",
@@ -132,7 +133,7 @@ Antigravity, `agy` 1.5.27 — `-p` takes the prompt as its value, JSON envelope 
 }
 ```
 
-`agy` has no working-directory flag (use `cwd: "{cwd}"`), no tool allowlist (soft-denies interactive tool prompts in print mode), no ephemeral flag (history persists), and its own print timeout exits `0`, so keep only the kernel `timeout`.
+`agy` has no working-directory flag (use `cwd: "{cwd}"`), no tool allowlist (soft-denies interactive tool prompts in print mode), no ephemeral flag (history persists), and its own print timeout exits `0`, so keep only the kernel `timeout`. Effort-suffixed model IDs such as `gemini-4-neon-high` already fix reasoning effort (passing a conflicting `--effort` fails).
 
 Claude Code — `-p` is boolean and reads stdin:
 

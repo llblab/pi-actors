@@ -246,8 +246,11 @@ function parseTemplatePlaceholderDeclaration(content) {
     if (nullish)
         return parseToolArgToken(nullish[1]);
     const ternary = content.match(/^([A-Za-z_][A-Za-z0-9_-]*)\?[^:]*:.*$/);
+    // A ternary condition is a truthiness test over the declared value, never a bool type
+    // declaration: an explicitly typed argument such as tools:string= stays compatible,
+    // matching runtime ternary resolution and Recipe-level admission.
     if (ternary)
-        return parseToolArgToken(`${ternary[1]}:bool=false`);
+        return { ...parseToolArgToken(ternary[1]), defaultValue: "false" };
     const typedMatch = content.match(/^([A-Za-z_][A-Za-z0-9_-]*)(?::(?:string|path|int|number|bool|array|enum\([^)]*\)))?(?:=([^}]*))?$/);
     if (!typedMatch)
         return undefined;

@@ -203,12 +203,14 @@ export function createRuntimeToolDefinition(
     label: cfg.name,
     description: cfg.description,
     parameters: Schema.objectSchema(paramSchema, required),
-    promptSnippet: isRecipe
-      ? Prompts.formatRecipeToolPromptSnippet(
-          cfg.recipe?.name ?? String(cfg.template),
-          isAsyncRecipe,
-        )
-      : Prompts.formatRegisteredToolPromptSnippet(cfg.template),
+    promptSnippet: Prompts.formatToolPromptSnippet(cfg.description, () =>
+      isRecipe
+        ? Prompts.formatRecipeToolPromptSnippet(
+            cfg.recipe?.name ?? String(cfg.template),
+            isAsyncRecipe,
+          )
+        : Prompts.formatRegisteredToolPromptSnippet(cfg.template),
+    ),
     async execute(
       toolCallId: string,
       params: unknown,

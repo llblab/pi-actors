@@ -9,6 +9,10 @@ A Recipe is a reusable executable definition. Address a maintained component as 
 3. Choose the execution boundary. `actors_spawn` runs either kind as a Run. Set `async: true` when a future registered tool needs to return a Run receipt rather than wait inline. Declare `artifacts` only for files the workload is meant to write; a declaration alone does not create one. Give outputs their own path, not a runtime record such as `steps.json`, `endpoint.json`, `controls.jsonl` or `launch-request-<digest>.json` at the Run root.
 4. Spawn the explicit file with small inputs and a disposable output path. Read the completion, then verify the artifact or refusal you expected. A validation pass alone does not execute the workload. Register or publish only if requested.
 
+## Actor profile metadata
+
+A Recipe or template node may declare a non-executing `profile` block (`kind`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode`, `check_command`) as machine-readable actor provenance for inspection and risk labeling; the runtime never executes it. An `external_harness` profile must declare an explicit `timeout` on its node or an enclosing node, allows `auth_mode: "native"` only, and adds `risk.network` / `risk.external_side_effect` labels to the Recipe. `actors_inspect` and Skill Recipe QA project it read-only under the existing privacy rules.
+
 ## Direct delegation
 
 Use direct delegation when the root remains fundamentally the same capability under a different persistent name, description, or caller default:

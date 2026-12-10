@@ -12,6 +12,19 @@ export interface CommandTemplateActorRecipeContext {
     path?: string;
     role?: string;
 }
+/** Non-executing actor metadata: harness/model provenance for inspection and risk labeling, never execution authority. */
+export interface CommandTemplateActorProfile {
+    kind: "external_harness" | "builtin";
+    harness: string;
+    binary?: string;
+    harness_version?: string;
+    model?: string;
+    reasoning?: string;
+    capabilities?: string[];
+    isolation?: string;
+    auth_mode?: "native";
+    check_command?: string;
+}
 /** Declarative extraction of one leaf command's final answer from its stream or a written file. */
 export interface CommandTemplateResultExtract {
     from: "stdout" | "file";
@@ -44,6 +57,7 @@ export interface CommandTemplateObjectConfig {
     stdin?: string;
     env?: Record<string, string | null>;
     result_extract?: CommandTemplateResultExtract;
+    profile?: CommandTemplateActorProfile;
 }
 export type CommandTemplateValue = string | CommandTemplateConfig[] | CommandTemplateObjectConfig;
 export type CommandTemplateConfig = string | CommandTemplateObjectConfig;
@@ -109,6 +123,12 @@ export declare function readCommandTemplateResultPath(source: unknown, dotPath: 
  * and an explicit status contract so an exit-0 error envelope still fails the Run closed.
  */
 export declare function assertValidCommandTemplateResultExtract(value: unknown): CommandTemplateResultExtract;
+/**
+ * Pure validator for non-executing actor profile metadata. Rejects unknown keys,
+ * enforces the two profile kinds, non-empty scalar fields, real capability
+ * sequences, and fails closed on any auth_mode other than "native".
+ */
+export declare function assertValidCommandTemplateProfile(value: unknown): CommandTemplateActorProfile;
 export declare function normalizeCommandTemplateConfig(config: CommandTemplateConfig): CommandTemplateObjectConfig;
 export declare function resolveInheritedDefaultReferences(ownDefaults: Record<string, unknown> | undefined, inheritedDefaults: Record<string, unknown> | undefined, runtimeValues?: Record<string, unknown>): Record<string, unknown> | undefined;
 export declare function resolveCommandTemplateRepeat(value: number | string | undefined, values?: Record<string, unknown>): number | undefined;

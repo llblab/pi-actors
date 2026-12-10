@@ -1148,11 +1148,11 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       "music_player",
     ]);
     assert.deepEqual(loaded.tools.map((tool: any) => tool.properties), [
-      ["args", "async", "defaults", "description", "draft", "from", "name", "template", "update"],
+      ["args", "async", "defaults", "description", "disabled", "draft", "from", "name", "template", "update"],
       ["artifacts", "as", "recipe", "template", "transport_context", "values", "verbose"],
       ["action", "input", "target", "verbose"],
       ["run"],
-      ["args", "async", "defaults", "description", "draft", "from", "name", "template", "update"],
+      ["args", "async", "defaults", "description", "disabled", "draft", "from", "name", "template", "update"],
       ["artifacts", "as", "recipe", "template", "transport_context", "values", "verbose"],
       ["action", "input", "target", "verbose"],
       ["run"],
@@ -1393,7 +1393,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["tools-message", ".*", 16, process.platform === "linux" ? 0 : 2],
       ["tools-spawn", ".*", 2],
       ["tools-local", ".*", 6],
-      ["registry", ".*", 55],
+      ["registry", ".*", 59],
       ["runtime", ".*", 13, windows || process.platform === "darwin" ? 1 : 0],
       ["tools-response", ".*", 28],
       ["tools-inspect", ".*", 16],

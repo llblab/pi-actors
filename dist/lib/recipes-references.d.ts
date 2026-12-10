@@ -18,6 +18,7 @@ export interface TemplateRecipeDefinition {
     singleton?: boolean;
     imports?: Record<string, TemplateRecipeImport>;
     template: CommandTemplateValue;
+    profile?: CommandTemplates.CommandTemplateActorProfile;
     args?: string[];
     defaults?: Record<string, unknown>;
     parallel?: boolean;

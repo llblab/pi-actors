@@ -38,6 +38,7 @@ import { readObservedTrace, readTraceTail } from "./fixtures/trace-tail.ts";
 import {
   capturedSecretMask,
   createRunRecipeEvidenceRedactor,
+  projectRunRecipe,
 } from "../lib/recipe-projection.ts";
 import { fixtureRunDir, startFixtureRun } from "./fixtures/flat-launch.ts";
 import {
@@ -3031,6 +3032,41 @@ test("Run recipe projection preserves env null unsets and redacts secret literal
   assert.equal(
     mask("token=sk-projection-secret"),
     "token=[REDACTED]",
+  );
+});
+
+test("Run recipe projection preserves actor profile metadata with privacy intact", () => {
+  const profile = {
+    kind: "external_harness",
+    harness: "antigravity",
+    binary: "agy",
+    harness_version: "1.5.27",
+    model: "gemini-4-neon-high",
+    reasoning: "high",
+    capabilities: ["research", "execution"],
+    isolation: "sandbox",
+    auth_mode: "native",
+    check_command: "agy usage --output-format json",
+  };
+  const meta = {
+    template: {
+      profile,
+      env: { CI: "1", OPENAI_API_KEY: "sk-projection-secret" },
+      template: "echo ok",
+    },
+  };
+  const projected = createRunRecipeEvidenceRedactor(meta)(meta.template) as Record<string, unknown>;
+  // Safe profile fields survive the read-only projection unchanged.
+  assert.deepEqual(projected.profile, profile);
+  const env = projected.env as Record<string, unknown>;
+  assert.equal(env.CI, "1");
+  // Existing secret privacy still applies beside the preserved profile.
+  assert.equal(env.OPENAI_API_KEY, "[REDACTED]");
+  // The Inspector Recipe view projects the same captured template read-only.
+  const view = projectRunRecipe(meta as Record<string, unknown>);
+  assert.deepEqual(
+    (view.launch.template as Record<string, unknown>).profile,
+    profile,
   );
 });
 

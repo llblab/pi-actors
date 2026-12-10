@@ -1506,3 +1506,89 @@ test("Recipe imports and direct delegation preserve declarative execution contex
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("Template recipes preserve validated actor profile metadata on the Recipe and branch nodes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipe-profile-"));
+  try {
+    const harnessProfile = {
+      kind: "external_harness" as const,
+      harness: "antigravity",
+      binary: "agy",
+      harness_version: "1.5.27",
+      model: "gemini-4-neon-high",
+      reasoning: "high",
+      capabilities: ["research", "execution"],
+      isolation: "sandbox",
+      auth_mode: "native" as const,
+      check_command: "agy usage --output-format json",
+    };
+    const recipe = join(root, "enrolled.json");
+    await writeFile(
+      recipe,
+      JSON.stringify({
+        description: "Enrolled subagent profiles",
+        timeout: 600000,
+        profile: harnessProfile,
+        template: [
+          { when: "profile == agy", profile: { kind: "builtin" as const, harness: "pi" }, template: "pi -p {prompt}" },
+          { when: "profile != agy", template: "agy --prompt {prompt}" },
+        ],
+      }),
+    );
+    const config = readResolvedRecipeConfig(recipe)!;
+    assert.deepEqual(config.profile, harnessProfile);
+    assert.equal(config.timeout, 600000);
+    // The Recipe-level profile rides the root command-template envelope around the sequence.
+    const root0 = config.template as { profile?: unknown; template: CommandTemplateConfig[] };
+    assert.deepEqual(root0.profile, harnessProfile);
+    assert.deepEqual(
+      (root0.template[0] as { profile?: unknown }).profile,
+      { kind: "builtin", harness: "pi" },
+    );
+    assert.equal((root0.template[1] as { profile?: unknown }).profile, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Template recipes reject invalid actor profiles at admission", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-recipe-profile-"));
+  try {
+    const top = join(root, "bad-top.json");
+    await writeFile(
+      top,
+      JSON.stringify({
+        profile: { kind: "daemon", harness: "pi" },
+        template: "echo ok",
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(top),
+      /profile\.kind must be "external_harness" or "builtin"/,
+    );
+    const nested = join(root, "bad-nested.json");
+    await writeFile(
+      nested,
+      JSON.stringify({
+        template: [{ profile: { kind: "builtin", harness: " " }, template: "echo x" }],
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(nested),
+      /profile\.harness must be a non-empty string/,
+    );
+    const authMode = join(root, "bad-auth.json");
+    await writeFile(
+      authMode,
+      JSON.stringify({
+        template: { profile: { kind: "external_harness", harness: "agy", auth_mode: "api_key" }, template: "echo x" },
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(authMode),
+      /profile\.auth_mode must be "native"/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

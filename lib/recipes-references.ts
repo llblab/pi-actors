@@ -33,6 +33,7 @@ export interface TemplateRecipeDefinition {
   singleton?: boolean;
   imports?: Record<string, TemplateRecipeImport>;
   template: CommandTemplateValue;
+  profile?: CommandTemplates.CommandTemplateActorProfile;
   args?: string[];
   defaults?: Record<string, unknown>;
   parallel?: boolean;
@@ -408,6 +409,7 @@ function getRecipeCommandTemplate(
     "failure",
     "recover",
     "repeat",
+    "profile",
     "cwd",
     "stdin",
     "env",
@@ -444,6 +446,8 @@ function validateRecipeExecutionContext(
     throw new Error("Recipe stdin must be a string.");
   if (node.env !== undefined)
     CommandTemplates.assertValidCommandTemplateEnv(node.env);
+  if (node.profile !== undefined)
+    CommandTemplates.assertValidCommandTemplateProfile(node.profile);
   if (node.result_extract !== undefined)
     CommandTemplates.assertValidCommandTemplateResultExtract(node.result_extract);
   if (node.template !== undefined)
@@ -1208,6 +1212,8 @@ export function readResolvedRecipeConfig(
   RecipeControl.assertRecipeHasNoMailbox(raw);
   assertRuntimeRecipeValuesNotDeclared(raw);
   assertRecipeArgumentContract(raw as unknown as TemplateRecipeDefinition);
+  if (raw.profile !== undefined)
+    CommandTemplates.assertValidCommandTemplateProfile(raw.profile);
   const imports: Record<string, ImportedRecipe> = {};
   for (const [alias, binding] of Object.entries(getRecipeImports(raw))) {
     const importPath = resolveRecipeImportPath(
@@ -1321,6 +1327,13 @@ export function readResolvedRecipeConfig(
       : typeof delegated?.description === "string"
         ? { description: delegated.description }
         : {}),
+    ...(substituted.profile !== undefined
+      ? {
+          profile: CommandTemplates.assertValidCommandTemplateProfile(
+            substituted.profile,
+          ),
+        }
+      : {}),
     ...(typeof substituted.disabled === "boolean"
       ? { disabled: substituted.disabled }
       : typeof delegated?.disabled === "boolean"

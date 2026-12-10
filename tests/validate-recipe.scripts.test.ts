@@ -432,3 +432,68 @@ test("validate-recipe QA rejects literal credential env values and accepts null 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("validate-recipe QA requires explicit timeouts on external_harness profiles", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-validate-recipe-profile-"));
+  const profile = { kind: "external_harness", harness: "antigravity", binary: "agy" };
+  try {
+    const write = async (name: string, recipe: Record<string, unknown>) => {
+      const file = join(root, name);
+      await writeFile(file, JSON.stringify(recipe));
+      return file;
+    };
+    const run = async (file: string) => {
+      try {
+        const { stdout } = await execFileAsync(process.execPath, [...nodeArgs, "--qa", file]);
+        return { ok: true, diagnostics: [] as string[] };
+      } catch (error) {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        return { ok: false, diagnostics: report.results[0].qa.diagnostics as string[] };
+      }
+    };
+    // A timeout on the profile node itself satisfies the guard.
+    const onNode = await write("on-node.json", {
+      profile,
+      timeout: 600000,
+      template: { profile, timeout: 600000, template: "agy --prompt {task}" },
+    });
+    const nodeReport = await run(onNode);
+    assert.equal(nodeReport.ok, true);
+    assert.deepEqual(nodeReport.diagnostics, []);
+    // An enclosing node's timeout also covers the profiled branch.
+    const onParent = await write("on-parent.json", {
+      timeout: 600000,
+      template: [{ profile, template: "agy --prompt {task}" }],
+    });
+    const parentReport = await run(onParent);
+    assert.equal(parentReport.ok, true);
+    assert.deepEqual(parentReport.diagnostics, []);
+    // No timeout anywhere fails QA.
+    const missing = await write("missing-timeout.json", {
+      profile,
+      template: "agy --prompt {task}",
+    });
+    const missingReport = await run(missing);
+    assert.equal(missingReport.ok, false);
+    assert.match(
+      missingReport.diagnostics.join("\n"),
+      /profile: external_harness recipes must declare an explicit timeout/,
+    );
+    // Non-native auth_mode is refused by admission before QA can run; admission owns the rejection.
+    const authFile = await write("bad-auth.json", {
+      profile: { ...profile, auth_mode: "api_key" },
+      timeout: 600000,
+      template: "agy --prompt {task}",
+    });
+    await assert.rejects(
+      execFileAsync(process.execPath, [...nodeArgs, "--qa", authFile]),
+      (error: unknown) => {
+        const report = JSON.parse((error as { stdout?: string }).stdout ?? "");
+        assert.match(report.results[0].error, /profile\.auth_mode must be "native"/);
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

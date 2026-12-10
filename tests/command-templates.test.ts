@@ -14,6 +14,7 @@ import {
 } from "node:test";
 import {
   assertValidCommandTemplateEnv,
+  assertValidCommandTemplateProfile,
   assertValidCommandTemplateResultExtract,
   buildCommandTemplateInvocation,
   execCommandTemplate,
@@ -1081,6 +1082,60 @@ test("Command template execution feeds large UTF-8 CRLF stdin beyond argv limits
     bytes: Buffer.byteLength(stdin),
     crlf: 3000,
   });
+});
+
+test("Command template profiles validate declarative actor metadata fail closed", () => {
+  const valid = {
+    kind: "external_harness",
+    harness: "antigravity",
+    binary: "agy",
+    harness_version: "1.5.27",
+    model: "gemini-4-neon-high",
+    reasoning: "high",
+    capabilities: ["research", "execution"],
+    isolation: "sandbox",
+    auth_mode: "native",
+    check_command: "agy usage --output-format json",
+  };
+  assert.deepEqual(assertValidCommandTemplateProfile(valid), valid);
+  assert.deepEqual(
+    assertValidCommandTemplateProfile({ kind: "builtin", harness: "pi" }),
+    { kind: "builtin", harness: "pi" },
+  );
+  for (const [label, value] of [
+    ["non-object", "profile"],
+    ["array", [{ kind: "builtin", harness: "pi" }]],
+    ["unknown key", { kind: "builtin", harness: "pi", extra: 1 }],
+    ["invalid kind", { kind: "daemon", harness: "pi" }],
+    ["missing kind", { harness: "pi" }],
+    ["empty harness", { kind: "builtin", harness: " " }],
+    ["non-string harness", { kind: "builtin", harness: 7 }],
+    ["empty binary", { kind: "builtin", harness: "pi", binary: "" }],
+    ["empty model", { kind: "builtin", harness: "pi", model: " \t" }],
+    ["empty capabilities", { kind: "builtin", harness: "pi", capabilities: [] }],
+    ["non-string capabilities", { kind: "builtin", harness: "pi", capabilities: ["ok", 1] }],
+    ["invalid auth_mode", { kind: "external_harness", harness: "pi", auth_mode: "api_key" }],
+  ] as const) {
+    assert.throws(() => assertValidCommandTemplateProfile(value), Error, label);
+  }
+});
+
+test("Command template external-harness profiles add network and external side-effect risk", () => {
+  const profile = { kind: "external_harness" as const, harness: "antigravity" };
+  // The canonical label order keeps external_side_effect ahead of network.
+  assert.deepEqual(
+    getCommandTemplateRiskLabels({ profile, template: "echo ok" }),
+    ["risk.external_side_effect", "risk.network"],
+  );
+  const nested = {
+    profile: { kind: "builtin" as const, harness: "pi" },
+    template: [{ profile, template: "agy --prompt {task}" }],
+  };
+  assert.deepEqual(getCommandTemplateRiskLabels(nested), [
+    "risk.external_side_effect",
+    "risk.network",
+  ]);
+  assert.deepEqual(getCommandTemplateRiskLabels("echo ok"), []);
 });
 
 });

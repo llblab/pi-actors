@@ -203,6 +203,7 @@ const RECIPE_KEYS = new Set([
   "min_successful",
   "output",
   "parallel",
+  "profile",
   "recover",
   "repeat",
   "result_extract",
@@ -346,6 +347,33 @@ function validateEnvSecrets(config) {
   return diagnostics;
 }
 
+/** QA guard: external-harness profiles must declare an explicit timeout and stay on native auth. */
+function validateActorProfiles(config) {
+  const diagnostics = [];
+  const checkProfile = (profile, timeout) => {
+    if (!profile || typeof profile !== "object" || profile.kind !== "external_harness") return;
+    if (timeout === undefined)
+      diagnostics.push("profile: external_harness recipes must declare an explicit timeout");
+    if (profile.auth_mode !== undefined && profile.auth_mode !== "native")
+      diagnostics.push('profile: external_harness auth_mode must be "native"');
+  };
+  checkProfile(config.profile, config.timeout);
+  const visit = (value, inheritedTimeout) => {
+    if (typeof value === "string") return;
+    if (Array.isArray(value)) {
+      value.forEach((item) => visit(item, inheritedTimeout));
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const timeout = value.timeout !== undefined ? value.timeout : inheritedTimeout;
+    checkProfile(value.profile, timeout);
+    visit(value.template, timeout);
+    visit(value.recover, timeout);
+  };
+  visit(config.template, config.timeout);
+  return diagnostics;
+}
+
 function qaDiagnostics(file, config) {
   const diagnostics = [];
   const warnings = [];
@@ -358,6 +386,7 @@ function qaDiagnostics(file, config) {
   diagnostics.push(...validatePortablePaths(config));
   diagnostics.push(...validateHelperPaths(file, config));
   diagnostics.push(...validateEnvSecrets(config));
+  diagnostics.push(...validateActorProfiles(config));
   const platformSpecificTemplate = collectTemplateStrings(config.template).some(
     (template) =>
       /(^|\s)(?:systemctl|launchctl|osascript|powershell|pwsh|cmd\.exe|apt|apt-get|dnf|yum|brew|pacman|apk)(\s|$)/i.test(

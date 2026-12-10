@@ -132,7 +132,7 @@ function registrationReceiptText(data) {
     return render().text;
 }
 function registryNoticeText(kind, name) {
-    const report = { activated: "Tool activated", promoted: "Promoted draft recipe", deleted: "Deleted tool" }[kind];
+    const report = { activated: "Tool activated", promoted: "Promoted draft recipe", deleted: "Deleted tool", disabled: "Tool disabled" }[kind];
     const selected = name.isWellFormed() ? ToolsResponse.formatMarkdownField("tool", name)
         : "- tool: [unavailable]\n- tool_omission:\n  - reason: malformed_selected_text\n  - shown: 0\n  - omitted: 1\n  - total: 1";
     return ToolsResponse.formatMarkdownField("report", report) + "\n" + selected;
@@ -221,6 +221,14 @@ function duplicateRegistrationText(value) {
         result: "Tool already registered.", instruction: "Use update=true to overwrite." });
     return growRegistryDocument(render, [selected]);
 }
+function disabledToolReceiptText(tool, next) {
+    const selectedTool = registrySelected("tool", tool);
+    const selectedNext = registrySelected("next_action", next);
+    const render = () => ({ ...selectedTool.selected, outcome: "disabled",
+        disabled: true, callable_now: false, ...selectedNext.selected });
+    // Keep a fitting tool identity before the advisory re-enable hint; both seeds are monotone.
+    return growRegistryDocument(render, [selectedTool, selectedNext]);
+}
 function draftRecipeFailureText(key, value) {
     const selected = value === undefined ? undefined : registrySelected(key, value);
     const render = () => ({ field: "draft", result: "Draft recipe is invalid.", ...(selected ? selected.selected : {}) });
@@ -248,6 +256,36 @@ function promoteDraftRecipe(name, input, ctx, deps) {
             (typeof raw.description === "string" ? raw.description : undefined),
     }, existing, raw);
     const resolutionContext = getRegistrationResolutionContext(ctx, deps);
+    if (input.disabled === true) {
+        // A disabled promotion persists the draft shape without activation; admission
+        // validates the enabled recipe because disabled Recipes fail tool admission.
+        const { disabled: _omitted, ...validationRecipe } = authoredRecipe;
+        const disabledCandidate = RecipesDiscovery.admitUserRecipe(targetPath, resolutionContext, validationRecipe);
+        if (!disabledCandidate.validated || !disabledCandidate.tool) {
+            throw new Error(ExecutionOutput.formatToolText(draftRecipeFailureText("diagnostics_summary", `${disabledCandidate.diagnostics.join("; ")}`)));
+        }
+        const disabledRecipe = { ...authoredRecipe, disabled: true };
+        mkdirSync(dirname(targetPath), { recursive: true });
+        writeJsonAtomic(targetPath, disabledRecipe);
+        tools.delete(name);
+        deps.setActiveTools(deps.getActiveTools().filter((toolName) => toolName !== name));
+        deps.notify(ctx, registryNoticeText("disabled", `${name}`), "info");
+        return {
+            content: [
+                textContent(ExecutionOutput.formatToolText(disabledToolReceiptText(`${name}`, `actors_tool_register name=${name} update=true disabled=false`))),
+            ],
+            details: {
+                callable_now: false,
+                disabled: true,
+                persisted: true,
+                promoted: true,
+                source: "draft",
+                tool: name,
+            },
+        };
+    }
+    if (input.disabled === false && Object.hasOwn(authoredRecipe, "disabled"))
+        delete authoredRecipe.disabled;
     const candidate = RecipesDiscovery.admitUserRecipe(targetPath, resolutionContext, authoredRecipe);
     if (!candidate.validated || !candidate.tool) {
         throw new Error(ExecutionOutput.formatToolText(draftRecipeFailureText("diagnostics_summary", `${candidate.diagnostics.join("; ")}`)));
@@ -293,6 +331,50 @@ function persistToolRecipe(deps, name, recipe) {
     mkdirSync(dirname(path), { recursive: true });
     writeJsonAtomic(path, recipe);
     return path;
+}
+/**
+ * Disable a persisted tool Recipe without deleting it. A pure toggle keeps the
+ * existing persisted JSON fields and only sets `disabled: true`; a call with a
+ * source persists that authored shape disabled. Admission validates the enabled
+ * recipe because disabled Recipes fail tool admission by design, and no
+ * activation is attempted: the tool leaves the active registry.
+ */
+function disablePersistedTool(name, input, ctx, deps, observation) {
+    const recipePath = getToolRecipePath(deps, name);
+    const resolutionContext = getRegistrationResolutionContext(ctx, deps);
+    const toggleWithoutSource = observation.template === undefined && !input.from;
+    const persistedRecipe = observation.authoritative.recipe;
+    const recipeToPersist = toggleWithoutSource && persistedRecipe
+        ? { ...persistedRecipe, disabled: true }
+        : {
+            ...buildAuthoredRecipe(input, observation.existing, persistedRecipe),
+            disabled: true,
+        };
+    const { disabled: _omitted, ...validationRecipe } = recipeToPersist;
+    const candidate = RecipesDiscovery.admitUserRecipe(recipePath, resolutionContext, validationRecipe);
+    if (!candidate.validated || !candidate.tool) {
+        const sourceDiagnostic = observation.source
+            ? candidateAdmissionFailureText({ kind: "source", source: `${observation.source}`, diagnostics: `${candidate.diagnostics.join("; ")}`, summary: `${activeSkillSummary(resolutionContext)}` })
+            : candidateAdmissionFailureText({ kind: "recipe", diagnostics: `${candidate.diagnostics.join("; ")}` });
+        throw new Error(ExecutionOutput.formatToolText(sourceDiagnostic));
+    }
+    persistToolRecipe(deps, name, recipeToPersist);
+    const tools = deps.getTools();
+    tools.delete(name);
+    deps.setActiveTools(deps.getActiveTools().filter((toolName) => toolName !== name));
+    deps.notify(ctx, registryNoticeText("disabled", `${name}`), "info");
+    return {
+        content: [
+            textContent(ExecutionOutput.formatToolText(disabledToolReceiptText(`${name}`, `actors_tool_register name=${name} update=true disabled=false`))),
+        ],
+        details: {
+            callable_now: false,
+            disabled: true,
+            persisted: true,
+            source: observation.source ?? "template",
+            tool: name,
+        },
+    };
 }
 function registryDeletionText(name, result) {
     const budget = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
@@ -548,6 +630,15 @@ function executeRegisterToolUnlocked(params, ctx, deps) {
     if (deps.reservedToolNames.has(name)) {
         throw new Error(ExecutionOutput.formatToolText(reservedRegistrationNameText(`${name}`)));
     }
+    const disabledFlag = Object.hasOwn(input, "disabled")
+        ? input.disabled
+        : undefined;
+    if (disabledFlag !== undefined && typeof disabledFlag !== "boolean") {
+        throw new Error(ExecutionOutput.formatToolText(registryMetadataText({
+            field: "disabled",
+            result: "Tool disabled flag must be a boolean.",
+        })));
+    }
     if (typeof input.draft === "string" && input.draft.trim()) {
         return promoteDraftRecipe(name, input, ctx, deps);
     }
@@ -583,8 +674,18 @@ function executeRegisterToolUnlocked(params, ctx, deps) {
             source_modes: ["from", "template", "draft"],
             instruction: "retry actors_tool_register with one source field." })));
     }
+    if (disabledFlag === true) {
+        return disablePersistedTool(name, input, ctx, deps, {
+            source: requestedSource,
+            template,
+            existing,
+            authoritative,
+        });
+    }
     const recipePath = getToolRecipePath(deps, name);
     const authoredRecipe = buildAuthoredRecipe(input, existing, authoritative.recipe);
+    if (disabledFlag === false && Object.hasOwn(authoredRecipe, "disabled"))
+        delete authoredRecipe.disabled;
     const candidate = RecipesDiscovery.admitUserRecipe(recipePath, resolutionContext, authoredRecipe);
     if (!candidate.validated || !candidate.tool) {
         const sourceDiagnostic = requestedSource
@@ -593,6 +694,8 @@ function executeRegisterToolUnlocked(params, ctx, deps) {
         throw new Error(ExecutionOutput.formatToolText(sourceDiagnostic));
     }
     const activeBefore = deps.getActiveTools();
+    // A disabled persisted Recipe is not an active tool: a failed re-enable must not re-register its shape.
+    const rollbackEntry = authoritative.recipe?.disabled === true ? tools.get(name) : existing;
     let persisted = false;
     let activation;
     let cfg;
@@ -623,9 +726,9 @@ function executeRegisterToolUnlocked(params, ctx, deps) {
             else if (existsSync(recipePath))
                 unlinkSync(recipePath);
         }
-        if (existing) {
-            tools.set(name, existing);
-            deps.registerRuntimeTool(existing);
+        if (rollbackEntry) {
+            tools.set(name, rollbackEntry);
+            deps.registerRuntimeTool(rollbackEntry);
         }
         else {
             tools.delete(name);

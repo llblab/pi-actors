@@ -19,6 +19,20 @@ export interface CommandTemplateActorRecipeContext {
   role?: string;
 }
 
+/** Non-executing actor metadata: harness/model provenance for inspection and risk labeling, never execution authority. */
+export interface CommandTemplateActorProfile {
+  kind: "external_harness" | "builtin";
+  harness: string;
+  binary?: string;
+  harness_version?: string;
+  model?: string;
+  reasoning?: string;
+  capabilities?: string[];
+  isolation?: string;
+  auth_mode?: "native";
+  check_command?: string;
+}
+
 /** Declarative extraction of one leaf command's final answer from its stream or a written file. */
 export interface CommandTemplateResultExtract {
   from: "stdout" | "file";
@@ -52,6 +66,7 @@ export interface CommandTemplateObjectConfig {
   stdin?: string;
   env?: Record<string, string | null>;
   result_extract?: CommandTemplateResultExtract;
+  profile?: CommandTemplateActorProfile;
 }
 
 export type CommandTemplateValue =
@@ -329,6 +344,77 @@ export function assertValidCommandTemplateResultExtract(
   };
 }
 
+const COMMAND_TEMPLATE_PROFILE_KEYS: ReadonlySet<string> = new Set([
+  "kind",
+  "harness",
+  "binary",
+  "harness_version",
+  "model",
+  "reasoning",
+  "capabilities",
+  "isolation",
+  "auth_mode",
+  "check_command",
+]);
+
+/**
+ * Pure validator for non-executing actor profile metadata. Rejects unknown keys,
+ * enforces the two profile kinds, non-empty scalar fields, real capability
+ * sequences, and fails closed on any auth_mode other than "native".
+ */
+export function assertValidCommandTemplateProfile(
+  value: unknown,
+): CommandTemplateActorProfile {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Command template profile must be a plain object.");
+  const node = value as Record<string, unknown>;
+  for (const key of Object.keys(node)) {
+    if (!COMMAND_TEMPLATE_PROFILE_KEYS.has(key))
+      throw new Error(
+        `Unknown command template profile key: ${JSON.stringify(key)}`,
+      );
+  }
+  if (node.kind !== "external_harness" && node.kind !== "builtin")
+    throw new Error(
+      'Command template profile.kind must be "external_harness" or "builtin".',
+    );
+  if (typeof node.harness !== "string" || !node.harness.trim())
+    throw new Error(
+      "Command template profile.harness must be a non-empty string.",
+    );
+  for (const key of [
+    "binary",
+    "harness_version",
+    "model",
+    "reasoning",
+    "isolation",
+    "check_command",
+  ]) {
+    if (
+      node[key] !== undefined &&
+      (typeof node[key] !== "string" || !(node[key] as string).trim())
+    )
+      throw new Error(
+        `Command template profile.${key} must be a non-empty string when present.`,
+      );
+  }
+  if (node.capabilities !== undefined) {
+    if (
+      !Array.isArray(node.capabilities) ||
+      node.capabilities.length === 0 ||
+      !node.capabilities.every(
+        (item) => typeof item === "string" && item.trim(),
+      )
+    )
+      throw new Error(
+        "Command template profile.capabilities must be a non-empty array of non-empty strings.",
+      );
+  }
+  if (node.auth_mode !== undefined && node.auth_mode !== "native")
+    throw new Error('Command template profile.auth_mode must be "native".');
+  return node as unknown as CommandTemplateActorProfile;
+}
+
 const COMMAND_TEMPLATE_RISK_LABEL_ORDER: CommandTemplateRiskLabel[] = [
   "risk.shell",
   "risk.eval",
@@ -490,6 +576,10 @@ function getLeafCommandTemplateRiskLabels(
   const command = getExecutableName(parts[0]);
   const args = parts.slice(1);
   const labels = new Set<CommandTemplateRiskLabel>();
+  if (config.profile?.kind === "external_harness") {
+    labels.add("risk.network");
+    labels.add("risk.external_side_effect");
+  }
   if (["bash", "sh", "zsh", "fish"].includes(command) || command.endsWith(".sh")) {
     labels.add("risk.shell");
     if (hasAnyFlag(args, ["-c"])) labels.add("risk.eval");

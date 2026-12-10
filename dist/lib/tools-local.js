@@ -139,9 +139,9 @@ export function createRuntimeToolDefinition(cfg, exec) {
         label: cfg.name,
         description: cfg.description,
         parameters: Schema.objectSchema(paramSchema, required),
-        promptSnippet: isRecipe
+        promptSnippet: Prompts.formatToolPromptSnippet(cfg.description, () => isRecipe
             ? Prompts.formatRecipeToolPromptSnippet(cfg.recipe?.name ?? String(cfg.template), isAsyncRecipe)
-            : Prompts.formatRegisteredToolPromptSnippet(cfg.template),
+            : Prompts.formatRegisteredToolPromptSnippet(cfg.template)),
         async execute(toolCallId, params, signal, _onUpdate, ctx) {
             let dispatchEntered = false;
             const execute = (...args) => {

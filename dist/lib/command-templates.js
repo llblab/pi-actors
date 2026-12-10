@@ -158,6 +158,57 @@ export function assertValidCommandTemplateResultExtract(value) {
             : {}),
     };
 }
+const COMMAND_TEMPLATE_PROFILE_KEYS = new Set([
+    "kind",
+    "harness",
+    "binary",
+    "harness_version",
+    "model",
+    "reasoning",
+    "capabilities",
+    "isolation",
+    "auth_mode",
+    "check_command",
+]);
+/**
+ * Pure validator for non-executing actor profile metadata. Rejects unknown keys,
+ * enforces the two profile kinds, non-empty scalar fields, real capability
+ * sequences, and fails closed on any auth_mode other than "native".
+ */
+export function assertValidCommandTemplateProfile(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        throw new Error("Command template profile must be a plain object.");
+    const node = value;
+    for (const key of Object.keys(node)) {
+        if (!COMMAND_TEMPLATE_PROFILE_KEYS.has(key))
+            throw new Error(`Unknown command template profile key: ${JSON.stringify(key)}`);
+    }
+    if (node.kind !== "external_harness" && node.kind !== "builtin")
+        throw new Error('Command template profile.kind must be "external_harness" or "builtin".');
+    if (typeof node.harness !== "string" || !node.harness.trim())
+        throw new Error("Command template profile.harness must be a non-empty string.");
+    for (const key of [
+        "binary",
+        "harness_version",
+        "model",
+        "reasoning",
+        "isolation",
+        "check_command",
+    ]) {
+        if (node[key] !== undefined &&
+            (typeof node[key] !== "string" || !node[key].trim()))
+            throw new Error(`Command template profile.${key} must be a non-empty string when present.`);
+    }
+    if (node.capabilities !== undefined) {
+        if (!Array.isArray(node.capabilities) ||
+            node.capabilities.length === 0 ||
+            !node.capabilities.every((item) => typeof item === "string" && item.trim()))
+            throw new Error("Command template profile.capabilities must be a non-empty array of non-empty strings.");
+    }
+    if (node.auth_mode !== undefined && node.auth_mode !== "native")
+        throw new Error('Command template profile.auth_mode must be "native".');
+    return node;
+}
 const COMMAND_TEMPLATE_RISK_LABEL_ORDER = [
     "risk.shell",
     "risk.eval",
@@ -285,6 +336,10 @@ function getLeafCommandTemplateRiskLabels(config) {
     const command = getExecutableName(parts[0]);
     const args = parts.slice(1);
     const labels = new Set();
+    if (config.profile?.kind === "external_harness") {
+        labels.add("risk.network");
+        labels.add("risk.external_side_effect");
+    }
     if (["bash", "sh", "zsh", "fish"].includes(command) || command.endsWith(".sh")) {
         labels.add("risk.shell");
         if (hasAnyFlag(args, ["-c"]))

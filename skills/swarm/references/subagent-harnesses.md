@@ -1,0 +1,158 @@
+# Subagent Harnesses
+
+`subagent` is the one persistent subagent tool and the one machine-readable configuration of which harnesses and model profiles may be delegated to. It lives at `~/.pi/agent/recipes/subagent.json` and is seeded from the bundled `swarm/subagent` Recipe while the `swarm` Skill is active and that file is absent.
+
+- The authored `description` is projected into the host tool context for every session, so enrolled profiles and their limits are visible without copying them into memory.
+- `profile:enum(<ids>)` is the complete set of delegable profiles. A launch can name only those values; it cannot choose a model, reasoning level or permission flag, because pinned arguments live in each branch `template` and are never caller-overridable.
+- Each branch is selected by `when: "profile == <id>"`. One Recipe therefore dispatches to Pi itself and to any explicitly enrolled harness without kernel or Skill changes.
+- A `disabled: true` file stays persisted but exposes no tool. Deleting the file re-seeds the Pi-only starter at the next session start, so `disabled: true` is the durable off switch.
+
+Change this file through registration (`actors_tool_register name=subagent update=true ...`), not by hand while a session runs; the registry watcher reloads it and the tool follows the new schema.
+
+## Enrollment gate
+
+Enroll a harness only on explicit user instruction that states all of:
+
+1. the harness and its CLI binary,
+2. the model (or the explicit absence of a model choice),
+3. reasoning or effort level where the harness exposes one,
+4. the purpose and the permitted capability set (research, execution, review),
+5. the permission and isolation mode.
+
+Never auto-discover or auto-register an installed CLI because it happens to be present. Missing user intent is a question, not a default. Treat the enrollment as authority for those exact profiles only: a new model, effort level or permission mode inside an enrolled harness needs its own user instruction.
+
+## Read-only discovery and compliance audit
+
+Stay read-only while learning an interface:
+
+- `--version`, `--help`, subcommand `--help`, and the vendor's official documentation.
+- Read-only metadata commands such as `agy models`, `agy usage --output-format json`, `claude auth status`, `codex doctor`, `opencode auth list`, `pi --list-models`.
+- Never read or copy credential files, tokens or provider sessions.
+
+Refuse, and report honestly, when a harness needs unofficial OAuth adapters, token extraction, private inference endpoints, subscription workarounds, silent paid API fallback, or an unapproved permission-bypass flag. Native authentication managed by the CLI itself is the only supported mode.
+
+Dangerous bypass flags (for example `--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`) demand explicit approval at enrollment time and must never be reachable as caller arguments.
+
+## Turning a harness into a profile
+
+Move what memory or prose used to say into the configurator itself:
+
+- Every profile names its `harness` explicitly, so `pi` models never share a branch with an external binary.
+- Model, reasoning, sandbox, permission and output-format flags are pinned in the branch `template`, in the order the CLI expects.
+- Caller-exposed arguments stay semantic: `prompt`, `tools`, `cwd`. Anything else is caller input only if the user enrolled it.
+- One `when: "profile == <id>"` branch per profile plus `<id>` in the `profile:enum(...)` list.
+
+Register the whole configurator in one call:
+
+```text
+actors_tool_register name=subagent update=true async=true
+  description="Launch an enrolled subagent. Active profiles: pi, agy-neon-high."
+  args="profile:enum(pi,agy-neon-high)=pi,prompt:string,tools:string=,cwd:path=."
+  defaults={ "tools": "read,bash" }
+  template=[ ...branches... ]
+```
+
+`args` is a comma-separated declaration string, so defaults that themselves contain commas (a tools allowlist, a sentence) belong in the `defaults` object, never inline in `args`.
+
+Fields worth pinning per external branch:
+
+| Field | Use |
+| --- | --- |
+| `template` | Shell-free argv: binary, pinned model/effort/permission flags, then `{prompt}` where the CLI accepts it positionally. |
+| `stdin: "{prompt}"` | Prompt transport when the CLI reads stdin cleanly; avoids argv length limits for large briefs. |
+| `cwd: "{cwd}"` | Per-call working directory for harnesses that inherit the process cwd; the isolation boundary for parallel writers. |
+| `env` | `"NO_COLOR": "1"` style sets, and `null` unsets that remove ambient paid API keys so only native auth can answer. |
+| `timeout` | Authoritative wall-clock bound in milliseconds; the kernel kills the process tree. Ignore harness-internal timeout flags that exit `0` on expiry. |
+| `result_extract` | Final answer selection from `stdout` or a file: `format: "text" \| "json"`, `text_path`, optional `status_path` + `ok_values`, optional `error_path`. Missing file, invalid JSON or a failed status fails the launch instead of publishing a partial answer. |
+| `profile` | Non-executing metadata: `kind: "external_harness"`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode: "native"`, optional read-only `check_command`. |
+
+A registered Recipe carries its branches inline; a Recipe file written on disk may instead import the Pi branch from `swarm/subagent` to avoid copying the `pi -p` argv. Both stay one tool with one profile list. Immutable delivery-lineage variables are rejected in `env` and cannot be unset or overridden.
+
+## Smoke test
+
+Before trusting a profile:
+
+1. Register it and confirm the receipt reports `callable_now: true`.
+2. Launch a trivial, non-mutating prompt through that profile only.
+3. Read the completion: extracted answer present, unenrolled fields absent, exit status successful.
+4. On failure inspect the raw step streams for the harness's own diagnostic instead of retrying with wider flags.
+
+A response is not proof that the harness honored the sandbox, the model or the tool allowlist; check the recorded argv and the harness output when that distinction matters.
+
+## Lifecycle
+
+- **Update a profile:** re-register with `update=true` and the complete new branch plus its `enum` entry; the call replaces the file atomically.
+- **Remove a profile:** re-register without its branch and drop its id from `profile:enum(...)`. Callers can no longer select it.
+- **Disable / re-enable:** `actors_tool_register name=subagent update=true disabled=true` (or `false`). The Recipe and its branches stay saved.
+- **Delete:** `actors_tool_register name=subagent template=null`. The Pi starter is seeded again at the next session start if `swarm` stays active.
+- **Quota or health:** run the optional `check_command` yourself, read-only, and never make it part of a delegation.
+- **Parallel writes:** give each writer its own `cwd` (worktree or directory) or an artifact path the coordinator integrates; readers may share one stable directory.
+- **Recursion:** an actor launched by this tool cannot launch further actors; delivery lineage blocks it. Constrain external harnesses from recursive external delegation in the task card and bound every branch with `timeout`.
+- **Degradation:** a missing binary, expired native login, exhausted quota or malformed envelope fails the launch closed with diagnostics. Report it; do not silently fall back to a paid API key or an unenrolled profile.
+
+## Reference patterns
+
+Illustrative, not a closed list. Verify flags against the installed version before enrolling.
+
+Antigravity, `agy` 1.5.27 — `-p` takes the prompt as its value, JSON envelope on stdout, exit `0` even on internal failure:
+
+```json
+{
+  "label": "agy-neon-high",
+  "when": "profile == agy-neon-high",
+  "timeout": 600000,
+  "env": {
+    "NO_COLOR": "1",
+    "GEMINI_API_KEY": null,
+    "GOOGLE_API_KEY": null,
+    "GOOGLE_AI_API_KEY": null,
+    "ANTHROPIC_API_KEY": null,
+    "OPENAI_API_KEY": null
+  },
+  "template": "agy -p {prompt} --model gemini-4-neon-high --effort high --sandbox --disable-slash-commands --output-format json",
+  "result_extract": {
+    "from": "stdout",
+    "format": "json",
+    "text_path": "response",
+    "status_path": "status",
+    "ok_values": ["SUCCESS"]
+  },
+  "profile": {
+    "kind": "external_harness",
+    "harness": "antigravity",
+    "binary": "agy",
+    "harness_version": "1.5.27",
+    "model": "gemini-4-neon-high",
+    "reasoning": "high",
+    "capabilities": ["research", "execution"],
+    "isolation": "sandbox",
+    "auth_mode": "native",
+    "check_command": "agy usage --output-format json"
+  }
+}
+```
+
+`agy` has no working-directory flag (use `cwd: "{cwd}"`), no tool allowlist (soft-denies interactive tool prompts in print mode), no ephemeral flag (history persists), and its own print timeout exits `0`, so keep only the kernel `timeout`.
+
+Claude Code — `-p` is boolean and reads stdin:
+
+```text
+"stdin": "{prompt}", "template": "claude -p --model opus --effort high --no-session-persistence --tools Read,Grep,Glob --output-format json",
+"result_extract": { "from": "stdout", "format": "json", "text_path": "result", "error_path": "is_error" }, "env": { "ANTHROPIC_API_KEY": null }
+```
+
+Codex CLI — `exec` takes the prompt positionally or `-` for stdin, and `-o` writes the final message:
+
+```text
+"stdin": "{prompt}", "template": "codex exec - --model gpt-5 -c model_reasoning_effort=high -s workspace-write --ephemeral -o {state_dir}/final.md",
+"result_extract": { "from": "file", "path": "{state_dir}/final.md", "format": "text" }, "env": { "OPENAI_API_KEY": null }
+```
+
+OpenCode — plain text result:
+
+```text
+"template": "opencode run --model provider/model#high {prompt}",
+"result_extract": { "from": "stdout", "format": "text" }
+```
+
+Enrolled external profiles take part in ordinary single delegations and in multi-actor swarms under the same rules as Pi profiles: disjoint scopes, one writer per scope, isolated `cwd` for parallel writers, and one named integrator for synthesis.

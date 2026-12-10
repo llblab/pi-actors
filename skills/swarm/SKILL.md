@@ -39,6 +39,14 @@ Use `swarm/review-readiness` when the scope and ship claim are the inputs. It ha
 
 Use different lenses for breadth and repeated independent judges for confidence. Combine both only for high-stakes work where the added cost is justified. `swarm/subagent-*` Recipes are maintained composition components; start from a primary Recipe unless building an intentional custom composition.
 
+## Subagent tool and external harnesses
+
+`subagent` is both the persistent subagent tool and its configurator: the `description` and `profile:enum(...)` declare every enrolled Pi and external-harness profile, and the pinned flags in each `when` branch decide what one delegation may do. Keep it the single source of truth instead of repeating model or harness rules elsewhere, and prefer it over ad-hoc command strings when the profile set matters.
+
+Enroll, migrate, update, audit, smoke-test or disable a profile inside this Skill: see [subagent harnesses](./references/subagent-harnesses.md). Enroll an external harness only on explicit user instruction that names the harness, model, reasoning level, purpose and permission limits.
+
+Enrolled external profiles join single delegations and multi-actor or quorum swarms under the same rules as Pi profiles: disjoint scopes, one writer per scope, isolated `cwd` for parallel writers, and coordinator-owned synthesis.
+
 ## Coordinator protocol
 
 The coordinator owns the whole result even when participants choose local implementation details.

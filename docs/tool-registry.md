@@ -46,6 +46,23 @@ actors_tool_register name=repo_check template=null
 
 An empty `template` string is the equivalent deletion form. Do not delete registry files manually. Host-visible dynamic definitions may remain visible until reload because Pi cannot unregister them, but extension-local lookup rejects the deleted definition immediately. The runtime retains its observed host-declaration name/source-path provenance separately from active Recipe membership, allowing same-name recreation or restoration after temporary discovery loss. A different source-path replacement or normalized foreign name still blocks exposure, even inactive; namespacing is not ownership proof. This host metadata check cannot distinguish replacements with identical name/source metadata. `update=true` permits replacing an existing Recipe, never a foreign host tool. Invalid content fails before active mutation.
 
+Disable and re-enable a persisted definition without deleting it:
+
+```text
+actors_tool_register name=repo_check update=true disabled=true
+actors_tool_register name=repo_check update=true disabled=false
+```
+
+A disabled Recipe stays persisted, leaves the active tool set, and refuses `actors_spawn`. The toggle keeps the same locking, rollback and receipt semantics as any other update; do not edit the file by hand.
+
+A registered Recipe with an authored `description` projects that description into the host tool context as its `promptSnippet`, condensed to one line. Only when the description is absent or empty does the generic `Start async template recipe: <name>` form appear. This is presentation of the Recipe's own description, not a second registry or extra authority.
+
+## Bundled Skill bootstrap
+
+When the `swarm` Skill is active and `~/.pi/agent/recipes/subagent.json` does not exist, extension initialization seeds it as `{ "template": "swarm/subagent" }` through the same locked admission path as a manual registration. The seeded file then behaves like any other user Recipe: it resolves the bundled component by logical Skill identity, never by a filesystem path, and becomes the callable `subagent` tool for that session.
+
+The seed never overwrites an existing file — a customized, disabled or externally enrolled one stays untouched — and it skips the name when a host tool already claims it or the `swarm` Skill is inactive. There is no second registry entry and no hidden state: deleting the file re-seeds the starter at the next session start, so `disabled: true` is the durable off switch. Enrolling additional profiles into that file belongs to the `swarm` Skill.
+
 Ordinary tool registration resolves the effective delegated contract before persistence, then reports logical `source`, effective `required_args` / `optional_args`, and distinct `persisted`, `registry_active`, `host_registered`, `active_tool`, and `callable_now` states. A callable result points to the actual generated tool as the next action. An uncallable result names its `activation_boundary` and does not suggest spawn as a substitute. Treat the tool as callable in the current session only when `callable_now` is true; persistence alone is not activation proof. Ordinary tool-registration results omit raw persisted paths and executable template/config payloads; retained receipts deliberately return the reusable file path, never an executable body.
 
 ## Resolution

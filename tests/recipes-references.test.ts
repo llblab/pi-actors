@@ -980,6 +980,7 @@ test("Swarm capability pack exposes the exact migrated inventory", () => {
     "swarm/quorum-review",
     "swarm/research-synthesis",
     "swarm/review-readiness",
+    "swarm/subagent",
     "swarm/subagent-artifact",
     "swarm/subagent-checkpoint",
     "swarm/subagent-conflict-report",
@@ -1022,7 +1023,7 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
   const components = listSkillRecipes(packageSkillContext);
-  assert.equal(components.length, 49);
+  assert.equal(components.length, 50);
   for (const component of components) {
     const config = readPackageRecipe(component.file);
     assert.ok(config, `${component.identity} should resolve`);

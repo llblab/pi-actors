@@ -1,0 +1,36 @@
+{
+  "description": "Launch an enrolled subagent (async Run). Active profile: pi (default Pi subagent using current model/thinking, optional tools allowlist, optional cwd). Update this Recipe via actors_tool_register to add Pi model profiles or explicitly enrolled external CLI harnesses.",
+  "async": true,
+  "args": [
+    "profile:enum(pi)=pi",
+    "prompt:string",
+    "tools:string=",
+    "model:string",
+    "thinking:string",
+    "cwd:path=."
+  ],
+  "defaults": {
+    "model": "{current_model}",
+    "thinking": "{current_thinking}"
+  },
+  "cwd": "{cwd}",
+  "template": [
+    {
+      "label": "pi",
+      "when": "profile == pi",
+      "timeout": 600000,
+      "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} {prompt}",
+      "profile": {
+        "kind": "builtin",
+        "harness": "pi",
+        "binary": "pi",
+        "capabilities": [
+          "research",
+          "execution",
+          "review"
+        ],
+        "auth_mode": "native"
+      }
+    }
+  ]
+}

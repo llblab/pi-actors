@@ -1394,7 +1394,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["tools-spawn", ".*", 2],
       ["tools-local", ".*", 6],
       ["registry", ".*", 59],
-      ["runtime", ".*", 13, windows || process.platform === "darwin" ? 1 : 0],
+      ["runtime", ".*", 16, windows || process.platform === "darwin" ? 1 : 0],
       ["tools-response", ".*", 28],
       ["tools-inspect", ".*", 16],
       ["run-delivery", ".*", 61],
@@ -2449,7 +2449,7 @@ test("installed Skill Recipe QA matches the source capability inventory", async 
       ...args,
     ]);
     assert.deepEqual(JSON.parse(installed.stdout), JSON.parse(source.stdout));
-    assert.equal(JSON.parse(installed.stdout).total, 49);
+    assert.equal(JSON.parse(installed.stdout).total, 50);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -3,14 +3,19 @@
  * Zones: runtime coordination, registry loading, pi tools
  * Owns persisted tool loading, reserved-name guards, runtime registration, and warning notification
  */
-import { existsSync, watch } from "node:fs";
-import { basename, dirname } from "node:path";
+import { existsSync, mkdirSync, watch } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { withFileMutationLock, writeJsonAtomic } from "./file-state.js";
 import * as Identity from "./identity.js";
 import * as Paths from "./paths.js";
 import * as RecipesDiscovery from "./recipes-discovery.js";
 import * as RecipesReferences from "./recipes-references.js";
 import * as ToolsLocal from "./tools-local.js";
 import * as ToolsResponse from "./tools-response.js";
+/** Bundled logical Skill Recipes seeded as persistent user tools when absent. */
+export const DEFAULT_SKILL_TOOLS = Object.freeze([
+    Object.freeze({ from: "swarm/subagent", name: "subagent" }),
+]);
 export function createAutoToolsRuntime(deps) {
     const tools = new Map();
     const runtimeToolFingerprints = new Map();
@@ -155,6 +160,39 @@ export function createAutoToolsRuntime(deps) {
         }
         return text + "\n" + ToolsResponse.formatMarkdownField("instruction", "Next: fix or remove the listed Recipe files.") + "\n";
     }
+    /**
+     * Seeds persistent user tools from bundled logical Skill Recipes.
+     * Never overwrites an existing file (customized, disabled, or enrolled profiles) and
+     * never touches a name the host or kernel already claims. Best effort: loadTools
+     * remains the one owner of admission results and warnings.
+     */
+    function ensureDefaultSkillTools(resolutionContext) {
+        if (!resolutionContext)
+            return;
+        for (const entry of DEFAULT_SKILL_TOOLS) {
+            try {
+                if (!RecipesReferences.resolveRecipeReferencePath(entry.from, recipeRoot, resolutionContext.activeSkills))
+                    continue;
+                if (getToolNameBlocker(entry.name))
+                    continue;
+                const targetPath = join(recipeRoot, `${entry.name}.json`);
+                if (existsSync(targetPath))
+                    continue;
+                const authored = { template: entry.from };
+                mkdirSync(recipeRoot, { recursive: true });
+                withFileMutationLock(targetPath, () => {
+                    if (existsSync(targetPath))
+                        return;
+                    const candidate = RecipesDiscovery.admitUserRecipe(targetPath, resolutionContext, authored);
+                    if (candidate.validated && candidate.tool)
+                        writeJsonAtomic(targetPath, authored);
+                });
+            }
+            catch {
+                /* Bootstrap is best effort; a later session start retries from the observed tool state. */
+            }
+        }
+    }
     function loadTools(ctx, resolutionContext) {
         const warnings = [];
         const discovered = RecipesDiscovery.discoverRecipeSources([
@@ -202,6 +240,7 @@ export function createAutoToolsRuntime(deps) {
         }
     }
     return {
+        ensureDefaultSkillTools,
         getStatus: () => ({
             ...status,
             last_scan_counts: { ...status.last_scan_counts },

@@ -1,6 +1,6 @@
 # External Harness Actors
 
-Status: Architectural design and minor-release backlog intake (target: `2.1.0`, after the `2.0.0` release gate). None of the proposed Recipe fields (`cwd`, `stdin`, `env`, `result_extract`, `profile`), `actors_tool_register` `disabled` toggle, or Skill updates are implemented yet. [BACKLOG.md](../BACKLOG.md) is the canonical open-work surface.
+Status: Recipe primitives, registry lifecycle metadata and the unified `subagent` tool are implemented (E1–E4) and awaiting end-to-end stub-harness and live Antigravity acceptance (E5). Implemented: Recipe/Template Recipe fields `cwd`, `stdin`, `env`, `when` equality, `result_extract`, `profile`, the `actors_tool_register` `disabled` toggle, `description` → `promptSnippet` projection, automatic seeding of `~/.pi/agent/recipes/subagent.json` from the logical `swarm/subagent` component, and the `swarm` enrollment reference. [BACKLOG.md](../BACKLOG.md) is the canonical open-work surface; the acceptance gate is tracked there.
 
 ## Concept and Architectural Thesis
 
@@ -82,7 +82,7 @@ Semantics:
 
 ### 3. Declarative Actor Metadata (`profile`), Tool Enable/Disable (`disabled`), and `description` → `promptSnippet` Context Injection
 
-- **Recipe `description` injected into `<tools>` via `promptSnippet`:** Currently `lib/tools-local.ts:createRuntimeToolDefinition` discards `cfg.description` when building `promptSnippet` and emits a generic `"Start async template recipe: <name>"` string instead. Projecting an authored Recipe `description` directly into `promptSnippet` (normalized to concise single-line text, falling back to the generic format only when `description` is absent/empty) makes registered Recipe tools self-describing in Pi's system prompt exactly like Skill `description` entries in `<available_skills>` — eliminating the need to duplicate actor catalogs into external memory.
+- **Recipe `description` injected into `<tools>` via `promptSnippet`:** `lib/tools-local.ts:createRuntimeToolDefinition` projects an authored Recipe `description` as the tool's `promptSnippet` (condensed to one line), falling back to the generic `Start async template recipe: <name>` string only when the description is absent or empty. Registered Recipe tools are therefore self-describing in Pi's system prompt exactly like Skill `description` entries in `<available_skills>`, without duplicating actor catalogs into external memory.
 - **Atomic disable/enable via `actors_tool_register`:** `TemplateRecipeDefinition.disabled` already exists in `recipes-references.ts`, `recipes-discovery.ts`, and `async-runs.ts` (disabled Recipes remain persisted, are excluded from active tools, and refuse `actors_spawn`). Expose optional `disabled?: boolean` on `actors_tool_register` (with `update=true`) so agents can disable, re-enable, update, and delete enrolled actors atomically without editing Recipe files directly. Surface disabled Recipes distinctly in registry inspection without altering existing active-tool listing compatibility.
 - **Optional non-executing `profile` block on `TemplateRecipeDefinition`:** Machine-readable metadata separated from semantic model prose (`description`), validated at admission, projected read-only in Actor Inspector and `actors_inspect` (through existing privacy/redaction rules), and never used as execution authority:
 
@@ -108,7 +108,7 @@ Semantics:
 
 ### 4. Unknown-Field Diagnostics
 
-`readResolvedRecipeConfig` currently ignores unrecognized keys silently. Adding explicit unknown-key diagnostics in `validate-recipe.mjs` QA (and admission warnings where safe for backward compatibility) ensures misspelled declarative keys (`working_dir`, `env_vars`, `extract_result`) never fail silently.
+`readResolvedRecipeConfig` ignores unrecognized keys for backward compatibility; `skills/actors/scripts/validate-recipe.mjs` QA therefore reports unknown Recipe and command-template keys explicitly, so a misspelled declarative key (`working_dir`, `env_vars`, `extract_result`) fails validation instead of silently doing nothing.
 
 ## Declarative Contract Coverage Matrix
 

@@ -14,6 +14,11 @@ export interface RuntimeContext {
         notify(message: string, type?: "info" | "warning" | "error"): void;
     };
 }
+/** Bundled logical Skill Recipes seeded as persistent user tools when absent. */
+export declare const DEFAULT_SKILL_TOOLS: readonly Readonly<{
+    from: "swarm/subagent";
+    name: "subagent";
+}>[];
 export interface RuntimeToolActivation {
     active_tool: boolean;
     activation: "current_session" | "unverified";
@@ -49,6 +54,7 @@ export interface RecipeRegistryStatus {
     watched_root: string;
 }
 export interface ToolRegistryRuntime {
+    ensureDefaultSkillTools(resolutionContext?: RecipeResolutionContext): void;
     getStatus(): RecipeRegistryStatus;
     getToolStatus(name: string): Record<string, unknown> | undefined;
     getToolNameBlocker(name: string): string | undefined;

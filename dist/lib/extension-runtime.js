@@ -154,6 +154,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             const sessionId = getRunOwnerId(ctx);
             const resolutionContext = RecipeResolution.createRecipeResolutionContext(sessionId, ctx.cwd, RecipesReferences.createActiveSkillRecipeContext(skills));
             recipeResolutionContextsBySession.set(sessionId, resolutionContext);
+            runtime.ensureDefaultSkillTools(resolutionContext);
             runtime.loadTools(ctx, resolutionContext);
             return {
                 systemPrompt: `${systemPrompt}\n\n${Prompts.ONBOARDING_SYSTEM_PROMPT}`,

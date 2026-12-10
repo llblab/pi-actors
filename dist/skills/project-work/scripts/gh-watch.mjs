@@ -3,6 +3,32 @@
 /** Quiet GitHub CLI watcher: suppresses intermediate --watch ticks and prints only the final summary. */
 
 import { spawn } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { delimiter, join } from "node:path";
+
+function resolveGhInvocation(args) {
+  if (process.platform !== "win32") return { command: "gh", args };
+  const pathValue = Object.entries(process.env)
+    .find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
+  for (const entry of pathValue.split(delimiter).filter(Boolean)) {
+    const dir = entry.replace(/^"|"$/g, "");
+    for (const ext of [".exe", ".com", ".cmd", ".bat"]) {
+      const candidate = join(dir, `gh${ext}`);
+      try {
+        if (existsSync(candidate) && statSync(candidate).isFile()) {
+          if (ext === ".cmd" || ext === ".bat") {
+            return {
+              command: process.env.ComSpec || "cmd.exe",
+              args: ["/d", "/c", candidate, ...args],
+            };
+          }
+          return { command: candidate, args };
+        }
+      } catch {}
+    }
+  }
+  return { command: "gh", args };
+}
 
 function fail(message) {
   console.error(message);
@@ -44,7 +70,8 @@ function parseOptions(argv) {
 
 function runGh(args, { quietStdout }) {
   return new Promise((resolve) => {
-    const child = spawn("gh", args, {
+    const invocation = resolveGhInvocation(args);
+    const child = spawn(invocation.command, invocation.args, {
       stdio: ["ignore", quietStdout ? "ignore" : "pipe", "pipe"],
       shell: false,
     });

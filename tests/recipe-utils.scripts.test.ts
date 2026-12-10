@@ -304,7 +304,8 @@ test("gh-watch suppresses intermediate --watch ticks, prints only final summary,
       await writeFile(shim, `#!/bin/sh\nexec "${process.execPath}" "${fakeGhLogic}" "$@"\n`);
       await chmod(shim, 0o755);
     }
-    const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+    const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+    const env = { ...process.env, [pathKey]: `${binDir}${delimiter}${process.env[pathKey] ?? ""}` };
 
     const prPass = spawnSync(process.execPath, [ghWatchScript, "pr", "404", "--interval", "15"], { encoding: "utf8", env });
     assert.equal(prPass.status, 0, prPass.stderr);

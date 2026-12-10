@@ -3127,7 +3127,7 @@ test("Async runs apply declarative cwd, large stdin and env with lineage intact"
     const observed = JSON.parse(
       await readFile(join(stateDir, "stdout.txt"), "utf8"),
     );
-    assert.equal(observed.cwd, workRoot);
+    assert.equal(await realpath(observed.cwd), await realpath(workRoot));
     assert.equal(observed.marker, "context-ok");
     assert.equal(observed.openai, "undefined");
     assert.equal(observed.lineage, meta.delivery_owner_id);

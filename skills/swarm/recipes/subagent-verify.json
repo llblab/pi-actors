@@ -1,5 +1,11 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "claim:string",
     "evidence:string",
@@ -8,7 +14,9 @@
     "output_format:string",
     "model:string",
     "thinking:string",
-    "tools:string"
+    "tools:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "acceptance": "Separate proven, disproven, unknown, and missing evidence.",
@@ -16,8 +24,20 @@
     "output_format": "Markdown sections: Verdict, Evidence, Gaps, Confidence.",
     "model": "{current_model}",
     "thinking": "{current_thinking}",
-    "tools": ""
+    "tools": "",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "accept_output": "review_evidence",
-  "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Verify this claim against the provided evidence. Claim: {claim}. Evidence or artifact paths: {evidence}. Acceptance: {acceptance}. Evidence policy: {evidence_policy}. Begin the response with ACTOR_REVIEW_RESULT on its own line. Output format: {output_format}"
+  "template": {
+    "name": "runner",
+    "accept_output": "review_evidence",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "Verify this claim against the provided evidence. Claim: {claim}. Evidence or artifact paths: {evidence}. Acceptance: {acceptance}. Evidence policy: {evidence_policy}. Begin the response with ACTOR_REVIEW_RESULT on its own line. Output format: {output_format}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

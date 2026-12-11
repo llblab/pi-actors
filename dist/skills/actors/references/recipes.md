@@ -11,7 +11,7 @@ A Recipe is a reusable executable definition. Address a maintained component as 
 
 ## Actor profile metadata
 
-A Recipe or template node may declare a non-executing `profile` block (`kind`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode`, `check_command`) as machine-readable actor provenance for inspection and risk labeling; the runtime never executes it. An `external_harness` profile must declare an explicit `timeout` on its node or an enclosing node, allows `auth_mode: "native"` only, and adds `risk.network` / `risk.external_side_effect` labels to the Recipe. `actors_inspect` and Skill Recipe QA project it read-only under the existing privacy rules.
+A Recipe or template node may declare a non-executing `profile` block (`kind`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode`, `check_command`, `supports_tools_allowlist`) as machine-readable actor provenance for inspection and risk labeling; the runtime never executes it. An `external_harness` profile must declare an explicit `timeout` on its node or an enclosing node, allows `auth_mode: "native"` only, and adds `risk.network` / `risk.external_side_effect` labels to the Recipe. Imported harness primitives deep-merge their base `profile` with caller branch overrides and resolve `{placeholder}` fields against bound values. When a profile declares `supports_tools_allowlist: false`, passing a non-empty `tools` allowlist fails closed at admission and execution. `actors_inspect` and Skill Recipe QA project it read-only under the existing privacy rules.
 
 ## Execution context and dispatch
 
@@ -69,7 +69,7 @@ Wait for successful completion and check `message.txt` for `Hello from a Recipe.
 
 `actors/file-write` writes its stdin as received, in `create` (default; fails if the file exists), `overwrite` or `append` mode, creates parent directories and prints the path and byte count, which becomes the Run's output. Use it for a file that must live at your path or outlast the Run; every Run already keeps its own output.
 
-Imports are local definitions inside one execution graph. An imported child does not automatically make its Control contract the root Run's Control contract. Do not use imports merely to wrap one Recipe with defaults.
+Imports are local definitions inside one execution graph. Targets may use `<skill>/<recipe>`, explicit `.json`/`.md` paths, or `user/<stem>` (resolving `<recipeRoot>/<stem>.json` with an optional explicit `fallback` used only when the user file is absent; `disabled: true`, invalid files, and cycles always fail closed). An imported child does not automatically make its Control contract the root Run's Control contract. Do not use imports merely to wrap one Recipe with defaults.
 
 ## Caller and runtime ownership
 

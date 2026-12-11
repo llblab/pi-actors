@@ -2,6 +2,8 @@
 
 Status: Shipped in `2.1.0`. Implemented: Recipe/Template Recipe fields `cwd`, `stdin`, `env`, `when` equality, `result_extract`, `profile`, the `actors_tool_register` `disabled` toggle, Active Recipe Memory (`description` → `promptSnippet` projection into `<tools>`), automatic seeding of `~/.pi/agent/recipes/subagent.json` from the logical `swarm/subagent` component, `swarm`/`actors` Skill integration, deterministic source/packed stub-harness journeys, and live Antigravity `agy` JSON-envelope verification.
 
+Shipped follow-up (`2.2.0`): [subagent-composition.md](./subagent-composition.md) adds the multi-level composable subagent DSL (`imports` in `actors_tool_register`, bounded-default `swarm/harness-*` primitives, thin `subagent.json`, `supports_tools_allowlist` guard, and unified `user/subagent` routing across `swarm/*`).
+
 ## Concept and Architectural Thesis
 
 An **Actor** in `pi-actors` is an abstraction over a runnable local execution environment, not exclusively over a Pi session or model:

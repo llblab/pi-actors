@@ -24,6 +24,7 @@ export interface CommandTemplateActorProfile {
     isolation?: string;
     auth_mode?: "native";
     check_command?: string;
+    supports_tools_allowlist?: boolean;
 }
 /** Declarative extraction of one leaf command's final answer from its stream or a written file. */
 export interface CommandTemplateResultExtract {
@@ -129,8 +130,20 @@ export declare function assertValidCommandTemplateResultExtract(value: unknown):
  * sequences, and fails closed on any auth_mode other than "native".
  */
 export declare function assertValidCommandTemplateProfile(value: unknown): CommandTemplateActorProfile;
+/** Resolve `{placeholder}` tokens inside scalar profile fields against concrete non-empty values. */
+export declare function resolveProfilePlaceholders(profile: CommandTemplateActorProfile, values: Record<string, unknown>): CommandTemplateActorProfile;
+/** Fail closed when a non-empty `tools` allowlist targets a harness that cannot restrict tools. */
+export declare function assertProfileToolsAllowlistSupported(profile: CommandTemplateActorProfile | undefined, values: Record<string, unknown>, label?: string): void;
 export declare function normalizeCommandTemplateConfig(config: CommandTemplateConfig): CommandTemplateObjectConfig;
 export declare function resolveInheritedDefaultReferences(ownDefaults: Record<string, unknown> | undefined, inheritedDefaults: Record<string, unknown> | undefined, runtimeValues?: Record<string, unknown>): Record<string, unknown> | undefined;
+/**
+ * Scope outer runtime `params` when entering a nested imported Recipe node:
+ * 1. Keep only keys declared in the imported node's `args` (plus runtime/repeat keys),
+ *    preventing outer caller args such as `model` from leaking past a profile-pinned subagent.
+ * 2. When the node's own `defaults` bound a placeholder expression (such as `prompt: "Review {scope}..."`),
+ *    let that resolved binding shadow any same-named outer param.
+ */
+export declare function scopeNestedTemplateParams(params: Record<string, unknown>, nodeArgs: string[] | undefined, rawNodeDefaults: Record<string, unknown> | undefined, resolvedNodeDefaults: Record<string, unknown> | undefined, pinStaticLiterals?: boolean): Record<string, unknown>;
 export declare function resolveCommandTemplateRepeat(value: number | string | undefined, values?: Record<string, unknown>): number | undefined;
 export declare function isCommandTemplateRepeatPlaceholder(name: string): boolean;
 export declare function getCommandTemplateRepeatDefaults(index: number, repeat: number): Record<string, string>;

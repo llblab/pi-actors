@@ -1,5 +1,11 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "inputs:string",
     "mode:enum(consensus-first,risk-first)",
@@ -8,7 +14,9 @@
     "output_format:string",
     "model:string",
     "thinking:string",
-    "tools:string"
+    "tools:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "mode": "consensus-first",
@@ -17,8 +25,20 @@
     "output_format": "Markdown sections: Summary, Consensus, Minority Findings, Contradictions, Next Actions.",
     "model": "{current_model}",
     "thinking": "{current_thinking}",
-    "tools": ""
+    "tools": "",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "accept_output": "review_evidence",
-  "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Merge these subagent outputs using mode {mode}: {inputs}. Merge policy: {merge_policy}. Risk policy: {risk_policy}. Begin the response with ACTOR_REVIEW_RESULT on its own line. Output format: {output_format}"
+  "template": {
+    "name": "runner",
+    "accept_output": "review_evidence",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "Merge these subagent outputs using mode {mode}: {inputs}. Merge policy: {merge_policy}. Risk policy: {risk_policy}. Begin the response with ACTOR_REVIEW_RESULT on its own line. Output format: {output_format}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

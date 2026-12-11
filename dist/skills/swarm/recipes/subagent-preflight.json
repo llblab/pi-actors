@@ -1,18 +1,38 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "stage:string",
     "model:string",
     "thinking:string",
     "tools:string",
-    "output_format:string"
+    "output_format:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "stage": "subagent",
     "model": "{current_model}",
     "thinking": "{current_thinking}",
     "tools": "",
-    "output_format": "Reply exactly: ACTOR_PREFLIGHT_OK"
+    "output_format": "Reply exactly: ACTOR_PREFLIGHT_OK",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Preflight check for stage {stage}. Confirm this model, thinking level, and tool policy can start before expensive fanout. Do not inspect files. {output_format}"
+  "template": {
+    "name": "runner",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "Preflight check for stage {stage}. Confirm this profile, model, thinking level, and tool policy can start before expensive fanout. Do not inspect files. {output_format}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

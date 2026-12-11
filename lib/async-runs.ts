@@ -22,10 +22,11 @@ import { isDeepStrictEqual } from "node:util";
 
 import { Document } from "yaml";
 
-import type {
-  CommandTemplateActorProfile,
-  CommandTemplateFailureScope,
-  CommandTemplateValue,
+import {
+  assertProfileToolsAllowlistSupported,
+  type CommandTemplateActorProfile,
+  type CommandTemplateFailureScope,
+  type CommandTemplateValue,
 } from "./command-templates.ts";
 import { acquireFileMutationLock, mutationLockPath, withFileMutationLock, writeJsonAtomic, writeTextAtomic } from "./file-state.ts";
 import {
@@ -268,6 +269,7 @@ function launchNameIntent(caller: AsyncRunStartParams, resolved: AsyncRunStartPa
 }
 
 export interface AsyncRunStartOptions {
+  recipeRoot?: string;
   skillContext?: RecipesReferences.ActiveSkillRecipeContext;
   /** Kernel-only: save an on-the-fly template as a draft before publication, so the Run records where its definition lives. */
   captureDraftRecipe?: (launch: Readonly<{ run: string; values: Record<string, unknown>; artifacts?: Record<string, unknown> }>) => string;
@@ -282,10 +284,11 @@ function resolveRecipeFile(
     file,
     cwd,
     options.skillContext,
+    options.recipeRoot,
   );
   if (path) return path;
   throw new Error(
-    `Recipe reference not found. Use <skill>/<recipe> or an explicit .json/.md file path: ${file}`,
+    `Recipe reference not found. Use <skill>/<recipe>, user/<recipe>, or an explicit .json/.md file path: ${file}`,
   );
 }
 
@@ -300,6 +303,7 @@ function readRecipeFile(
     raw?.actor_context !== false && raw?.actor_context !== "off";
   const config = RecipesReferences.readResolvedRecipeConfig(path, [], {
     includeActorRecipeContext,
+    recipeRoot: options.recipeRoot,
     skillContext: options.skillContext,
   });
   if (!config) {
@@ -846,6 +850,10 @@ function startResolvedRun(resolvedParams: AsyncRunStartParams, params: AsyncRunS
     template: resolved.template,
     values,
   });
+  assertProfileToolsAllowlistSupported(
+    activeProfile,
+    { ...(startParams.defaults ?? {}), ...values },
+  );
   assertCurrentPlaceholderReferencesResolved(
     resolved.template,
     startParams.defaults,
@@ -894,6 +902,7 @@ function startResolvedRun(resolvedParams: AsyncRunStartParams, params: AsyncRunS
         ? RecipesReferences.buildRecipeContextRecords(
             recipeFile,
             options.skillContext,
+            options.recipeRoot,
           ).map((record, index) =>
             index === 0 &&
             startParams.launch_source === "tool" &&

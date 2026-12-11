@@ -1,5 +1,11 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "input:string",
     "artifact_path:path",
@@ -8,7 +14,9 @@
     "validation_policy:string",
     "model:string",
     "thinking:string",
-    "tools:string"
+    "tools:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "artifact_format": "Markdown with stable headings and preserved evidence.",
@@ -16,7 +24,19 @@
     "validation_policy": "List checks the caller should run before accepting the artifact; distinguish required checks from optional review.",
     "thinking": "{current_thinking}",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Prepare a durable artifact. Target path: {artifact_path}. Format: {artifact_format}. Write policy: {write_policy}. Validation policy: {validation_policy}. Input: {input}"
+  "template": {
+    "name": "runner",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "Prepare a durable artifact. Target path: {artifact_path}. Format: {artifact_format}. Write policy: {write_policy}. Validation policy: {validation_policy}. Input: {input}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

@@ -1,0 +1,41 @@
+{
+  "description": "Bounded-default Pi CLI subagent harness primitive (mechanism only; bind model, thinking, and policy in the importing profile).",
+  "async": true,
+  "args": [
+    "prompt:string",
+    "model:string",
+    "thinking:string",
+    "tools:string=",
+    "no_tools:bool=false",
+    "cwd:path=."
+  ],
+  "defaults": {
+    "model": "{current_model}",
+    "thinking": "{current_thinking}",
+    "tools": "",
+    "no_tools": false,
+    "cwd": "."
+  },
+  "template": {
+    "cwd": "{cwd}",
+    "timeout": 600000,
+    "env": {
+      "NO_COLOR": "1"
+    },
+    "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:} {tools} {no_tools?--no-tools:} {prompt}",
+    "profile": {
+      "kind": "builtin",
+      "harness": "pi",
+      "binary": "pi",
+      "model": "{model}",
+      "reasoning": "{thinking}",
+      "capabilities": [
+        "research",
+        "execution",
+        "review"
+      ],
+      "auth_mode": "native",
+      "supports_tools_allowlist": true
+    }
+  }
+}

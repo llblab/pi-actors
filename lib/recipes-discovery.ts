@@ -6,7 +6,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import * as CommandTemplates from "./command-templates.ts";
 import type { RegisteredTool } from "./config.ts";
@@ -192,6 +192,7 @@ function readDiscoveredRecipe(
   const id = RecipesReferences.getRecipeIdFromPath(file);
   try {
     const config = RecipesReferences.readResolvedRecipeConfig(file, [], {
+      ...(userRegistry ? { recipeRoot: root } : {}),
       skillContext: resolutionContext?.activeSkills,
     });
     const invalid = !config;
@@ -520,6 +521,7 @@ export function admitUserRecipe(
         ...(authoredRecipe
           ? { authoredEntry: { path: sourcePath, recipe: authoredRecipe } }
           : {}),
+        ...(userRegistry ? { recipeRoot: dirname(sourcePath) } : {}),
         skillContext: resolutionContext.activeSkills,
       },
     );

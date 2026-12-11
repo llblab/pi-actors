@@ -416,10 +416,18 @@ function qaOk(qaReport) {
   return qaReport.diagnostics.length === 0 && qaReport.warnings.length === 0;
 }
 
-function validateFile(file, qa = false, skillContext = packageSkillContext) {
+function validateFile(
+  file,
+  qa = false,
+  skillContext = packageSkillContext,
+  recipeRoot = undefined,
+) {
   try {
     const rawConfig = readRawRecipeConfig(file);
-    const config = readResolvedRecipeConfig(file, [], { skillContext });
+    const config = readResolvedRecipeConfig(file, [], {
+      ...(recipeRoot ? { recipeRoot } : {}),
+      skillContext,
+    });
     if (!config?.template)
       throw new Error("Recipe must define a non-empty template.");
     const expectedName = basename(file, extname(file));
@@ -474,9 +482,14 @@ export function validateRecipes(argv) {
   const scan = skills
     ? scanSkillRecipes(target)
     : { files: recipeFiles(target, all), failures: [], skillContext: packageSkillContext };
+  const skillQaRecipeRoot = skills
+    ? join(target, ".qa-empty-user-recipes")
+    : undefined;
   const results = [
     ...scan.failures,
-    ...scan.files.map((file) => validateFile(file, qa, scan.skillContext)),
+    ...scan.files.map((file) =>
+      validateFile(file, qa, scan.skillContext, skillQaRecipeRoot),
+    ),
   ];
   const failed = results.filter((result) => !result.ok).length;
   return {

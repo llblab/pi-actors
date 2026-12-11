@@ -1,5 +1,11 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "change:string",
     "conflict:string",
@@ -7,14 +13,28 @@
     "output_format:string",
     "model:string",
     "thinking:string",
-    "tools:string"
+    "tools:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "preserve_policy": "Describe what must be preserved, what can be discarded, and suggested resolver action.",
     "output_format": "Markdown sections: Conflict, My Changes, Other Changes, Preserve, Discard, Suggested Resolution, Risks.",
     "thinking": "{current_thinking}",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Write a bounded conflict report. My change: {change}. Conflict: {conflict}. Preserve policy: {preserve_policy}. Output format: {output_format}"
+  "template": {
+    "name": "runner",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "Write a bounded conflict report. My change: {change}. Conflict: {conflict}. Preserve policy: {preserve_policy}. Output format: {output_format}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

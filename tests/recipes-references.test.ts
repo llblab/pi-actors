@@ -452,7 +452,7 @@ test("Template Recipe imports require explicit paths and never use user shadowin
     );
     assert.throws(
       () => readResolvedRecipeConfig(parent),
-      /Recipe import must use <skill>\/<recipe> or an explicit \.json\/\.md file path/,
+      /Recipe import must use <skill>\/<recipe>, user\/<recipe>, or an explicit \.json\/\.md file path/,
     );
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -976,6 +976,11 @@ test("Swarm capability pack exposes the exact migrated inventory", () => {
     "swarm/architect",
     "swarm/checkpoint-continuation",
     "swarm/development-tasking",
+    "swarm/harness-agy",
+    "swarm/harness-claude",
+    "swarm/harness-codex",
+    "swarm/harness-opencode",
+    "swarm/harness-pi",
     "swarm/lens-review",
     "swarm/quorum-review",
     "swarm/research-synthesis",
@@ -1023,9 +1028,13 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
   const components = listSkillRecipes(packageSkillContext);
-  assert.equal(components.length, 52);
+  assert.equal(components.length, 57);
+  const emptyUserRoot = join(packageRoot, ".qa-empty-user-recipes");
   for (const component of components) {
-    const config = readPackageRecipe(component.file);
+    const config = readResolvedRecipeConfig(component.file, [], {
+      recipeRoot: emptyUserRoot,
+      skillContext: packageSkillContext,
+    });
     assert.ok(config, `${component.identity} should resolve`);
     assert.ok(config.template, `${component.identity} should define a template`);
   }
@@ -1588,6 +1597,188 @@ test("Template recipes reject invalid actor profiles at admission", async () => 
     assert.throws(
       () => readResolvedRecipeConfig(authMode),
       /profile\.auth_mode must be "native"/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Imported harness primitives deep-merge profile metadata and resolve concrete placeholders", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-harness-merge-"));
+  try {
+    const subagentPath = join(root, "subagent.json");
+    await writeFile(
+      subagentPath,
+      JSON.stringify({
+        async: true,
+        imports: {
+          pi: "swarm/harness-pi",
+          ext: "swarm/harness-agy",
+        },
+        args: [
+          "profile:enum(fast-worker,ext-sandbox)=fast-worker",
+          "prompt:string",
+          "cwd:path=.",
+          "tools:string=",
+        ],
+        template: [
+          {
+            label: "fast-worker",
+            when: "profile == fast-worker",
+            failure: "branch",
+            name: "pi",
+            values: {
+              model: "vendor-a/fast-model",
+              thinking: "high",
+              prompt: "{prompt}",
+              cwd: "{cwd}",
+              tools: "{tools}",
+            },
+            profile: {
+              check_command: "pi auth check --provider vendor-a",
+            },
+          },
+          {
+            label: "ext-sandbox",
+            when: "profile == ext-sandbox",
+            failure: "branch",
+            name: "ext",
+            values: {
+              model_id: "ext-model-high",
+              prompt: "{prompt}",
+              cwd: "{cwd}",
+            },
+            profile: {
+              reasoning: "high",
+            },
+          },
+        ],
+      }),
+    );
+    const resolved = readResolvedRecipeConfig(subagentPath, [], {
+      recipeRoot: root,
+      skillContext: packageSkillContext,
+    });
+    assert.ok(resolved);
+    const branches = (
+      Array.isArray(resolved.template)
+        ? resolved.template
+        : (resolved.template as Record<string, any>).template
+    ) as Array<Record<string, any>>;
+    assert.equal(branches.length, 2);
+    assert.deepEqual(branches[0]!.profile, {
+      kind: "builtin",
+      harness: "pi",
+      binary: "pi",
+      model: "vendor-a/fast-model",
+      reasoning: "high",
+      capabilities: ["research", "execution", "review"],
+      auth_mode: "native",
+      supports_tools_allowlist: true,
+      check_command: "pi auth check --provider vendor-a",
+    });
+    assert.deepEqual(branches[1]!.profile, {
+      kind: "external_harness",
+      harness: "antigravity",
+      binary: "agy",
+      model: "ext-model-high",
+      reasoning: "high",
+      isolation: "sandbox",
+      capabilities: ["research", "execution", "review"],
+      auth_mode: "native",
+      check_command: "agy usage --output-format json",
+      supports_tools_allowlist: false,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("user/<name> imports resolve user recipes, honor explicit fallback when absent, and fail closed on disabled, invalid, missing-without-fallback, or cyclic configs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-user-ref-"));
+  const userRoot = join(root, "user-recipes");
+  await mkdir(userRoot, { recursive: true });
+  try {
+    const reviewFile = join(packageRoot, "skills", "swarm", "recipes", "subagent-review.json");
+    const fallbackResolved = readResolvedRecipeConfig(reviewFile, [], {
+      recipeRoot: userRoot,
+      skillContext: packageSkillContext,
+    });
+    assert.equal(fallbackResolved?.defaults?.profile, "pi");
+
+    const noFallback = join(root, "no-fallback.json");
+    await writeFile(
+      noFallback,
+      JSON.stringify({
+        imports: { runner: "user/subagent" },
+        template: { name: "runner", values: { prompt: "hi" } },
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(noFallback, [], { recipeRoot: userRoot, skillContext: packageSkillContext }),
+      /User Recipe not found: user\/subagent/,
+    );
+
+    const userSubagent = join(userRoot, "subagent.json");
+    await writeFile(
+      userSubagent,
+      JSON.stringify({
+        async: true,
+        imports: { pi: "swarm/harness-pi" },
+        args: ["profile:enum(worker-a,worker-b)=worker-a", "prompt:string", "cwd:path=.", "tools:string="],
+        template: [
+          {
+            label: "worker-a",
+            when: "profile == worker-a",
+            failure: "branch",
+            name: "pi",
+            values: { model: "vendor-a/model-a", thinking: "high", prompt: "{prompt}", cwd: "{cwd}", tools: "{tools}" },
+          },
+          {
+            label: "worker-b",
+            when: "profile == worker-b",
+            failure: "branch",
+            name: "pi",
+            values: { model: "vendor-b/model-b", thinking: "medium", prompt: "{prompt}", cwd: "{cwd}", tools: "{tools}" },
+          },
+        ],
+      }),
+    );
+    const activeResolved = readResolvedRecipeConfig(reviewFile, [], {
+      recipeRoot: userRoot,
+      skillContext: packageSkillContext,
+    });
+    assert.equal(activeResolved?.defaults?.profile, "worker-a");
+
+    await writeFile(
+      userSubagent,
+      JSON.stringify({
+        disabled: true,
+        async: true,
+        template: "echo disabled",
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(reviewFile, [], { recipeRoot: userRoot, skillContext: packageSkillContext }),
+      /Imported or delegated Recipe is disabled/,
+    );
+
+    await writeFile(userSubagent, "{ not-json", "utf8");
+    assert.throws(
+      () => readResolvedRecipeConfig(reviewFile, [], { recipeRoot: userRoot, skillContext: packageSkillContext }),
+      /Recipe import not found|JSON|disabled|SyntaxError|Expected/,
+    );
+
+    await writeFile(
+      userSubagent,
+      JSON.stringify({
+        imports: { loop: "swarm/subagent-review" },
+        template: { name: "loop", values: { scope: "x" } },
+      }),
+    );
+    assert.throws(
+      () => readResolvedRecipeConfig(reviewFile, [], { recipeRoot: userRoot, skillContext: packageSkillContext }),
+      /Cyclic recipe import/,
     );
   } finally {
     await rm(root, { recursive: true, force: true });

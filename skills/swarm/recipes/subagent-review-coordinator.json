@@ -24,7 +24,11 @@
     "merge_policy:string",
     "evidence_policy:string",
     "risk_policy:string",
-    "output_format:string"
+    "output_format:string",
+    "reviewer_profile:string",
+    "verifier_profile:string",
+    "merger_profile:string",
+    "judge_profile:string"
   ],
   "defaults": {
     "lenses": [
@@ -45,7 +49,11 @@
     "reviewer_model": "{current_model}",
     "verifier_model": "{current_model}",
     "merger_model": "{current_model}",
-    "judge_model": "{current_model}"
+    "judge_model": "{current_model}",
+    "reviewer_profile": "{reviewer.defaults.profile}",
+    "verifier_profile": "{verifier.defaults.profile}",
+    "merger_profile": "{merger.defaults.profile}",
+    "judge_profile": "{judge.defaults.profile}"
   },
   "template": [
     {
@@ -60,7 +68,8 @@
             "stage": "reviewer",
             "model": "{reviewer_model}",
             "thinking": "{thinking}",
-            "tools": "{tools}"
+            "tools": "{tools}",
+            "profile": "{reviewer_profile}"
           }
         },
         {
@@ -71,7 +80,8 @@
             "stage": "verifier",
             "model": "{verifier_model}",
             "thinking": "{thinking}",
-            "tools": "{tools}"
+            "tools": "{tools}",
+            "profile": "{verifier_profile}"
           }
         },
         {
@@ -82,7 +92,8 @@
             "stage": "merger",
             "model": "{merger_model}",
             "thinking": "{thinking}",
-            "tools": "{tools}"
+            "tools": "{tools}",
+            "profile": "{merger_profile}"
           }
         },
         {
@@ -93,7 +104,8 @@
             "stage": "judge",
             "model": "{judge_model}",
             "thinking": "{thinking}",
-            "tools": "{tools}"
+            "tools": "{tools}",
+            "profile": "{judge_profile}"
           }
         }
       ]
@@ -114,7 +126,8 @@
           "thinking": "{thinking}",
           "tools": "{tools}",
           "evidence_policy": "{evidence_policy}",
-          "risk_policy": "{risk_policy}"
+          "risk_policy": "{risk_policy}",
+          "profile": "{reviewer_profile}"
         }
       }
     },
@@ -127,7 +140,8 @@
         "model": "{verifier_model}",
         "thinking": "{thinking}",
         "tools": "{tools}",
-        "evidence_policy": "{evidence_policy}"
+        "evidence_policy": "{evidence_policy}",
+        "profile": "{verifier_profile}"
       }
     },
     {
@@ -140,7 +154,8 @@
         "model": "{merger_model}",
         "thinking": "{thinking}",
         "tools": "{tools}",
-        "risk_policy": "{risk_policy}"
+        "risk_policy": "{risk_policy}",
+        "profile": "{merger_profile}"
       }
     },
     {
@@ -151,7 +166,8 @@
         "evidence": "Use previous reviewer, verifier, and merger outputs from stdin. Preserve complete/degraded/insufficient_data status.",
         "model": "{judge_model}",
         "thinking": "{thinking}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{judge_profile}"
       }
     },
     {
@@ -163,7 +179,8 @@
         "preservation_policy": "Preserve branch status and explicitly mark Status as complete, degraded, or insufficient_data. Include stable ACTOR_EVIDENCE_REF values from stdin in the Evidence section for every reviewer, verifier, merger, and judge source used. Do not claim complete when any required evidence reference is absent or inconsistent.",
         "model": "{merger_model}",
         "thinking": "{thinking}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{merger_profile}"
       }
     }
   ]

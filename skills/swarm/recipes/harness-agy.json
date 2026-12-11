@@ -1,0 +1,50 @@
+{
+  "description": "Un-enrolled bounded-default Antigravity CLI (agy) harness primitive (sandboxed, native auth, paid API keys unset, JSON result extraction; bind model_id in the importing profile).",
+  "async": true,
+  "args": [
+    "prompt:string",
+    "model_id:string",
+    "cwd:path=."
+  ],
+  "defaults": {
+    "cwd": "."
+  },
+  "template": {
+    "cwd": "{cwd}",
+    "timeout": 600000,
+    "env": {
+      "NO_COLOR": "1",
+      "GEMINI_API_KEY": null,
+      "GOOGLE_API_KEY": null,
+      "GOOGLE_AI_API_KEY": null,
+      "ANTHROPIC_API_KEY": null,
+      "OPENAI_API_KEY": null
+    },
+    "template": "agy -p {prompt} --model {model_id} --sandbox --disable-slash-commands --output-format json",
+    "result_extract": {
+      "from": "stdout",
+      "format": "json",
+      "status_path": "status",
+      "ok_values": [
+        "SUCCESS"
+      ],
+      "text_path": "response",
+      "error_path": "error"
+    },
+    "profile": {
+      "kind": "external_harness",
+      "harness": "antigravity",
+      "binary": "agy",
+      "model": "{model_id}",
+      "isolation": "sandbox",
+      "capabilities": [
+        "research",
+        "execution",
+        "review"
+      ],
+      "auth_mode": "native",
+      "check_command": "agy usage --output-format json",
+      "supports_tools_allowlist": false
+    }
+  }
+}

@@ -26,8 +26,9 @@ Callers should own model, thinking, concurrency, quorum, and mission policy. Rev
 
 ### Subagents and external harnesses
 
-- `swarm/subagent` — the starter behind the persistent `subagent` tool: one `profile:enum(...)` boundary and one pinned `when` branch per enrolled Pi or external-harness profile. See [external harness actors](./external-harness-actors.md).
-- `swarm/subagent-tools` — the maintained Pi subagent cell that composition Recipes reuse.
+- `swarm/subagent` — the starter behind the persistent `subagent` tool, composing `swarm/harness-pi` with one `profile:enum(...)` boundary. See [external harness actors](./external-harness-actors.md) and [subagent composition](./subagent-composition.md).
+- `swarm/harness-pi`, `swarm/harness-agy`, `swarm/harness-claude`, `swarm/harness-codex`, `swarm/harness-opencode` — un-enrolled bounded-default Level-1 harness primitives composed via `imports` (or bypassed with Level-0 custom inline branches).
+- `swarm/subagent-tools` and sibling `swarm/subagent-*` roles — maintained composition cells that import `user/subagent` (explicit fallback `swarm/subagent` only when absent) and route through enrolled `profile` entries.
 
 ### Files
 

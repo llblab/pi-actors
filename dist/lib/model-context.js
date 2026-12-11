@@ -3,7 +3,7 @@
  * Zones: pi session context, recipe inheritance
  * Owns current model/thinking extraction from Pi tool contexts and implicit command-template values.
  */
-import { shouldRunCommandTemplateNode, } from "./command-templates.js";
+import { resolveInheritedDefaultReferences, resolveProfilePlaceholders, scopeNestedTemplateParams, shouldRunCommandTemplateNode, } from "./command-templates.js";
 export const CURRENT_MODEL_VALUE_KEY = "current_model";
 export const CURRENT_THINKING_VALUE_KEY = "current_thinking";
 export function getCurrentModelPattern(ctx) {
@@ -86,15 +86,34 @@ export function pruneActiveTemplateNodes(value, scopeValues) {
     }
     if (!isRecord(value))
         return undefined;
-    const nodeDefaults = isRecord(value.defaults) ? value.defaults : undefined;
-    const nodeValues = nodeDefaults
-        ? { ...nodeDefaults, ...scopeValues }
-        : scopeValues;
+    const rawNodeDefaults = isRecord(value.defaults) ? value.defaults : undefined;
+    const resolvedNodeDefaults = resolveInheritedDefaultReferences(rawNodeDefaults, undefined, scopeValues);
+    const guardValues = {
+        ...(resolvedNodeDefaults ?? {}),
+        ...scopeValues,
+    };
     if ((typeof value.when === "boolean" || typeof value.when === "string") &&
-        !shouldRunCommandTemplateNode(value.when, nodeValues)) {
+        !shouldRunCommandTemplateNode(value.when, guardValues)) {
         return undefined;
     }
+    const nodeArgs = Array.isArray(value.args)
+        ? value.args.map(String)
+        : undefined;
+    const scopedParams = value.repeat === undefined
+        ? scopeNestedTemplateParams(scopeValues, nodeArgs, rawNodeDefaults, resolvedNodeDefaults)
+        : scopeValues;
+    const nodeValues = {
+        ...(resolvedNodeDefaults ?? {}),
+        ...scopedParams,
+    };
     const pruned = { ...value };
+    if (isRecord(value.profile) &&
+        (value.profile.kind === "builtin" ||
+            value.profile.kind === "external_harness") &&
+        typeof value.profile.harness === "string" &&
+        value.profile.harness.trim()) {
+        pruned.profile = resolveProfilePlaceholders(value.profile, nodeValues);
+    }
     if (Object.hasOwn(value, "template")) {
         const nextTemplate = pruneActiveTemplateNodes(value.template, nodeValues);
         if (nextTemplate === undefined ||
@@ -151,9 +170,34 @@ function collectDirectPlaceholderNames(value, names = new Set()) {
     }
     return names;
 }
+function collectConcreteBoundKeys(value, bound = new Set()) {
+    if (Array.isArray(value)) {
+        for (const item of value)
+            collectConcreteBoundKeys(item, bound);
+        return bound;
+    }
+    if (!isRecord(value))
+        return bound;
+    if (isRecord(value.defaults)) {
+        for (const [key, entry] of Object.entries(value.defaults)) {
+            if (typeof entry === "string" && entry.trim() && !/\{[^{}]+\}/.test(entry)) {
+                bound.add(key);
+            }
+        }
+    }
+    for (const [key, child] of Object.entries(value)) {
+        if (key === "defaults" || key === "profile")
+            continue;
+        collectConcreteBoundKeys(child, bound);
+    }
+    return bound;
+}
 /** Fixed-point placeholder names reachable from active template nodes through visible defaults. */
 export function collectReferencedPlaceholderNames(activeTemplate, topDefaults) {
     const names = collectDirectPlaceholderNames(activeTemplate);
+    const locallyBound = collectConcreteBoundKeys(activeTemplate);
+    for (const key of locallyBound)
+        names.delete(key);
     const defaultMaps = [
         ...(topDefaults ? [topDefaults] : []),
         ...collectDefaultMaps(activeTemplate),
@@ -174,7 +218,7 @@ export function collectReferencedPlaceholderNames(activeTemplate, topDefaults) {
             const next = new Set();
             extractPlaceholderNames(entry, next);
             for (const referenced of next) {
-                if (!names.has(referenced)) {
+                if (!locallyBound.has(referenced) && !names.has(referenced)) {
                     names.add(referenced);
                     queue.push(referenced);
                 }
@@ -210,7 +254,7 @@ function distinctNonEmptyStrings(values) {
         ...new Set(values
             .filter((value) => typeof value === "string")
             .map((value) => value.trim())
-            .filter(Boolean)),
+            .filter((value) => Boolean(value) && !/\{[^{}]+\}/.test(value))),
     ];
 }
 /** Return the single active actor profile declared on the active `when`-pruned branch, if unambiguous. */

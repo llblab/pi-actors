@@ -1,0 +1,47 @@
+{
+  "description": "Un-enrolled bounded-default Claude Code CLI harness primitive (stdin prompt, native auth, ANTHROPIC_API_KEY unset, JSON result extraction; bind model_id and effort in the importing profile).",
+  "async": true,
+  "args": [
+    "prompt:string",
+    "model_id:string",
+    "effort:string=",
+    "tools:string=",
+    "cwd:path=."
+  ],
+  "defaults": {
+    "effort": "",
+    "tools": "",
+    "cwd": "."
+  },
+  "template": {
+    "cwd": "{cwd}",
+    "stdin": "{prompt}",
+    "timeout": 600000,
+    "env": {
+      "NO_COLOR": "1",
+      "ANTHROPIC_API_KEY": null
+    },
+    "template": "claude -p --model {model_id} {effort?--effort:} {effort} --no-session-persistence {tools?--tools:} {tools} --output-format json",
+    "result_extract": {
+      "from": "stdout",
+      "format": "json",
+      "text_path": "result",
+      "error_path": "is_error"
+    },
+    "profile": {
+      "kind": "external_harness",
+      "harness": "claude",
+      "binary": "claude",
+      "model": "{model_id}",
+      "reasoning": "{effort}",
+      "capabilities": [
+        "research",
+        "execution",
+        "review"
+      ],
+      "auth_mode": "native",
+      "check_command": "claude auth status",
+      "supports_tools_allowlist": true
+    }
+  }
+}

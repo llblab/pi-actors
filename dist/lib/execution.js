@@ -523,6 +523,8 @@ async function executeRetriableTemplateConfig(normalized, inherited, params, exe
 /** Resolve one node's declarative cwd against its base; fail closed unless it is an existing directory. */
 function resolveTemplateWorkingDirectory(value, base) {
     const trimmed = value.trim();
+    if (trimmed === ".")
+        return base;
     let resolved;
     if (trimmed === "~")
         resolved = homedir();
@@ -547,6 +549,7 @@ function resolveTemplateWorkingDirectory(value, base) {
 async function executeTemplateConfig(config, inherited, params, exec, cwd, signal, stdin, env, isRoot, inheritedActorRecipeContext) {
     const normalized = CommandTemplates.normalizeCommandTemplateConfig(config);
     const normalizedDefaults = CommandTemplates.resolveInheritedDefaultReferences(normalized.defaults, inherited.defaults, params);
+    const effectiveAcceptOutput = normalized.accept_output ?? inherited.accept_output;
     const context = {
         ...(inherited.args !== undefined ? { args: inherited.args } : {}),
         ...(inherited.defaults !== undefined
@@ -556,8 +559,18 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         ...(mergeDefaults(inherited.defaults, normalizedDefaults)
             ? { defaults: mergeDefaults(inherited.defaults, normalizedDefaults) }
             : {}),
+        ...(effectiveAcceptOutput !== undefined
+            ? { accept_output: effectiveAcceptOutput }
+            : {}),
     };
-    const actorRecipeContext = normalized.actorRecipeContext ?? inheritedActorRecipeContext;
+    const isExecutionBackendContext = (ctx) => Boolean(ctx &&
+        (ctx.name === "subagent" ||
+            ctx.name?.startsWith("harness-") ||
+            normalized.profile !== undefined));
+    const actorRecipeContext = inheritedActorRecipeContext &&
+        isExecutionBackendContext(normalized.actorRecipeContext)
+        ? inheritedActorRecipeContext
+        : normalized.actorRecipeContext ?? inheritedActorRecipeContext;
     const controlValues = { ...(context.defaults ?? {}), ...params };
     await applyDelay(normalized.delay, controlValues, signal);
     if (!CommandTemplates.shouldRunCommandTemplateNode(normalized.when, controlValues)) {
@@ -569,14 +582,20 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
             skipped: true,
         };
     }
+    const isImportedNode = normalized.actorRecipeContext?.role === "import";
+    const nodeParams = isImportedNode && normalized.repeat === undefined
+        ? CommandTemplates.scopeNestedTemplateParams(params, normalized.args, normalized.defaults, normalizedDefaults, true)
+        : params;
+    const scopedControlValues = { ...(context.defaults ?? {}), ...nodeParams };
     getFailureScope(normalized);
     const expansionValues = {
         ...CommandTemplates.getCommandTemplateDefaults({
             ...normalized,
             ...context,
         }),
-        ...params,
+        ...nodeParams,
     };
+    CommandTemplates.assertProfileToolsAllowlistSupported(normalized.profile, expansionValues, normalized.label);
     const effectiveCwd = typeof normalized.cwd === "string" && normalized.cwd.trim()
         ? resolveTemplateWorkingDirectory(CommandTemplates.substituteCommandTemplateToken(normalized.cwd, expansionValues, "command template cwd"), cwd)
         : cwd;
@@ -596,7 +615,7 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         effectiveEnv = expanded;
     }
     if (normalized.repeat !== undefined) {
-        const repeat = CommandTemplates.resolveCommandTemplateRepeat(normalized.repeat, { ...(context.defaults ?? {}), ...params });
+        const repeat = CommandTemplates.resolveCommandTemplateRepeat(normalized.repeat, scopedControlValues);
         if (repeat === undefined)
             throw new Error("Command template repeat could not be resolved.");
         if (normalized.parallel === true)
@@ -622,23 +641,23 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
                 : {}),
             ...(normalized.failure !== undefined ? { failure: normalized.failure } : {}),
             template: repeatedSteps,
-        }, context, params, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, isRoot, actorRecipeContext);
+        }, context, nodeParams, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, isRoot, actorRecipeContext);
     }
     if (normalized.retry !== undefined &&
         (Array.isArray(normalized.template) || normalized.recover !== undefined)) {
-        return executeRetriableTemplateConfig(normalized, context, params, exec, cwd, signal, stdin, env, isRoot, actorRecipeContext);
+        return executeRetriableTemplateConfig(normalized, context, nodeParams, exec, cwd, signal, stdin, env, isRoot, actorRecipeContext);
     }
     if (normalized.template &&
         typeof normalized.template === "object" &&
         !Array.isArray(normalized.template)) {
-        return executeTemplateConfig(normalized.template, context, params, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext);
+        return executeTemplateConfig(normalized.template, context, nodeParams, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext);
     }
     if (!Array.isArray(normalized.template)) {
         const leaf = { ...normalized, ...context };
-        const invocation = CommandTemplates.buildCommandTemplateInvocation(leaf, params, cwd, { emptyMessage: "Tool template produced an empty command." });
+        const invocation = CommandTemplates.buildCommandTemplateInvocation(leaf, nodeParams, cwd, { emptyMessage: "Tool template produced an empty command." });
         const evidenceContext = {
-            ...(normalized.accept_output
-                ? { acceptOutput: normalized.accept_output }
+            ...(effectiveAcceptOutput
+                ? { acceptOutput: effectiveAcceptOutput }
                 : {}),
             ...(normalized.label ? { label: normalized.label } : {}),
             ...(typeof controlValues.index === "string"
@@ -661,10 +680,11 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
                 ? { retry: normalizeRetry(normalized.retry, controlValues) }
                 : {}),
         });
-        let result = await applyOutputAcceptancePolicy(rawResult, normalized.accept_output);
+        let result = rawResult;
         if (result.code === 0 && normalized.result_extract !== undefined) {
             result = await applyCommandTemplateResultExtract(normalized.result_extract, rawResult, effectiveCwd, expansionValues);
         }
+        result = await applyOutputAcceptancePolicy(result, effectiveAcceptOutput);
         return {
             branches: [],
             commands: [formatInvocationDetail(invocation)],
@@ -679,7 +699,7 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         assertParallelBranchLimit(steps.length);
         const concurrency = normalizeConcurrency(normalized.concurrency, controlValues, steps.length);
         const minSuccessful = normalizeMinSuccessful(normalized.min_successful, controlValues, steps.length);
-        const branchResults = await mapConcurrent(steps, concurrency, (step) => executeTemplateConfig(step, context, params, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext));
+        const branchResults = await mapConcurrent(steps, concurrency, (step) => executeTemplateConfig(step, context, nodeParams, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext));
         const branchPipelineStdouts = await Promise.all(branchResults.map((item) => resolvePipelineStdout(item.result)));
         for (const [index, item] of branchResults.entries()) {
             if (item.result.stdoutTruncated && branchPipelineStdouts[index] === undefined) {
@@ -805,7 +825,7 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
     let executedStepCount = 0;
     let soleSwallowedFailure;
     for (const [stepIndex, step] of steps.entries()) {
-        const executed = await executeTemplateConfig(step, context, params, exec, effectiveCwd, signal, nextStdin, effectiveEnv, false, actorRecipeContext);
+        const executed = await executeTemplateConfig(step, context, nodeParams, exec, effectiveCwd, signal, nextStdin, effectiveEnv, false, actorRecipeContext);
         branches.push(...executed.branches);
         commands.push(...executed.commands);
         failures.push(...executed.failures);

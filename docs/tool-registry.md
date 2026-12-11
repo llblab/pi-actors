@@ -101,3 +101,4 @@ Use `actors_tool_register from=<skill>/<recipe> defaults={...}` for one maintain
 - [Template Recipes](./template-recipes.md)
 - [Recipe library](./recipe-library.md)
 - [Runs](./async-runs.md)
+- [Subagent and Swarm Composition](./subagent-composition.md)

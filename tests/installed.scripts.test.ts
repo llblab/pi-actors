@@ -1148,11 +1148,11 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       "music_player",
     ]);
     assert.deepEqual(loaded.tools.map((tool: any) => tool.properties), [
-      ["args", "async", "defaults", "description", "disabled", "draft", "from", "name", "template", "update"],
+      ["args", "async", "defaults", "description", "disabled", "draft", "from", "imports", "name", "template", "update"],
       ["artifacts", "as", "recipe", "template", "transport_context", "values", "verbose"],
       ["action", "input", "target", "verbose"],
       ["run"],
-      ["args", "async", "defaults", "description", "disabled", "draft", "from", "name", "template", "update"],
+      ["args", "async", "defaults", "description", "disabled", "draft", "from", "imports", "name", "template", "update"],
       ["artifacts", "as", "recipe", "template", "transport_context", "values", "verbose"],
       ["action", "input", "target", "verbose"],
       ["run"],
@@ -2449,7 +2449,7 @@ test("installed Skill Recipe QA matches the source capability inventory", async 
       ...args,
     ]);
     assert.deepEqual(JSON.parse(installed.stdout), JSON.parse(source.stdout));
-    assert.equal(JSON.parse(installed.stdout).total, 52);
+    assert.equal(JSON.parse(installed.stdout).total, 57);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

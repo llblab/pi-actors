@@ -8,6 +8,7 @@ import * as CommandTemplates from "./command-templates.ts";
 export declare const MAX_RECIPE_FILE_BYTES: number;
 export interface TemplateRecipeImportBinding {
     from?: string;
+    fallback?: string;
     defaults?: Record<string, unknown>;
     values?: Record<string, unknown>;
 }
@@ -69,6 +70,7 @@ export interface ReadResolvedRecipeConfigOptions {
         recipe: Record<string, unknown>;
     };
     includeActorRecipeContext?: boolean;
+    recipeRoot?: string;
     skillContext?: ActiveSkillRecipeContext;
 }
 export declare const RUNTIME_OWNED_RECIPE_INPUT_NAMES: readonly string[];
@@ -85,15 +87,16 @@ export declare function createActiveSkillRecipeContext(skills: ActiveSkillRecipe
 export declare const EMPTY_ACTIVE_SKILL_RECIPE_CONTEXT: ActiveSkillRecipeContext;
 export declare function getActiveSkillRecipeNamespaces(context: ActiveSkillRecipeContext): Record<string, string[]>;
 export declare function resolveRecipePath(value: string, baseDir?: string): string;
-export declare function resolveRecipeReferencePath(value: unknown, baseDir?: string, context?: ActiveSkillRecipeContext): string | undefined;
+export declare function resolveRecipeReferencePath(value: unknown, baseDir?: string, context?: ActiveSkillRecipeContext, recipeRoot?: string): string | undefined;
 export declare function getRecipePath(value: unknown, baseDir?: string, context?: ActiveSkillRecipeContext): string | undefined;
+export declare function isValidRecipeTemplateValue(value: unknown): boolean;
 export declare function diagnoseRawRecipeConfigFailure(path: string): string | undefined;
 /** Decode already selected text with the raw Recipe grammar; performs no path lookup or admission. */
 export declare function parseRawRecipeConfigText(path: string, content: string): Record<string, unknown> | undefined;
 export declare function readRawRecipeConfig(path: string): Record<string, unknown> | undefined;
 export declare function getRecipeIdFromPath(file: string): string;
 export declare function readResolvedRecipeConfig(file: string, stack?: string[], options?: ReadResolvedRecipeConfigOptions): TemplateRecipeConfig | undefined;
-export declare function buildRecipeContextRecords(file: string, context?: ActiveSkillRecipeContext): TemplateRecipeContextRecord[];
+export declare function buildRecipeContextRecords(file: string, context?: ActiveSkillRecipeContext, recipeRoot?: string): TemplateRecipeContextRecord[];
 export declare function getRecipeTemplate(value: unknown): CommandTemplateValue | undefined;
 export declare function isRecipeReference(value: unknown): boolean;
 export declare function isAsyncRecipeReference(value: unknown): boolean;

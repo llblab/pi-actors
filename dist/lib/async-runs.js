@@ -9,6 +9,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { Document } from "yaml";
+import { assertProfileToolsAllowlistSupported, } from "./command-templates.js";
 import { acquireFileMutationLock, mutationLockPath, withFileMutationLock, writeJsonAtomic, writeTextAtomic } from "./file-state.js";
 import { CURRENT_MODEL_VALUE_KEY, CURRENT_THINKING_VALUE_KEY, collectReferencedPlaceholderNames, describeActiveActorProfile, describeCurrentPolicyProvenance, pruneActiveTemplateNodes, } from "./model-context.js";
 import { RUN_LAUNCH_REQUEST_BODY_MAX_BYTES, RUN_LAUNCH_REQUEST_MAX, RUN_RECORD_READ_MAX_BYTES } from "./limits.js";
@@ -112,10 +113,10 @@ function launchNameIntent(caller, resolved) {
     return { requested, recipe };
 }
 function resolveRecipeFile(file, cwd, options) {
-    const path = RecipesReferences.resolveRecipeReferencePath(file, cwd, options.skillContext);
+    const path = RecipesReferences.resolveRecipeReferencePath(file, cwd, options.skillContext, options.recipeRoot);
     if (path)
         return path;
-    throw new Error(`Recipe reference not found. Use <skill>/<recipe> or an explicit .json/.md file path: ${file}`);
+    throw new Error(`Recipe reference not found. Use <skill>/<recipe>, user/<recipe>, or an explicit .json/.md file path: ${file}`);
 }
 function readRecipeFile(file, cwd, options) {
     const path = resolveRecipeFile(file, cwd, options);
@@ -123,6 +124,7 @@ function readRecipeFile(file, cwd, options) {
     const includeActorRecipeContext = raw?.actor_context !== false && raw?.actor_context !== "off";
     const config = RecipesReferences.readResolvedRecipeConfig(path, [], {
         includeActorRecipeContext,
+        recipeRoot: options.recipeRoot,
         skillContext: options.skillContext,
     });
     if (!config) {
@@ -623,6 +625,7 @@ function startResolvedRun(resolvedParams, params, cwd, options, direct) {
         template: resolved.template,
         values,
     });
+    assertProfileToolsAllowlistSupported(activeProfile, { ...(startParams.defaults ?? {}), ...values });
     assertCurrentPlaceholderReferencesResolved(resolved.template, startParams.defaults, values, modelPolicy);
     const singletonValues = Object.fromEntries([...declaredArgs].filter((key) => !FLAT_SINGLETON_EXECUTION_KEYS.includes(key)).map((key) => [key, values[key]]));
     const declaredArtifacts = resolveArtifactPaths(startParams.artifacts, { ...(startParams.defaults || {}), ...values });
@@ -660,7 +663,7 @@ function startResolvedRun(resolvedParams, params, cwd, options, direct) {
         const includeActorRecipeContext = startParams.actor_context !== false &&
             startParams.actor_context !== "off";
         const recipeContextRecords = recipeFile && includeActorRecipeContext
-            ? RecipesReferences.buildRecipeContextRecords(recipeFile, options.skillContext).map((record, index) => index === 0 &&
+            ? RecipesReferences.buildRecipeContextRecords(recipeFile, options.skillContext, options.recipeRoot).map((record, index) => index === 0 &&
                 startParams.launch_source === "tool" &&
                 record.source_kind === "explicit_file_recipe"
                 ? {

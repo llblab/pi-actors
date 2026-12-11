@@ -21,6 +21,7 @@ const MAX_RECIPE_IMPORT_DEPTH = 32;
 
 export interface TemplateRecipeImportBinding {
   from?: string;
+  fallback?: string;
   defaults?: Record<string, unknown>;
   values?: Record<string, unknown>;
 }
@@ -96,6 +97,7 @@ export interface TemplateRecipeContextRecord {
 export interface ReadResolvedRecipeConfigOptions {
   authoredEntry?: { path: string; recipe: Record<string, unknown> };
   includeActorRecipeContext?: boolean;
+  recipeRoot?: string;
   skillContext?: ActiveSkillRecipeContext;
 }
 
@@ -243,14 +245,43 @@ function skillRecipeCandidates(
   return candidates;
 }
 
+const USER_RECIPE_REFERENCE = /^user\/([^/:\\]+)$/;
+
+function userRecipeCandidates(
+  value: string,
+  recipeRoot: string,
+): { candidates: string[]; existing: string[]; stem: string } | undefined {
+  const match = USER_RECIPE_REFERENCE.exec(value);
+  if (!match) return undefined;
+  const stem = match[1];
+  if (!stem || stem === "." || stem === "..") {
+    throw new Error(`Invalid user Recipe reference: ${value}`);
+  }
+  const candidates = ["json", "md"].map((extension) =>
+    resolve(recipeRoot, `${stem}.${extension}`),
+  );
+  const existing = candidates.filter((candidate) => existsSync(candidate));
+  if (existing.length > 1) {
+    throw new Error(
+      `User Recipe stem collision: user/${stem} has both .json and .md files`,
+    );
+  }
+  return { candidates, existing, stem };
+}
+
 function recipeReferenceCandidates(
   value: string,
   baseDir: string,
   context: ActiveSkillRecipeContext,
+  recipeRoot = Paths.getRecipeRoot(),
 ): string[] | undefined {
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   assertRecipeReferencePrefixWasNotRemoved(trimmed);
+  const userRef = userRecipeCandidates(trimmed, recipeRoot);
+  if (userRef) {
+    return userRef.existing.length > 0 ? userRef.existing : undefined;
+  }
   if (trimmed.endsWith(".json") || trimmed.endsWith(".md")) {
     return [resolve(baseDir, trimmed)];
   }
@@ -310,23 +341,57 @@ function resolveRecipeImportPath(
   value: string,
   recipeDir: string,
   context: ActiveSkillRecipeContext,
+  recipeRoot = Paths.getRecipeRoot(),
 ): string {
-  const candidates = recipeReferenceCandidates(value, recipeDir, context);
+  const trimmed = value.trim();
+  const userRef = userRecipeCandidates(trimmed, recipeRoot);
+  if (userRef) {
+    if (userRef.existing.length === 0) {
+      throw new Error(
+        `User Recipe not found: user/${userRef.stem}. Register it with actors_tool_register or declare an explicit fallback on the import binding.`,
+      );
+    }
+    return userRef.existing[0];
+  }
+  const candidates = recipeReferenceCandidates(trimmed, recipeDir, context, recipeRoot);
   if (!candidates) {
     throw new Error(
-      `Recipe import must use <skill>/<recipe> or an explicit .json/.md file path: ${value}`,
+      `Recipe import must use <skill>/<recipe>, user/<recipe>, or an explicit .json/.md file path: ${value}`,
     );
   }
   return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
+}
+
+function resolveRecipeImportBinding(
+  binding: TemplateRecipeImport,
+  recipeDir: string,
+  context: ActiveSkillRecipeContext,
+  recipeRoot = Paths.getRecipeRoot(),
+): string {
+  const target = getImportFrom(binding).trim();
+  const fallback =
+    typeof binding === "string" ? undefined : binding.fallback?.trim();
+  const userRef = userRecipeCandidates(target, recipeRoot);
+  if (userRef) {
+    if (userRef.existing.length > 0) return userRef.existing[0];
+    if (fallback) {
+      return resolveRecipeImportPath(fallback, recipeDir, context, recipeRoot);
+    }
+    throw new Error(
+      `User Recipe not found: user/${userRef.stem}. Register it with actors_tool_register or declare an explicit fallback on the import binding.`,
+    );
+  }
+  return resolveRecipeImportPath(target, recipeDir, context, recipeRoot);
 }
 
 export function resolveRecipeReferencePath(
   value: unknown,
   baseDir = Paths.getRecipeRoot(),
   context = EMPTY_ACTIVE_SKILL_RECIPE_CONTEXT,
+  recipeRoot = Paths.getRecipeRoot(),
 ): string | undefined {
   if (typeof value !== "string") return undefined;
-  const candidates = recipeReferenceCandidates(value, baseDir, context);
+  const candidates = recipeReferenceCandidates(value, baseDir, context, recipeRoot);
   return candidates?.find((candidate) => existsSync(candidate));
 }
 
@@ -361,6 +426,12 @@ function isValidRecipeTemplateArray(value: unknown[]): boolean {
   return (
     value.length > 0 && value.every((item) => isValidRecipeTemplateNode(item))
   );
+}
+
+export function isValidRecipeTemplateValue(value: unknown): boolean {
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return isValidRecipeTemplateArray(value);
+  return isValidRecipeTemplateNode(value);
 }
 
 function normalizeRecipeTemplate(
@@ -706,8 +777,17 @@ function getRecipeImports(
       throw new Error(`Recipe import must be a string or object: ${alias}`);
     const from = typeof value.from === "string" ? value.from.trim() : "";
     if (!from) throw new Error(`Recipe import must define from: ${alias}`);
+    const fallback =
+      typeof value.fallback === "string" ? value.fallback.trim() : undefined;
+    if (
+      value.fallback !== undefined &&
+      (typeof value.fallback !== "string" || !fallback)
+    ) {
+      throw new Error(`Recipe import fallback must be a non-empty string: ${alias}`);
+    }
     result[alias] = {
       from,
+      ...(fallback ? { fallback } : {}),
       ...(isRecord(value.defaults) ? { defaults: value.defaults } : {}),
       ...(isRecord(value.values) ? { values: value.values } : {}),
     };
@@ -898,39 +978,68 @@ function resolveRecipeValueLayers(
   };
 }
 
+function mergeProfiles(
+  baseProfile: CommandTemplates.CommandTemplateActorProfile | undefined,
+  templateProfile: CommandTemplates.CommandTemplateActorProfile | undefined,
+  overrideProfile: unknown,
+  resolutionValues: Record<string, unknown> | undefined,
+): CommandTemplates.CommandTemplateActorProfile | undefined {
+  const hasOverride = overrideProfile !== undefined;
+  if (hasOverride && !isRecord(overrideProfile)) {
+    CommandTemplates.assertValidCommandTemplateProfile(overrideProfile);
+  }
+  const hasAny = Boolean(baseProfile || templateProfile || hasOverride);
+  if (!hasAny) return undefined;
+  const merged = {
+    ...(baseProfile ?? {}),
+    ...(templateProfile ?? {}),
+    ...(isRecord(overrideProfile) ? overrideProfile : {}),
+  };
+  const validated = CommandTemplates.assertValidCommandTemplateProfile(merged);
+  return resolutionValues
+    ? CommandTemplates.resolveProfilePlaceholders(validated, resolutionValues)
+    : validated;
+}
+
 function applyDefaultsToTemplate(
   template: CommandTemplateValue,
   defaults: Record<string, unknown> | undefined,
   overrides: Record<string, unknown>,
+  baseProfile?: CommandTemplates.CommandTemplateActorProfile,
+  importedArgs?: string[],
 ): CommandTemplateValue {
   const cleanOverrides = { ...overrides };
   delete cleanOverrides.name;
   delete cleanOverrides.template;
   delete cleanOverrides.values;
   delete cleanOverrides.defaults;
+  delete cleanOverrides.profile;
   if (typeof template === "object" && !Array.isArray(template)) {
+    const mergedDefaults = mergeDefaults(template.defaults, defaults);
+    const mergedProfile = mergeProfiles(
+      baseProfile,
+      template.profile,
+      overrides.profile,
+      mergedDefaults,
+    );
     return {
       ...template,
       ...cleanOverrides,
-      ...(mergeDefaults(
-        template.defaults,
-        defaults,
-        isRecord(cleanOverrides.defaults) ? cleanOverrides.defaults : undefined,
-      )
-        ? {
-            defaults: mergeDefaults(
-              template.defaults,
-              defaults,
-              isRecord(cleanOverrides.defaults)
-                ? cleanOverrides.defaults
-                : undefined,
-            ),
-          }
-        : {}),
+      ...(importedArgs && !template.args ? { args: importedArgs } : {}),
+      ...(mergedProfile ? { profile: mergedProfile } : {}),
+      ...(mergedDefaults ? { defaults: mergedDefaults } : {}),
     } as CommandTemplates.CommandTemplateObjectConfig;
   }
+  const mergedProfile = mergeProfiles(
+    baseProfile,
+    undefined,
+    overrides.profile,
+    defaults,
+  );
   return {
     ...cleanOverrides,
+    ...(importedArgs ? { args: importedArgs } : {}),
+    ...(mergedProfile ? { profile: mergedProfile } : {}),
     ...(defaults ? { defaults } : {}),
     template,
   } as CommandTemplates.CommandTemplateObjectConfig;
@@ -1137,7 +1246,19 @@ function expandImportNodes(
     const nodeDefaults = isRecord(record.defaults)
       ? record.defaults
       : undefined;
-    const nodeValues = isRecord(record.values) ? record.values : undefined;
+    const rawNodeValues = isRecord(record.values) ? record.values : undefined;
+    const importedArgNames =
+      Array.isArray(imported.config.args) && imported.config.args.length > 0
+        ? new Set(Schema.getExplicitToolArgNames(imported.config.args))
+        : undefined;
+    const nodeValues =
+      rawNodeValues && importedArgNames
+        ? Object.fromEntries(
+            Object.entries(rawNodeValues).filter(([key]) =>
+              importedArgNames.has(key),
+            ),
+          )
+        : rawNodeValues;
     const defaults = resolveRecipeValueLayers(
       imported.config.args,
       imported.defaults,
@@ -1149,6 +1270,8 @@ function expandImportNodes(
       imported.config.template,
       defaults,
       record,
+      imported.config.profile,
+      imported.config.args,
     );
     return options.includeActorRecipeContext
       ? withActorRecipeContext(expanded, {
@@ -1208,18 +1331,25 @@ export function readResolvedRecipeConfig(
       ? options.authoredEntry.recipe
       : readRawRecipeConfig(path);
   if (!raw || !Object.hasOwn(raw, "template")) return undefined;
+  if (raw.disabled === true && stack.length > 0) {
+    throw new Error(
+      `Imported or delegated Recipe is disabled: ${path}. Re-enable it via actors_tool_register before invoking dependent Recipes.`,
+    );
+  }
   assertRecipeHasNoDeclaredName(raw);
   RecipeControl.assertRecipeHasNoMailbox(raw);
   assertRuntimeRecipeValuesNotDeclared(raw);
   assertRecipeArgumentContract(raw as unknown as TemplateRecipeDefinition);
   if (raw.profile !== undefined)
     CommandTemplates.assertValidCommandTemplateProfile(raw.profile);
+  const effectiveRecipeRoot = options.recipeRoot ?? Paths.getRecipeRoot();
   const imports: Record<string, ImportedRecipe> = {};
   for (const [alias, binding] of Object.entries(getRecipeImports(raw))) {
-    const importPath = resolveRecipeImportPath(
-      getImportFrom(binding),
+    const importPath = resolveRecipeImportBinding(
+      binding,
       dirname(path),
       options.skillContext ?? EMPTY_ACTIVE_SKILL_RECIPE_CONTEXT,
+      effectiveRecipeRoot,
     );
     const config = readResolvedRecipeConfig(
       importPath,
@@ -1236,12 +1366,17 @@ export function readResolvedRecipeConfig(
       bindingDefaults,
       `Recipe import ${alias} default`,
     );
+    const argDefaults = Schema.parseToolArgDeclarationList(config.args ?? []).defaults;
     imports[alias] = {
       alias,
       file: importPath,
       name: getRecipeIdFromPath(importPath),
       config,
-      defaults: { ...(config.defaults ?? {}), ...(bindingDefaults ?? {}) },
+      defaults: {
+        ...argDefaults,
+        ...(config.defaults ?? {}),
+        ...(bindingDefaults ?? {}),
+      },
       values: {
         ...(bindingValues ?? {}),
         ...(config.recipe_dir ? { recipe_dir: config.recipe_dir } : {}),
@@ -1464,10 +1599,11 @@ function collectRecipeContextRecords(
   importPath: string[],
   context: ActiveSkillRecipeContext,
   alias?: string,
+  recipeRoot = Paths.getRecipeRoot(),
 ): TemplateRecipeContextRecord[] {
   const path = resolveRecipePath(
     file,
-    stack.length > 0 ? dirname(stack.at(-1)!) : Paths.getRecipeRoot(),
+    stack.length > 0 ? dirname(stack.at(-1)!) : recipeRoot,
   );
   if (stack.includes(path)) {
     throw new Error(`Cyclic recipe import: ${[...stack, path].join(" -> ")}`);
@@ -1482,26 +1618,33 @@ function collectRecipeContextRecords(
   assertRecipeHasNoDeclaredName(raw);
   const qualifiedName = qualifiedRecipeNameForFile(path, context);
   const skill = qualifiedName?.split("/", 1)[0];
+  const resolvedRoot = resolve(recipeRoot);
+  const isUserRegistry =
+    !qualifiedName && dirname(path) === resolvedRoot;
+  const stem = getRecipeIdFromPath(path);
   const record: TemplateRecipeContextRecord = {
     ...(alias ? { alias } : {}),
     depth: stack.length,
     import_path: importPath,
-    logical_reference: qualifiedName ?? basename(path),
-    name: getRecipeIdFromPath(path),
+    logical_reference: qualifiedName ?? (isUserRegistry ? `user/${stem}` : basename(path)),
+    name: stem,
     recipe: raw,
     role: stack.length === 0 ? "entry" : "import",
     ...(skill ? { skill } : {}),
     source_file: path,
     source_kind: qualifiedName
       ? "active_skill_component"
-      : "explicit_file_recipe",
+      : isUserRegistry
+        ? "user_registry_capability"
+        : "explicit_file_recipe",
   };
   const imports = getRecipeImports(raw);
   const children = Object.entries(imports).flatMap(([childAlias, binding]) => {
-    const importFile = resolveRecipeImportPath(
-      getImportFrom(binding),
+    const importFile = resolveRecipeImportBinding(
+      binding,
       dirname(path),
       context,
+      recipeRoot,
     );
     return collectRecipeContextRecords(
       importFile,
@@ -1509,6 +1652,7 @@ function collectRecipeContextRecords(
       [...importPath, childAlias],
       context,
       childAlias,
+      recipeRoot,
     );
   });
   return [record, ...children];
@@ -1517,8 +1661,9 @@ function collectRecipeContextRecords(
 export function buildRecipeContextRecords(
   file: string,
   context = EMPTY_ACTIVE_SKILL_RECIPE_CONTEXT,
+  recipeRoot = Paths.getRecipeRoot(),
 ): TemplateRecipeContextRecord[] {
-  return collectRecipeContextRecords(file, [], [], context);
+  return collectRecipeContextRecords(file, [], [], context, undefined, recipeRoot);
 }
 
 export function getRecipeTemplate(

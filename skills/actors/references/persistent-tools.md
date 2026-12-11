@@ -20,8 +20,8 @@ Name new exposed tools under the functional owner, for example `audio_transcribe
 Maintained or explicit-file Recipe
 → actors_tool_register from=<skill>/<recipe|path.json|path.md>
 
-Trusted command template
-→ actors_tool_register template="..."
+Trusted command template (with optional `imports` map for multi-node composition)
+→ actors_tool_register template="..." [imports={...}]
 
 Reviewed captured draft
 → actors_tool_register draft=<draft-path>
@@ -60,9 +60,9 @@ resolved
 
 When `callable_now` is true, call the generated tool itself and check `launch_kind: "tool"` when it matters where the call came from. When it is false, stop at the reported activation boundary and fix the cause named in the receipt. Running the Recipe with `actors_spawn` is not an activation test or a substitute for the tool call.
 
-## Command templates
+## Command templates and composite imports
 
-Use `template` only for a trusted command definition, not to make the agent guess whether a string is command text or Recipe delegation. Give raw command tools an agent-facing description and declare or infer only caller-owned args. Use a Recipe file when reusable composition or lifecycle policy is needed.
+Use `template` only for a trusted command definition or a multi-branch/multi-step composition, not to make the agent guess whether a string is command text or single-Recipe delegation. Supply `imports: { alias: "<skill>/<recipe>" | "user/<recipe>" | "./path.json" | { from, fallback?, defaults?, values? } }` alongside `template` to compose maintained building blocks without copying their internals (mutually exclusive with `from` and `draft`); `imports` persists verbatim in the saved Recipe JSON. Give raw command tools an agent-facing description and declare or infer only caller-owned args. Use a Recipe file when reusable composition or lifecycle policy is needed.
 
 ## Updates and deletion
 

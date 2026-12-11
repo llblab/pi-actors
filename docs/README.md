@@ -15,6 +15,7 @@ Living index of all documentation in the `/docs` directory.
 - [capability-memory.md](./capability-memory.md) — Where Recipes live: Skill component, agent tool, draft or inline template
 - [tool-registry.md](./tool-registry.md) — Local `pi-actors` registry storage, Active Recipe Memory (`description` → `promptSnippet`), `disabled` lifecycle, and `actors_tool_register` adaptation
 - [external-harness-actors.md](./external-harness-actors.md) — Unified `subagent` top-level Recipe tool/configurator (`~/.pi/agent/recipes/subagent.json`), harness-agnostic Recipe primitives (`cwd`, `stdin`, `env`, `when ==/!=`, `result_extract`, `profile`, `disabled`), and Antigravity (`agy`) case study
+- [subagent-composition.md](./subagent-composition.md) — Composable subagent DSL (`2.2.0`): `imports` in `actors_tool_register`, bounded-default `swarm/harness-*` primitives, thin `~/.pi/agent/recipes/subagent.json` profile configurator, `user/<stem>` resolution, `supports_tools_allowlist` guard, and unified `user/subagent` routing across `swarm/*` topologies
 - [recipe-library.md](./recipe-library.md) — Packaged standard recipe library such as async subagents, coordinator pipelines, utilities, and music playback
 - [releasing.md](./releasing.md) — Guarded tag validation, npm Trusted Publisher setup, registry verification, and GitHub Release convergence
 

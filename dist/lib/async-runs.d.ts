@@ -2,7 +2,7 @@
  * Command-template async run lifecycle facade.
  * Owns: launch, state observation, listing, and message/control facade methods while runs-* subdomains own narrower run internals.
  */
-import type { CommandTemplateActorProfile, CommandTemplateFailureScope, CommandTemplateValue } from "./command-templates.ts";
+import { type CommandTemplateActorProfile, type CommandTemplateFailureScope, type CommandTemplateValue } from "./command-templates.ts";
 import { type CurrentPolicyProvenance } from "./model-context.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import { type RunArtifactDeclaration } from "./runs-artifacts.ts";
@@ -111,6 +111,7 @@ export interface AsyncRunMeta {
 }
 export type { RunArtifactDeclaration } from "./runs-artifacts.ts";
 export interface AsyncRunStartOptions {
+    recipeRoot?: string;
     skillContext?: RecipesReferences.ActiveSkillRecipeContext;
     /** Kernel-only: save an on-the-fly template as a draft before publication, so the Run records where its definition lives. */
     captureDraftRecipe?: (launch: Readonly<{

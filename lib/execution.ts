@@ -762,7 +762,7 @@ async function executeRetriableTemplateConfig(
   normalized: CommandTemplates.CommandTemplateObjectConfig,
   inherited: Pick<
     CommandTemplates.CommandTemplateObjectConfig,
-    "args" | "defaults"
+    "args" | "defaults" | "accept_output"
   >,
   params: Record<string, unknown>,
   exec: RegisteredToolExec,
@@ -839,6 +839,7 @@ async function executeRetriableTemplateConfig(
 /** Resolve one node's declarative cwd against its base; fail closed unless it is an existing directory. */
 function resolveTemplateWorkingDirectory(value: string, base: string): string {
   const trimmed = value.trim();
+  if (trimmed === ".") return base;
   let resolved: string;
   if (trimmed === "~") resolved = homedir();
   else if (trimmed.startsWith("~/"))
@@ -862,7 +863,7 @@ async function executeTemplateConfig(
   config: CommandTemplates.CommandTemplateConfig,
   inherited: Pick<
     CommandTemplates.CommandTemplateObjectConfig,
-    "args" | "defaults"
+    "args" | "defaults" | "accept_output"
   >,
   params: Record<string, unknown>,
   exec: RegisteredToolExec,
@@ -879,6 +880,8 @@ async function executeTemplateConfig(
     inherited.defaults,
     params,
   );
+  const effectiveAcceptOutput =
+    normalized.accept_output ?? inherited.accept_output;
   const context = {
     ...(inherited.args !== undefined ? { args: inherited.args } : {}),
     ...(inherited.defaults !== undefined
@@ -888,8 +891,24 @@ async function executeTemplateConfig(
     ...(mergeDefaults(inherited.defaults, normalizedDefaults)
       ? { defaults: mergeDefaults(inherited.defaults, normalizedDefaults) }
       : {}),
+    ...(effectiveAcceptOutput !== undefined
+      ? { accept_output: effectiveAcceptOutput }
+      : {}),
   };
-  const actorRecipeContext = normalized.actorRecipeContext ?? inheritedActorRecipeContext;
+  const isExecutionBackendContext = (
+    ctx: CommandTemplates.CommandTemplateActorRecipeContext | undefined,
+  ): boolean =>
+    Boolean(
+      ctx &&
+        (ctx.name === "subagent" ||
+          ctx.name?.startsWith("harness-") ||
+          normalized.profile !== undefined),
+    );
+  const actorRecipeContext =
+    inheritedActorRecipeContext &&
+    isExecutionBackendContext(normalized.actorRecipeContext)
+      ? inheritedActorRecipeContext
+      : normalized.actorRecipeContext ?? inheritedActorRecipeContext;
   const controlValues = { ...(context.defaults ?? {}), ...params };
   await applyDelay(normalized.delay, controlValues, signal);
   if (
@@ -906,14 +925,31 @@ async function executeTemplateConfig(
       skipped: true,
     };
   }
+  const isImportedNode = normalized.actorRecipeContext?.role === "import";
+  const nodeParams =
+    isImportedNode && normalized.repeat === undefined
+      ? CommandTemplates.scopeNestedTemplateParams(
+          params,
+          normalized.args,
+          normalized.defaults,
+          normalizedDefaults,
+          true,
+        )
+      : params;
+  const scopedControlValues = { ...(context.defaults ?? {}), ...nodeParams };
   getFailureScope(normalized);
   const expansionValues = {
     ...CommandTemplates.getCommandTemplateDefaults({
       ...normalized,
       ...context,
     }),
-    ...params,
+    ...nodeParams,
   };
+  CommandTemplates.assertProfileToolsAllowlistSupported(
+    normalized.profile,
+    expansionValues,
+    normalized.label,
+  );
   const effectiveCwd =
     typeof normalized.cwd === "string" && normalized.cwd.trim()
       ? resolveTemplateWorkingDirectory(
@@ -952,7 +988,7 @@ async function executeTemplateConfig(
   if (normalized.repeat !== undefined) {
     const repeat = CommandTemplates.resolveCommandTemplateRepeat(
       normalized.repeat,
-      { ...(context.defaults ?? {}), ...params },
+      scopedControlValues,
     );
     if (repeat === undefined)
       throw new Error("Command template repeat could not be resolved.");
@@ -981,7 +1017,7 @@ async function executeTemplateConfig(
         template: repeatedSteps,
       },
       context,
-      params,
+      nodeParams,
       exec,
       effectiveCwd,
       signal,
@@ -998,7 +1034,7 @@ async function executeTemplateConfig(
     return executeRetriableTemplateConfig(
       normalized,
       context,
-      params,
+      nodeParams,
       exec,
       cwd,
       signal,
@@ -1016,7 +1052,7 @@ async function executeTemplateConfig(
     return executeTemplateConfig(
       normalized.template,
       context,
-      params,
+      nodeParams,
       exec,
       effectiveCwd,
       signal,
@@ -1030,13 +1066,13 @@ async function executeTemplateConfig(
     const leaf = { ...normalized, ...context };
     const invocation = CommandTemplates.buildCommandTemplateInvocation(
       leaf,
-      params as Record<string, string>,
+      nodeParams as Record<string, string>,
       cwd,
       { emptyMessage: "Tool template produced an empty command." },
     );
     const evidenceContext = {
-      ...(normalized.accept_output
-        ? { acceptOutput: normalized.accept_output }
+      ...(effectiveAcceptOutput
+        ? { acceptOutput: effectiveAcceptOutput }
         : {}),
       ...(normalized.label ? { label: normalized.label } : {}),
       ...(typeof controlValues.index === "string"
@@ -1067,10 +1103,7 @@ async function executeTemplateConfig(
         ? { retry: normalizeRetry(normalized.retry, controlValues) }
         : {}),
     });
-    let result = await applyOutputAcceptancePolicy(
-      rawResult,
-      normalized.accept_output,
-    );
+    let result = rawResult;
     if (result.code === 0 && normalized.result_extract !== undefined) {
       result = await applyCommandTemplateResultExtract(
         normalized.result_extract,
@@ -1079,6 +1112,7 @@ async function executeTemplateConfig(
         expansionValues,
       );
     }
+    result = await applyOutputAcceptancePolicy(result, effectiveAcceptOutput);
     return {
       branches: [],
       commands: [formatInvocationDetail(invocation)],
@@ -1105,7 +1139,7 @@ async function executeTemplateConfig(
       executeTemplateConfig(
         step,
         context,
-        params,
+        nodeParams,
         exec,
         effectiveCwd,
         signal,
@@ -1269,7 +1303,7 @@ async function executeTemplateConfig(
     const executed = await executeTemplateConfig(
       step,
       context,
-      params,
+      nodeParams,
       exec,
       effectiveCwd,
       signal,

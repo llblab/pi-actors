@@ -46,7 +46,6 @@ Exit: Real loaded rendering is checked separately from source/headless/native pr
 ### Follow-up workflow evidence — not release work
 
 - [ ] **Swarm preflight:** Verify the intended acceptance rule for `swarm/subagent-preflight`. In `release-2-k8-diff-review`, all four preflight commands exited zero but lacked the requested `ACTOR_PREFLIGHT_OK` and reviewer fanout still started. Check caller `output_format` inheritance and distinguish provider invocation from proof of tools or semantic readiness. Do not weaken merge/result acceptance.
-- [ ] **Active-branch `model_policy` and `profile` provenance for `when`-dispatched Recipes:** In multi-profile `when`-dispatched Recipes such as `~/.pi/agent/recipes/subagent.json`, `describeCurrentPolicyProvenance` (`lib/model-context.ts`, `lib/async-runs.ts`, `lib/tools-response.ts`, `lib/recipe-projection.ts`) currently scans skipped branches and top-level `defaults` (`model: "{current_model}"`, `thinking: "{current_thinking}"`), so launch receipts and `steps.json` report `model: inherited / <coordinator-model>` even when the active branch pins another model (for example `pi-deepseek-flash`, `pi-glm-5-3`, `agy-neon-high`, or `agy-hydrogen-high`). Evaluate `when`-active branch(es) against resolved launch values and project the active branch's pinned `profile.{model, reasoning}` or active placeholders truthfully into launch receipts, `steps.json`, and `actors_inspect`. Verify: `model-context`, `async-runs`, and `agent-journeys` regressions plus `npm run validate`.
 
 ### Future Inspector actions — not release work
 

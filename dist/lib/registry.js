@@ -342,12 +342,14 @@ function persistToolRecipe(deps, name, recipe) {
 function disablePersistedTool(name, input, ctx, deps, observation) {
     const recipePath = getToolRecipePath(deps, name);
     const resolutionContext = getRegistrationResolutionContext(ctx, deps);
-    const toggleWithoutSource = observation.template === undefined && !input.from;
+    const toggleWithoutSource = observation.template === undefined &&
+        !input.from &&
+        observation.normalizedImports === undefined;
     const persistedRecipe = observation.authoritative.recipe;
     const recipeToPersist = toggleWithoutSource && persistedRecipe
         ? { ...persistedRecipe, disabled: true }
         : {
-            ...buildAuthoredRecipe(input, observation.existing, persistedRecipe),
+            ...buildAuthoredRecipe(input, observation.existing, persistedRecipe, observation.normalizedImports),
             disabled: true,
         };
     const { disabled: _omitted, ...validationRecipe } = recipeToPersist;
@@ -455,13 +457,21 @@ function assertTemplateIsNotNestedRecipe(value) {
             instruction: "retry with from=<skill>/<recipe> and defaults={...}." })));
     }
 }
-function getInputTemplate(value) {
+function getInputTemplate(value, hasImports = false) {
     assertTemplateIsNotNestedRecipe(value);
     if (typeof value === "string")
         return value.trim();
     if (value === null || value === undefined)
         return value;
     if (Array.isArray(value)) {
+        if (hasImports) {
+            if (value.length === 0)
+                throw new Error(ExecutionOutput.formatToolText(registryMetadataText({ field: "template", result: "Tool template sequence is empty." })));
+            if (!RecipesReferences.isValidRecipeTemplateValue(value)) {
+                throw new Error(ExecutionOutput.formatToolText(registryMetadataText({ field: "template", result: "Tool template sequence contains an invalid node." })));
+            }
+            return value;
+        }
         const steps = CommandTemplates.expandCommandTemplateConfigs({
             template: value,
         });
@@ -470,6 +480,12 @@ function getInputTemplate(value) {
         return value;
     }
     if (value && typeof value === "object") {
+        if (hasImports) {
+            if (!RecipesReferences.isValidRecipeTemplateValue(value)) {
+                throw new Error(ExecutionOutput.formatToolText(registryMetadataText({ field: "template", result: "Tool template object is invalid." })));
+            }
+            return value;
+        }
         CommandTemplates.expandCommandTemplateConfigs(value);
         return value;
     }
@@ -514,7 +530,76 @@ function normalizeFromReference(value, resolutionContext) {
     }
     return trimmed;
 }
-function buildAuthoredRecipe(input, existing, existingRecipe) {
+function normalizeImports(value, resolutionContext) {
+    if (value === undefined)
+        return undefined;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error(ExecutionOutput.formatToolText(registryMetadataText({
+            field: "imports",
+            result: "Tool imports must be a non-empty object mapping aliases to Recipe references.",
+        })));
+    }
+    const entries = Object.entries(value);
+    if (entries.length === 0) {
+        throw new Error(ExecutionOutput.formatToolText(registryMetadataText({
+            field: "imports",
+            result: "Tool imports must declare at least one import alias.",
+        })));
+    }
+    const normalized = {};
+    for (const [alias, binding] of entries) {
+        if (!/^[A-Za-z0-9_.-]+$/.test(alias)) {
+            throw new Error(ExecutionOutput.formatToolText(registryMetadataText({
+                field: "imports",
+                ...registrySelected("alias", alias).selected,
+                result: "Invalid recipe import alias.",
+            })));
+        }
+        if (typeof binding === "string") {
+            normalized[alias] = normalizeFromReference(binding, resolutionContext);
+            continue;
+        }
+        if (!binding || typeof binding !== "object" || Array.isArray(binding)) {
+            throw new Error(ExecutionOutput.formatToolText(registryMetadataText({
+                field: "imports",
+                ...registrySelected("alias", alias).selected,
+                result: "Recipe import entry must be a string reference or an object with from.",
+            })));
+        }
+        const record = binding;
+        if (typeof record.from !== "string" || !record.from.trim()) {
+            throw new Error(ExecutionOutput.formatToolText(registryMetadataText({
+                field: "imports",
+                ...registrySelected("alias", alias).selected,
+                result: "Recipe import object must define a non-empty from reference.",
+            })));
+        }
+        const from = normalizeFromReference(record.from, resolutionContext);
+        let fallback;
+        if (record.fallback !== undefined) {
+            if (typeof record.fallback !== "string" || !record.fallback.trim()) {
+                throw new Error(ExecutionOutput.formatToolText(registryMetadataText({
+                    field: "imports",
+                    ...registrySelected("alias", alias).selected,
+                    result: "Recipe import fallback must be a non-empty string reference.",
+                })));
+            }
+            fallback = normalizeFromReference(record.fallback, resolutionContext);
+        }
+        const defaults = normalizeDefaults(record.defaults);
+        const values = record.values === undefined
+            ? undefined
+            : normalizeDefaults(record.values);
+        normalized[alias] = {
+            from,
+            ...(fallback ? { fallback } : {}),
+            ...(defaults ? { defaults } : {}),
+            ...(values ? { values } : {}),
+        };
+    }
+    return normalized;
+}
+function buildAuthoredRecipe(input, existing, existingRecipe, normalizedImports) {
     const explicitArgs = input.args === undefined
         ? undefined
         : Schema.parseToolArgDeclarations(input.args);
@@ -547,7 +632,10 @@ function buildAuthoredRecipe(input, existing, existingRecipe) {
             authored.defaults = retainedDefaults;
         return authored;
     }
-    const template = getInputTemplate(input.template);
+    const rawTemplate = input.template;
+    const hasImports = Boolean(normalizedImports ??
+        (rawTemplate === undefined ? existingRecipe?.imports : undefined));
+    const template = getInputTemplate(rawTemplate, hasImports);
     if (template === null) {
         throw new Error(ExecutionOutput.formatToolText(registryMetadataText({ field: "template", result: "Tool template cannot be null here." })));
     }
@@ -562,6 +650,12 @@ function buildAuthoredRecipe(input, existing, existingRecipe) {
         description,
         template: finalTemplate,
     };
+    if (normalizedImports !== undefined) {
+        authored.imports = normalizedImports;
+    }
+    else if (rawTemplate !== undefined) {
+        delete authored.imports;
+    }
     if (typeof input.async === "boolean")
         authored.async = input.async;
     if (explicitArgs) {
@@ -610,6 +704,16 @@ function assertRegisterToolInputModes(input) {
             inherited_fields: ["args", "async"],
             instruction: "retry actors_tool_register with from and optional defaults only; omit args and async." })));
     }
+    if (fromProvided && Object.hasOwn(record, "imports")) {
+        throw new Error(ExecutionOutput.formatToolText(registryMetadataText({ field: "imports",
+            result: "actors_tool_register from cannot be combined with imports.",
+            instruction: "retry actors_tool_register with from and optional defaults only, or use template with imports for multi-node composition." })));
+    }
+    if (draftProvided && Object.hasOwn(record, "imports")) {
+        throw new Error(ExecutionOutput.formatToolText(registryMetadataText({ field: "imports",
+            result: "actors_tool_register imports cannot be combined with draft promotion.",
+            instruction: "retry actors_tool_register with template and imports, or promote the draft alone." })));
+    }
 }
 function reservedRegistrationNameText(value) {
     const selected = registrySelected("value", value);
@@ -656,8 +760,11 @@ function executeRegisterToolUnlocked(params, ctx, deps) {
             throw new Error(ExecutionOutput.formatToolText(sourceNormalizationFailureText(`${requestedSource}`, `${reason}`, `${activeSkillSummary(resolutionContext)}`)));
         }
     }
+    const normalizedImports = Object.hasOwn(input, "imports")
+        ? normalizeImports(input.imports, resolutionContext)
+        : undefined;
     const templateProvided = Object.hasOwn(input, "template");
-    const template = getInputTemplate(input.template);
+    const template = getInputTemplate(input.template, normalizedImports !== undefined);
     if (templateProvided && (template === null || template === ""))
         return deleteTool(name, ctx, deps);
     const tools = deps.getTools();
@@ -680,10 +787,11 @@ function executeRegisterToolUnlocked(params, ctx, deps) {
             template,
             existing,
             authoritative,
+            normalizedImports,
         });
     }
     const recipePath = getToolRecipePath(deps, name);
-    const authoredRecipe = buildAuthoredRecipe(input, existing, authoritative.recipe);
+    const authoredRecipe = buildAuthoredRecipe(input, existing, authoritative.recipe, normalizedImports);
     if (disabledFlag === false && Object.hasOwn(authoredRecipe, "disabled"))
         delete authoredRecipe.disabled;
     const candidate = RecipesDiscovery.admitUserRecipe(recipePath, resolutionContext, authoredRecipe);

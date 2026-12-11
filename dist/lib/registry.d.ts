@@ -12,6 +12,7 @@ export interface RegisterToolInput {
     async?: boolean;
     template?: CommandTemplates.CommandTemplateValue | null;
     from?: string;
+    imports?: Record<string, unknown>;
     defaults?: Record<string, unknown>;
     draft?: string;
     args?: string;

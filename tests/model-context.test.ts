@@ -10,6 +10,13 @@ import {
   describeCurrentPolicyProvenance,
   pruneActiveTemplateNodes,
 } from "../lib/model-context.ts";
+import {
+  createActiveSkillRecipeContext,
+  readResolvedRecipeConfig,
+} from "../lib/recipes-references.ts";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 const unifiedSubagentTemplate = [
   {
@@ -260,4 +267,71 @@ test("describeActiveActorProfile and pruneActiveTemplateNodes select only the ac
     }),
     undefined,
   );
+});
+
+test("3-level swarm/subagent-review -> user/subagent -> swarm/harness-pi resolves pinned profile provenance without outer model leakage", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-3level-mc-"));
+  const userRoot = join(root, "recipes");
+  await mkdir(userRoot, { recursive: true });
+  try {
+    await writeFile(
+      join(userRoot, "subagent.json"),
+      JSON.stringify({
+        async: true,
+        imports: { pi: "swarm/harness-pi" },
+        args: ["profile:enum(worker-a,worker-b)=worker-a", "prompt:string", "cwd:path=.", "tools:string="],
+        template: [
+          {
+            label: "worker-a",
+            when: "profile == worker-a",
+            failure: "branch",
+            name: "pi",
+            values: { model: "vendor-a/model-a", thinking: "high", prompt: "{prompt}", cwd: "{cwd}", tools: "{tools}" },
+          },
+          {
+            label: "worker-b",
+            when: "profile == worker-b",
+            failure: "branch",
+            name: "pi",
+            values: { model: "vendor-b/model-b", thinking: "medium", prompt: "{prompt}", cwd: "{cwd}", tools: "{tools}" },
+          },
+        ],
+      }),
+    );
+    const skillContext = createActiveSkillRecipeContext([
+      { name: "swarm", baseDir: resolve("skills/swarm") },
+    ]);
+    const review = readResolvedRecipeConfig(
+      resolve("skills/swarm/recipes/subagent-review.json"),
+      [],
+      { recipeRoot: userRoot, skillContext },
+    )!;
+    const values = {
+      scope: "src/",
+      profile: "worker-b",
+      current_model: "coord/model",
+      current_thinking: "low",
+    };
+    const resolvedValues = { ...(review.defaults ?? {}), ...values };
+    const active = describeActiveActorProfile({
+      defaults: review.defaults,
+      template: review.template,
+      values: resolvedValues,
+    });
+    assert.equal(active?.harness, "pi");
+    assert.equal(active?.model, "vendor-b/model-b");
+    assert.equal(active?.reasoning, "medium");
+    assert.equal(active?.supports_tools_allowlist, true);
+
+    const provenance = describeCurrentPolicyProvenance({
+      defaults: review.defaults,
+      resolvedValues,
+      template: review.template,
+      values,
+    });
+    assert.deepEqual(provenance.model, { source: "explicit", value: "vendor-b/model-b" });
+    assert.deepEqual(provenance.thinking, { source: "explicit", value: "medium" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

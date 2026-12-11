@@ -13,7 +13,8 @@
     "checks:string",
     "constraints:string",
     "model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string"
   ],
   "defaults": {
     "allowed": "Caller must provide allowed files, directories, or logical scopes before implementation.",
@@ -21,7 +22,8 @@
     "checks": "Smallest validation that proves the task card is complete.",
     "constraints": "Split into bounded mutation zones and preserve integrator ownership of shared contracts.",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{planner.defaults.profile}"
   },
   "template": [
     {
@@ -31,7 +33,8 @@
         "scope": "Allowed: {allowed}. Avoided: {avoided}.",
         "constraints": "{constraints}",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -42,7 +45,8 @@
         "avoided": "{avoided}",
         "checks": "{checks}",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -52,7 +56,8 @@
         "constraints": "{constraints}",
         "risk_policy": "Find unsafe scope expansion, missing ownership, and weak validation gates.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -61,7 +66,8 @@
         "input": "Use plan, task card, and critique from stdin.",
         "format": "Markdown sections: Task Card, Allowed Files, Avoid Files, Checks, Risks, Integrator Notes.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     }
   ]

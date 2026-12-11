@@ -42,15 +42,21 @@ Move what memory or prose used to say into the configurator itself:
 - Caller-exposed arguments stay semantic: `prompt`, `tools`, `cwd`. Anything else is caller input only if the user enrolled it.
 - One `when: "profile == <id>"` branch per profile plus `<id>` in the `profile:enum(...)` list.
 
-Register the whole configurator in one call:
+Register the whole configurator in one call using `imports` to compose bounded-default harness primitives (`swarm/harness-pi`, and un-enrolled external primitives `swarm/harness-agy`, `swarm/harness-claude`, `swarm/harness-codex`, `swarm/harness-opencode`) or Level-0 raw inline branches for custom CLIs:
 
 ```text
 actors_tool_register name=subagent update=true async=true
-  description="Launch an enrolled subagent. Active profiles: pi, agy-neon-high."
-  args="profile:enum(pi,agy-neon-high)=pi,prompt:string,tools:string=,cwd:path=."
-  defaults={ "tools": "read,bash" }
-  template=[ ...branches... ]
+  description="Launch an enrolled subagent. Active profiles: fast-worker, ext-sandbox."
+  imports={ "pi": "swarm/harness-pi", "ext": "swarm/harness-agy" }
+  args="profile:enum(fast-worker,ext-sandbox)=fast-worker,prompt:string,cwd:path=.,tools:string="
+  defaults={ "cwd": ".", "tools": "" }
+  template=[
+    { "label": "fast-worker", "when": "profile == fast-worker", "failure": "branch", "name": "pi", "values": { "model": "<provider>/<model>", "thinking": "high", "prompt": "{prompt}", "cwd": "{cwd}", "tools": "{tools}" } },
+    { "label": "ext-sandbox", "when": "profile == ext-sandbox", "failure": "branch", "name": "ext", "values": { "model_id": "<model-id>", "prompt": "{prompt}", "cwd": "{cwd}" } }
+  ]
 ```
+
+Every Level-1 `swarm/harness-*` primitive is a bounded default: drop to a raw Level-0 inline branch whenever a custom CLI or upstream flag change requires it. All `swarm/subagent-*` roles and swarm topologies (`lens-review`, `quorum-review`, `architect`, `development-tasking`, `research-synthesis`, `review-readiness`) import `user/subagent` (with explicit fallback `swarm/subagent` only when absent) and route through these enrolled profiles automatically. Harnesses that declare `profile.supports_tools_allowlist: false` fail closed when a non-empty `tools` allowlist is requested.
 
 `args` is a comma-separated declaration string, so defaults that themselves contain commas (a tools allowlist, a sentence) belong in the `defaults` object, never inline in `args`.
 
@@ -67,7 +73,7 @@ Fields worth pinning per external branch:
 | `result_extract` | Final answer selection from `stdout` or a file: `format: "text" \| "json"`, `text_path`, optional `status_path` + `ok_values`, optional `error_path`. Missing file, invalid JSON or a failed status fails the launch instead of publishing a partial answer. |
 | `profile` | Non-executing metadata: `kind: "external_harness"`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode: "native"`, optional read-only `check_command`. |
 
-A registered Recipe carries its branches inline; a Recipe file written on disk may instead import the Pi branch from `swarm/subagent` to avoid copying the `pi -p` argv. Both stay one tool with one profile list. Immutable delivery-lineage variables are rejected in `env` and cannot be unset or overridden.
+A registered Recipe carries its `imports` verbatim on disk without flattening imported harness primitives inline; both Level-1 `imports` and Level-0 raw inline branches coexist inside one `subagent` tool and one `profile:enum(...)` list. Use `failure: "branch"` on profile branches so direct `subagent` calls fail closed while degraded parallel review fanouts (`min_successful_reviewers`) still respect branch-scoped failure. Immutable delivery-lineage variables are rejected in `env` and cannot be unset or overridden.
 
 ## Smoke test
 

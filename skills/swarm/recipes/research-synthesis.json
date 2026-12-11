@@ -13,13 +13,15 @@
     "sources:string",
     "constraints:string",
     "model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string"
   ],
   "defaults": {
     "sources": "Use provided source notes or artifact paths only; mark missing evidence.",
     "constraints": "Bound the question, preserve contradictions, and avoid publication-style certainty when evidence is weak.",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{planner.defaults.profile}"
   },
   "template": [
     {
@@ -29,7 +31,8 @@
         "scope": "Sources: {sources}",
         "constraints": "{constraints}",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -38,7 +41,8 @@
         "question": "{question}",
         "sources": "{sources}",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -47,7 +51,8 @@
         "inputs": "Use plan and evidence map from stdin.",
         "focus": "Contradictions, weak evidence, and missing source classes for question: {question}",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -56,7 +61,8 @@
         "claim": "The synthesis can answer the research question within the stated constraints.",
         "evidence": "Use plan, evidence map, and contradiction map from stdin.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -66,7 +72,8 @@
         "mode": "risk-first",
         "risk_policy": "Preserve uncertainty and contradictions over forced consensus.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -75,7 +82,8 @@
         "input": "Use merged research synthesis from stdin.",
         "format": "Markdown sections: Question, Evidence Map, Synthesis, Contradictions, Confidence, Missing Evidence, Next Evidence Slice.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     }
   ]

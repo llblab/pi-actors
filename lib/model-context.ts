@@ -5,6 +5,9 @@
  */
 
 import {
+  resolveInheritedDefaultReferences,
+  resolveProfilePlaceholders,
+  scopeNestedTemplateParams,
   shouldRunCommandTemplateNode,
   type CommandTemplateActorProfile,
 } from "./command-templates.ts";
@@ -143,17 +146,51 @@ export function pruneActiveTemplateNodes(
       .filter((item) => item !== undefined);
   }
   if (!isRecord(value)) return undefined;
-  const nodeDefaults = isRecord(value.defaults) ? value.defaults : undefined;
-  const nodeValues = nodeDefaults
-    ? { ...nodeDefaults, ...scopeValues }
-    : scopeValues;
+  const rawNodeDefaults = isRecord(value.defaults) ? value.defaults : undefined;
+  const resolvedNodeDefaults = resolveInheritedDefaultReferences(
+    rawNodeDefaults,
+    undefined,
+    scopeValues,
+  );
+  const guardValues = {
+    ...(resolvedNodeDefaults ?? {}),
+    ...scopeValues,
+  };
   if (
     (typeof value.when === "boolean" || typeof value.when === "string") &&
-    !shouldRunCommandTemplateNode(value.when, nodeValues)
+    !shouldRunCommandTemplateNode(value.when, guardValues)
   ) {
     return undefined;
   }
+  const nodeArgs = Array.isArray(value.args)
+    ? value.args.map(String)
+    : undefined;
+  const scopedParams =
+    value.repeat === undefined
+      ? scopeNestedTemplateParams(
+          scopeValues,
+          nodeArgs,
+          rawNodeDefaults,
+          resolvedNodeDefaults,
+        )
+      : scopeValues;
+  const nodeValues = {
+    ...(resolvedNodeDefaults ?? {}),
+    ...scopedParams,
+  };
   const pruned: Record<string, unknown> = { ...value };
+  if (
+    isRecord(value.profile) &&
+    (value.profile.kind === "builtin" ||
+      value.profile.kind === "external_harness") &&
+    typeof value.profile.harness === "string" &&
+    value.profile.harness.trim()
+  ) {
+    pruned.profile = resolveProfilePlaceholders(
+      value.profile as unknown as CommandTemplateActorProfile,
+      nodeValues,
+    );
+  }
   if (Object.hasOwn(value, "template")) {
     const nextTemplate = pruneActiveTemplateNodes(value.template, nodeValues);
     if (
@@ -212,12 +249,37 @@ function collectDirectPlaceholderNames(
   return names;
 }
 
+function collectConcreteBoundKeys(
+  value: unknown,
+  bound = new Set<string>(),
+): Set<string> {
+  if (Array.isArray(value)) {
+    for (const item of value) collectConcreteBoundKeys(item, bound);
+    return bound;
+  }
+  if (!isRecord(value)) return bound;
+  if (isRecord(value.defaults)) {
+    for (const [key, entry] of Object.entries(value.defaults)) {
+      if (typeof entry === "string" && entry.trim() && !/\{[^{}]+\}/.test(entry)) {
+        bound.add(key);
+      }
+    }
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "defaults" || key === "profile") continue;
+    collectConcreteBoundKeys(child, bound);
+  }
+  return bound;
+}
+
 /** Fixed-point placeholder names reachable from active template nodes through visible defaults. */
 export function collectReferencedPlaceholderNames(
   activeTemplate: unknown,
   topDefaults?: Record<string, unknown>,
 ): Set<string> {
   const names = collectDirectPlaceholderNames(activeTemplate);
+  const locallyBound = collectConcreteBoundKeys(activeTemplate);
+  for (const key of locallyBound) names.delete(key);
   const defaultMaps = [
     ...(topDefaults ? [topDefaults] : []),
     ...collectDefaultMaps(activeTemplate),
@@ -235,7 +297,7 @@ export function collectReferencedPlaceholderNames(
       const next = new Set<string>();
       extractPlaceholderNames(entry, next);
       for (const referenced of next) {
-        if (!names.has(referenced)) {
+        if (!locallyBound.has(referenced) && !names.has(referenced)) {
           names.add(referenced);
           queue.push(referenced);
         }
@@ -276,7 +338,7 @@ function distinctNonEmptyStrings(values: Array<string | undefined>): string[] {
       values
         .filter((value): value is string => typeof value === "string")
         .map((value) => value.trim())
-        .filter(Boolean),
+        .filter((value) => Boolean(value) && !/\{[^{}]+\}/.test(value)),
     ),
   ];
 }

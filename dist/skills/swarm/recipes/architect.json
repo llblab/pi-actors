@@ -12,7 +12,8 @@
     "lenses:array",
     "constraints:string",
     "model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string"
   ],
   "defaults": {
     "lenses": [
@@ -23,7 +24,8 @@
     ],
     "constraints": "Prefer small composable pieces, explicit contracts, and no broad workflow DSL.",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{reviewer.defaults.profile}"
   },
   "template": [
     {
@@ -37,7 +39,8 @@
           "lens": "{lenses[index]}",
           "instructions": "Propose one architecture direction and one smallest next slice within constraints: {constraints}",
           "model": "{model}",
-          "tools": "{tools}"
+          "tools": "{tools}",
+          "profile": "{profile}"
         }
       }
     },
@@ -47,7 +50,8 @@
         "target": "Use proposed directions from stdin for problem: {problem}",
         "constraints": "{constraints}",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -56,7 +60,8 @@
         "claim": "The proposed architecture can be advanced by a small validated next slice.",
         "evidence": "Use proposed directions and critique from stdin.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -66,7 +71,8 @@
         "mode": "risk-first",
         "risk_policy": "Prefer a feasible smallest next slice over ambitious completeness.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -75,7 +81,8 @@
         "input": "Use architecture synthesis from stdin.",
         "format": "Markdown sections: Direction, Rejected Alternatives, Risks, Component Contracts, Next Slice, Validation Gates.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     }
   ]

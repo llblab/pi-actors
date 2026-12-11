@@ -186,7 +186,7 @@ Outcome: Refine the [recorded design intake](docs/composition-transport.md) sepa
 
 ## 7. Context inversion via `notify`
 
-Outcome: Let the agent compose its next input from available Skills and request one visible delivery to its own session. The Recipe chooses **when** to deliver; the caller supplies **what** (for example `drying`, `grow loop` or `continue | looper`). Repetition requires a fresh agent decision. No domain-aware scheduler, arbitrary event hooks or automatic tool registration.
+Outcome: Extend the Recipe DSL so the agent can compose its next input and request one visible delivery to its own session. The caller supplies **what** (for example `drying` or `grow loop`); the Recipe selects **when** to deliver, independently of storage. Repetition requires a fresh agent decision. No domain-aware scheduler, arbitrary event hooks or automatic tool registration.
 
 ### N1 — Delivery contract and acceptance
 
@@ -195,7 +195,7 @@ Outcome: Let the agent compose its next input from available Skills and request 
 
 ### N2 — Composition ownership and migration decision
 
-- [ ] **N2.1 — Evaluate the package split.** Candidate: `pi-actors` owns `notify`, `while-true` (decompose and compose one bounded pass) and `looper` (continuation policy; consider `loop` as the name). `@llblab/skills` owns portable `grow` and `drying`. Verify standalone use, composition with an unrelated Skill, one owner per name in `pi-kit`, and no implicit dependency on project-specific Skills.
+- [ ] **N2.1 — Compose through the existing `actors` Skill.** Place `actors/notify` and reusable composition Recipes in `skills/actors/recipes/`, not separate `while-true`, `loop` or `looper` Skills in `pi-actors`. Specify how existing Recipe imports and templates express one bounded pass and optional self-delivery; add native DSL support only for missing effects. Keep task decomposition, progress assessment and the next-pass decision with the agent, not a fixed `repeat` or a Recipe per prompt. Target portable `grow` and `drying` in `@llblab/skills`. Verify standalone use, composition with an unrelated Skill through the same Recipe, one owner per name in `pi-kit`, and no implicit dependency on project-specific Skills.
 - [ ] **N2.2 — Decide `pi-grow-loop` parity and retirement separately.** Require N1 evidence and agreement on N2.1 before migration. Compare against visible interruptible continuation, 3–3600 s idle-based delay, same-turn replacement, cancellation, scope recovery or safe stop, status and both Telegram launchers. Require a compatible install/upgrade path without duplicate tools, missing Skills or competing schedulers. Keep the existing extension until equivalence and migration are explicitly approved.
 
 ## 8. Documentation validation

@@ -158,6 +158,29 @@ test("Retained host declarations allow Recipe restoration after discovery loss b
   }
 });
 
+test("Published role and project wrappers expose no internal bindings or placeholder types", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-role-schema-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skills = createActiveSkillRecipeContext(["actors", "swarm", "project-work"].map(name =>
+    ({ name, baseDir: join(process.cwd(), "skills", name) })));
+  const ctx = createRecipeResolutionContext("role-schemas", root, skills);
+  for (const [source, expected] of [
+    ["swarm/quorum-review", ["prompt"]], ["swarm/subagent-preflight", []],
+    ["swarm/lens-review", ["scope"]], ["project-work/release-readiness", ["version"]],
+    ["project-work/repo-health", []],
+  ] as const) {
+    const admitted = admitUserRecipe(join(root, "workflow.json"), ctx, { template: source });
+    assert.ok(admitted.tool, admitted.diagnostics.join("; "));
+    const tool = admitted.tool;
+    assert.deepEqual(tool.args.filter(key => !Object.hasOwn(tool.defaults, key)), expected, source);
+    assert.ok(!tool.args.includes("no_tools"));
+    if (source === "swarm/quorum-review") {
+      assert.deepEqual(JSON.parse(tool.defaults.profiles), []);
+      assert.deepEqual(tool.argTypes?.profiles, { kind: "array" });
+    }
+  }
+});
+
 const playerRecipe = {
   async: true,
   description: "Control local music.",

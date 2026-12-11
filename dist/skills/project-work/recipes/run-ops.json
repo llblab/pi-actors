@@ -10,7 +10,8 @@
     "lines:int",
     "stale_minutes:int",
     "model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string"
   ],
   "defaults": {
     "state_root": "~/.pi/agent/tmp/pi-actors",
@@ -18,7 +19,8 @@
     "lines": "80",
     "stale_minutes": "60",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{normalizer.defaults.profile}"
   },
   "template": [
     {
@@ -36,7 +38,8 @@
         "input": "Use actor run operations snapshot JSON from stdin. State root: {state_root}. Selected Run, if any: {run}",
         "format": "Markdown sections: Active Runs, Terminal Runs, Recent Events, Stale/Risky Runs, Recommended Actions, Follow-up Needed.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     }
   ]

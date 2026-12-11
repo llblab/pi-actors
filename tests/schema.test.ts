@@ -102,6 +102,18 @@ test("Template argument declarations reject conflicting types", () => {
   );
 });
 
+test("Only free references contribute types across sibling and nested scopes", () => {
+  const graph = { template: [
+    { defaults: { mode: "1", other: "{input:path}" }, template: "a {mode:int} {other}" },
+    { template: [{ defaults: { mode: "true" }, template: "b {mode:bool}" }] },
+    { template: "c {mode:path}" },
+  ] };
+  assert.deepEqual(getToolArgNames(graph), ["input", "mode"]);
+  assert.deepEqual(getTemplateArgTypes(graph), { input: { kind: "path" }, mode: { kind: "path" } });
+  assert.throws(() => getTemplateArgTypes({ template: [...graph.template, "d {mode:int}"] }),
+    /Conflicting argument type for mode/);
+});
+
 test("Stored tool arg declarations normalize forgiving input", () => {
   const normalized = normalizeStoredToolArgDeclarations(
     ["file", "lang=en", "lang"],

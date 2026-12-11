@@ -144,7 +144,8 @@ Imports are local aliases within one resolved execution graph:
 ```json
 {
   "description": "Review and format one report",
-  "args": ["input:string", "thinking:string=medium"],
+  "args": ["input:string", "profiles:array", "thinking:string"],
+  "defaults": { "thinking": "{current_thinking}" },
   "imports": {
     "review": "swarm/quorum-review",
     "format": {
@@ -158,7 +159,8 @@ Imports are local aliases within one resolved execution graph:
     {
       "name": "review",
       "values": {
-        "input": "{input}"
+        "prompt": "{input}",
+        "profiles": "{profiles}"
       }
     },
     {
@@ -178,6 +180,7 @@ An import `from` value accepts exactly one of these forms:
 | Form | Resolution |
 | --- | --- |
 | `<skill>/<recipe>` | One direct filename stem under the exact active Skill |
+| `user/<stem>` | User Recipe root. An explicit `fallback` applies only when missing, never on a disabled or broken target. |
 | `./file.json` or `../file.md` | Relative to the importing Recipe's directory |
 | `/absolute/path/to/file.json` | Exact absolute file |
 
@@ -199,8 +202,8 @@ An object binding can supply alias-local defaults or values:
 {
   "review": {
     "from": "swarm/quorum-review",
-    "defaults": { "thinking": "medium" },
-    "values": { "mode": "strict" }
+    "defaults": { "merge_mode": "risk-first" },
+    "values": { "profiles": "{profiles}" }
   }
 }
 ```

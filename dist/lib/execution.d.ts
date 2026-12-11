@@ -6,9 +6,12 @@
 import * as CommandTemplates from "./command-templates.ts";
 import type { RegisteredTool } from "./config.ts";
 export interface ToolExecOptions {
+    /** The observing runner records acceptance after extraction, never on a raw envelope. */
+    selectResponse?: (raw: ToolExecResult) => Promise<ToolExecResult>;
+    pipelinePrompt?: "stdin" | number;
     actorRecipeContext?: CommandTemplates.CommandTemplateActorRecipeContext;
     evidenceContext?: {
-        acceptOutput?: "review_evidence";
+        acceptOutput?: CommandTemplates.CommandTemplateObjectConfig["accept_output"];
         label?: string;
         repeatIndex?: string;
     };

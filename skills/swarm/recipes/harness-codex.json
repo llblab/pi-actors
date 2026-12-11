@@ -41,6 +41,7 @@
       "auth_mode": "native",
       "check_command": "codex doctor",
       "supports_tools_allowlist": false
-    }
+    },
+    "pipeline_prompt": "stdin"
   }
 }

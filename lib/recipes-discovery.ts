@@ -80,6 +80,12 @@ function assertToolSafeRepeatConfig(
     template?: unknown;
     recover?: unknown;
   };
+  if (node.repeat && typeof node.repeat === "object") {
+    for (const source of Object.values(node.repeat)) {
+      if (typeof source !== "string" || argTypes[source]?.kind !== "array")
+        throw new Error("Parallel repeat requires declared array arguments.");
+    }
+  }
   if (typeof node.repeat === "string") {
     const trimmed = node.repeat.trim();
     if (!/^\d+$/.test(trimmed)) {
@@ -449,7 +455,8 @@ function projectRegisteredTool(
     Object.entries(effectiveArgTypes).filter(([arg]) => callerArgSet.has(arg)),
   );
   const defaults = Object.fromEntries(
-    Object.entries(cfg.defaults ?? {}).filter(([arg]) => callerArgSet.has(arg)),
+    Object.entries(cfg.defaults ?? {}).filter(([arg]) => callerArgSet.has(arg))
+      .map(([key, value]) => [key, Array.isArray(value) ? JSON.stringify(value) : value] as const),
   );
   const storedArgs = cfg.args?.filter((arg) =>
     callerArgSet.has(Schema.parseToolArgToken(String(arg)).arg),

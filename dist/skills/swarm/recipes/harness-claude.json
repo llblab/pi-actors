@@ -42,6 +42,7 @@
       "auth_mode": "native",
       "check_command": "claude auth status",
       "supports_tools_allowlist": true
-    }
+    },
+    "pipeline_prompt": "stdin"
   }
 }

@@ -28,11 +28,13 @@
     "name": "runner",
     "values": {
       "profile": "{profile}",
-      "prompt": "Preflight check for stage {stage}. Confirm this profile, model, thinking level, and tool policy can start before expensive fanout. Do not inspect files. {output_format}",
+      "prompt": "Preflight check for stage {stage}. Confirm this profile, model, thinking level, and tool policy can start before expensive fanout. Do not inspect files. Reply exactly: ACTOR_PREFLIGHT_OK",
       "model": "{model}",
       "thinking": "{thinking}",
       "tools": "{tools}",
       "cwd": "{cwd}"
-    }
+    },
+    "accept_output": "preflight",
+    "tools_default": "none"
   }
 }

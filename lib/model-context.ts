@@ -5,11 +5,13 @@
  */
 
 import {
+  selectRepeatInput,
   resolveInheritedDefaultReferences,
   resolveProfilePlaceholders,
   scopeNestedTemplateParams,
   shouldRunCommandTemplateNode,
   type CommandTemplateActorProfile,
+  type CommandTemplateValue,
 } from "./command-templates.ts";
 
 export interface CurrentModelContext {
@@ -161,6 +163,13 @@ export function pruneActiveTemplateNodes(
     !shouldRunCommandTemplateNode(value.when, guardValues)
   ) {
     return undefined;
+  }
+  if (isRecord(value.repeat)) {
+    const { key, items } = selectRepeatInput(value.repeat as Record<string, string>, guardValues,
+      value.template as CommandTemplateValue);
+    // Inspect distinct bindings, not the default member repeated N times.
+    return [...new Set(items)].map(item =>
+      pruneActiveTemplateNodes(value.template, { ...guardValues, [key]: item }));
   }
   const nodeArgs = Array.isArray(value.args)
     ? value.args.map(String)

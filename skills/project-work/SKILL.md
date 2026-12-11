@@ -24,6 +24,7 @@ Choose `project-work/release-readiness` for a repository and release version: it
 ## Inputs and evidence
 
 - Scope every workflow to the caller-selected repository, docs directory, or Run state. Release workflows require the `version` they check.
+- The five workflows with agent stages use `user/subagent` through their imported roles. Use `profile` for a single route. For release readiness set `reviewer_profile`, `verifier_profile`, `merger_profile` and `judge_profile` separately. Omission uses the enrolled default. These choices do not change deterministic steps.
 - Treat `validation_command` as trusted executable input. Do not invent or broaden it.
 - Each workflow's report is the Run's output: it arrives with the completion and stays in `stdout.txt`. These workflows write no files; to keep a report at your own path, save it yourself or compose the workflow with `actors/file-write`.
 - Preserve degraded or insufficient evidence. Never turn partial reviewer output into consensus or an unavailable `run-ops` Trace selection into an empty history.

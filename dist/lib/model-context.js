@@ -3,7 +3,7 @@
  * Zones: pi session context, recipe inheritance
  * Owns current model/thinking extraction from Pi tool contexts and implicit command-template values.
  */
-import { resolveInheritedDefaultReferences, resolveProfilePlaceholders, scopeNestedTemplateParams, shouldRunCommandTemplateNode, } from "./command-templates.js";
+import { selectRepeatInput, resolveInheritedDefaultReferences, resolveProfilePlaceholders, scopeNestedTemplateParams, shouldRunCommandTemplateNode, } from "./command-templates.js";
 export const CURRENT_MODEL_VALUE_KEY = "current_model";
 export const CURRENT_THINKING_VALUE_KEY = "current_thinking";
 export function getCurrentModelPattern(ctx) {
@@ -95,6 +95,11 @@ export function pruneActiveTemplateNodes(value, scopeValues) {
     if ((typeof value.when === "boolean" || typeof value.when === "string") &&
         !shouldRunCommandTemplateNode(value.when, guardValues)) {
         return undefined;
+    }
+    if (isRecord(value.repeat)) {
+        const { key, items } = selectRepeatInput(value.repeat, guardValues, value.template);
+        // Inspect distinct bindings, not the default member repeated N times.
+        return [...new Set(items)].map(item => pruneActiveTemplateNodes(value.template, { ...guardValues, [key]: item }));
     }
     const nodeArgs = Array.isArray(value.args)
         ? value.args.map(String)

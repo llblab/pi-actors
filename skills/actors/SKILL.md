@@ -57,8 +57,8 @@ Make a maintained capability a persistent tool
 Keep the same capability with narrower defaults
 → actors_tool_register from=<skill>/<recipe> defaults={...}
 
-Register a trusted command as a tool
-→ actors_tool_register template="..."
+Register a trusted command or compose named Recipe steps
+→ actors_tool_register template="..." or template=[...] imports={...}
 
 Promote a reviewed draft
 → actors_tool_register draft=<draft-path>
@@ -118,7 +118,7 @@ Name a tool after what owns the behavior (`audio_transcribe`, `repo_check`). Kee
 
 Quitting, reloading or replacing the session stops this session's Runs. See [retention](./references/runs.md#retention) before relying on Run files long-term.
 
-Pi subagents run on your current model and reasoning effort; pass `model` or `thinking` only to use different ones.
+The Pi starter inherits coordinator policy. For enrolled profiles use the `swarm` Skill; pinned bindings are internal, not extra tool arguments. `user/subagent` names the user Recipe, not a second tool invocation.
 
 A completion shows the Run's output; a failed Run shows its errors and `exit_code`. When the text is cut at `[Read from line N]`, continue in the first listed file, only if you need the rest.
 

@@ -232,6 +232,8 @@ const COMMAND_TEMPLATE_KEYS = new Set([
   "failure",
   "label",
   "min_successful",
+  "pipeline_prompt",
+  "tools_default",
   "name",
   "output",
   "parallel",

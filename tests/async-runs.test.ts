@@ -1624,6 +1624,40 @@ test("Async runs publish a declared JSON actor response and keep the raw step ca
   }
 });
 
+test("External review pipeline carries opaque data and retained citations through argv and stdin after extraction", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-pipeline-"));
+  const stateDir = fixtureRunDir(root, "route-evidence");
+  const script = join(root, "envelope.mjs");
+  await writeFile(script, [
+    'import { readFileSync } from "node:fs";',
+    'const input = process.argv[2] ?? readFileSync(0, "utf8");',
+    'const data = "literal {model} with spaces";',
+    'if (input.startsWith("merge") && (!input.includes(data) || !input.includes("steps.json#command-001"))) process.exit(3);',
+    'if (input.startsWith("normalize") && (!input.includes("merged") || !input.includes("steps.json#command-001") || !input.includes("steps.json#command-002"))) process.exit(4);',
+    'const answer = input.startsWith("review") ? data : input.startsWith("merge") ? "merged" : "Status: complete steps.json#command-001 steps.json#command-002";',
+    'console.log(JSON.stringify({ result: "ACTOR_REVIEW_RESULT\\n" + answer }));',
+  ].join("\n"));
+  const cmd = JSON.stringify(process.execPath) + " " + JSON.stringify(script);
+  startFixtureRun(root, { run_id: "route-evidence",
+    template: ["reviewer", "merger", "normalizer"].map((stage, i) => ({
+      actorRecipeContext: { alias: stage }, failure: "root" as const,
+      defaults: { prompt: ["review", "merge", "normalize"][i] },
+      ...(i === 1 ? { pipeline_prompt: "argv" as const, template: cmd + " {prompt}" }
+        : { pipeline_prompt: "stdin" as const, template: cmd, stdin: "{prompt}" }),
+      result_extract: { from: "stdout" as const, format: "json" as const, text_path: "result" },
+      accept_output: "review_evidence" as const,
+    })),
+  }, root);
+  const result = await waitForResult(stateDir);
+  await waitForRunProcessExit(stateDir);
+  assert.equal(result.code, 0, JSON.stringify(result));
+  const evidence = JSON.parse(await readFile(join(stateDir, "steps.json"), "utf8"));
+  assert.equal(evidence.report_evidence.complete_allowed, true);
+  assert.deepEqual(evidence.commands.map((item: any) => item.semantic_acceptance), ["accepted", "accepted", "accepted"]);
+  assert.doesNotMatch(evidence.commands[1].command, /literal/);
+  await rm(root, { recursive: true, force: true });
+});
+
 test("Async runs publish a declared result file and keep the raw step capture", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-runs-extract-file-"));
   const stateDir = fixtureRunDir(root, "extract-file");

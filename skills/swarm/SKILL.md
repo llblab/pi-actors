@@ -47,6 +47,8 @@ Enroll, migrate, update, audit, smoke-test or disable a profile inside this Skil
 
 Enrolled external profiles join single delegations and multi-actor or quorum swarms under the same rules as Pi profiles: disjoint scopes, one writer per scope, isolated `cwd` for parallel writers, and coordinator-owned synthesis.
 
+Roles import `user/subagent` (starter only if absent). Compose `swarm/harness-*` via `imports` or author a custom branch. Choose `profiles` for quorum voters, not a list of model overrides on a pinned runner. Preflight, merge, judge and normalization default to no tools; request an explicit allowlist only where necessary. A failed preflight stops fanout.
+
 ## Coordinator protocol
 
 The coordinator owns the whole result even when participants choose local implementation details.

@@ -12,14 +12,16 @@
     "docs_dir:path",
     "validation_command:string",
     "model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string"
   ],
   "defaults": {
     "repo": ".",
     "docs_dir": "docs",
     "validation_command": "npm run validate",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{normalizer.defaults.profile}"
   },
   "template": [
     {
@@ -55,7 +57,8 @@
         "input": "Use repository status, recent log, docs index, and validation output from stdin. Repo: {repo}.",
         "format": "Markdown sections: Branch State, Recent Commits, Docs Surface, Validation, Risks, Next Actions.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     }
   ]

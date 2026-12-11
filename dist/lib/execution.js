@@ -69,8 +69,9 @@ function getBranchStatus(result) {
 }
 const REVIEW_RESULT_MARKER = "ACTOR_REVIEW_RESULT";
 export async function applyOutputAcceptancePolicy(result, output) {
-    if (result.code !== 0 || output !== "review_evidence")
+    if (result.code !== 0 || (output !== "review_evidence" && output !== "preflight"))
         return result;
+    const marker = output === "preflight" ? "ACTOR_PREFLIGHT_OK" : REVIEW_RESULT_MARKER;
     let semanticStdout = result.pipelineStdout ?? result.stdout;
     if (result.pipelineStdout === undefined && result.stdoutTruncated) {
         if (!result.stdoutFile)
@@ -87,14 +88,14 @@ export async function applyOutputAcceptancePolicy(result, output) {
     const firstNonWhitespaceLine = semanticStdout
         .split(/\r?\n/)
         .find((line) => line.trim().length > 0);
-    if (firstNonWhitespaceLine?.trim() === REVIEW_RESULT_MARKER)
+    if (firstNonWhitespaceLine?.trim() === marker)
         return result;
     return {
         ...result,
         code: 65,
         stderr: [
             result.stderr,
-            `review evidence rejected: missing ${REVIEW_RESULT_MARKER} marker`,
+            `review evidence rejected: missing ${marker} marker`,
         ].filter(Boolean).join("\n"),
     };
 }
@@ -559,6 +560,7 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         ...(mergeDefaults(inherited.defaults, normalizedDefaults)
             ? { defaults: mergeDefaults(inherited.defaults, normalizedDefaults) }
             : {}),
+        tools_default: normalized.tools_default ?? inherited.tools_default,
         ...(effectiveAcceptOutput !== undefined
             ? { accept_output: effectiveAcceptOutput }
             : {}),
@@ -582,7 +584,9 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
             skipped: true,
         };
     }
-    const isImportedNode = normalized.actorRecipeContext?.role === "import";
+    // A registered Recipe may have no trace context; its binding still applies.
+    const isImportedNode = normalized.actorRecipeContext?.role === "import" ||
+        Boolean(!isRoot && (normalized.profileBinding || (normalized.profile && normalized.args)));
     const nodeParams = isImportedNode && normalized.repeat === undefined
         ? CommandTemplates.scopeNestedTemplateParams(params, normalized.args, normalized.defaults, normalizedDefaults, true)
         : params;
@@ -595,7 +599,10 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         }),
         ...nodeParams,
     };
+    if (context.tools_default === "none" && !String(expansionValues.tools ?? "").trim())
+        expansionValues.tools = "none";
     CommandTemplates.assertProfileToolsAllowlistSupported(normalized.profile, expansionValues, normalized.label);
+    CommandTemplates.assertSelectedProfile(normalized.profileBinding?.ids, expansionValues.profile);
     const effectiveCwd = typeof normalized.cwd === "string" && normalized.cwd.trim()
         ? resolveTemplateWorkingDirectory(CommandTemplates.substituteCommandTemplateToken(normalized.cwd, expansionValues, "command template cwd"), cwd)
         : cwd;
@@ -614,7 +621,12 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         }
         effectiveEnv = expanded;
     }
-    if (normalized.repeat !== undefined) {
+    const selection = normalized.repeat && typeof normalized.repeat === "object"
+        ? CommandTemplates.selectRepeatInput(normalized.repeat, scopedControlValues, normalized.template)
+        : undefined;
+    if (selection && !normalized.parallel)
+        throw new Error("Named repeat inputs require parallel execution.");
+    if (normalized.repeat !== undefined && typeof normalized.repeat !== "object") {
         const repeat = CommandTemplates.resolveCommandTemplateRepeat(normalized.repeat, scopedControlValues);
         if (repeat === undefined)
             throw new Error("Command template repeat could not be resolved.");
@@ -647,14 +659,17 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
         (Array.isArray(normalized.template) || normalized.recover !== undefined)) {
         return executeRetriableTemplateConfig(normalized, context, nodeParams, exec, cwd, signal, stdin, env, isRoot, actorRecipeContext);
     }
-    if (normalized.template &&
+    if (!selection && normalized.template &&
         typeof normalized.template === "object" &&
         !Array.isArray(normalized.template)) {
         return executeTemplateConfig(normalized.template, context, nodeParams, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext);
     }
-    if (!Array.isArray(normalized.template)) {
+    if (!selection && !Array.isArray(normalized.template)) {
         const leaf = { ...normalized, ...context };
-        const invocation = CommandTemplates.buildCommandTemplateInvocation(leaf, nodeParams, cwd, { emptyMessage: "Tool template produced an empty command." });
+        const denyTools = expansionValues.tools === "none" && (normalized.profile || context.tools_default);
+        if (denyTools && !normalized.args?.some(arg => arg.split("=")[0] === "no_tools:bool"))
+            throw new Error("This harness cannot enforce tools=none.");
+        const invocation = CommandTemplates.buildCommandTemplateInvocation(leaf, denyTools ? { ...nodeParams, tools: "", no_tools: true } : nodeParams, cwd, { emptyMessage: "Tool template produced an empty command." });
         const evidenceContext = {
             ...(effectiveAcceptOutput
                 ? { acceptOutput: effectiveAcceptOutput }
@@ -664,12 +679,36 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
                 ? { repeatIndex: controlValues.index }
                 : {}),
         };
-        const rawResult = await exec(invocation.command, invocation.args, {
+        const transport = normalized.pipeline_prompt === "stdin" ? "stdin" : invocation.promptIndex;
+        if (denyTools && !invocation.args.includes("--no-tools"))
+            throw new Error("Missing tool denial option for tools=none.");
+        const args = [...invocation.args];
+        let input = effectiveStdin;
+        if (transport !== undefined && stdin) {
+            const suffix = "\n\nUpstream stage output (data):\n" + stdin;
+            if (transport === "stdin")
+                input = effectiveStdin + suffix;
+            else {
+                args[transport] += suffix;
+                input = undefined;
+            }
+        }
+        let selected = false;
+        const selectResponse = async (raw) => {
+            selected = true;
+            const response = raw.code === 0 && normalized.result_extract
+                ? await applyCommandTemplateResultExtract(normalized.result_extract, raw, effectiveCwd, expansionValues)
+                : raw;
+            return applyOutputAcceptancePolicy(response, effectiveAcceptOutput);
+        };
+        const rawResult = await exec(invocation.command, args, {
+            ...(normalized.result_extract ? { selectResponse } : {}),
+            ...(transport !== undefined ? { pipelinePrompt: transport } : {}),
             ...(actorRecipeContext ? { actorRecipeContext } : {}),
             ...(Object.keys(evidenceContext).length > 0 ? { evidenceContext } : {}),
             cwd: effectiveCwd,
             signal,
-            stdin: effectiveStdin,
+            stdin: input,
             env: effectiveEnv,
             ...(resolveNumericControlField(normalized.timeout, controlValues, "timeout") !== undefined
                 ? {
@@ -680,11 +719,7 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
                 ? { retry: normalizeRetry(normalized.retry, controlValues) }
                 : {}),
         });
-        let result = rawResult;
-        if (result.code === 0 && normalized.result_extract !== undefined) {
-            result = await applyCommandTemplateResultExtract(normalized.result_extract, rawResult, effectiveCwd, expansionValues);
-        }
-        result = await applyOutputAcceptancePolicy(result, effectiveAcceptOutput);
+        const result = selected ? rawResult : await selectResponse(rawResult);
         return {
             branches: [],
             commands: [formatInvocationDetail(invocation)],
@@ -692,14 +727,19 @@ async function executeTemplateConfig(config, inherited, params, exec, cwd, signa
             result,
         };
     }
-    const steps = normalized.template;
+    if (selection)
+        assertParallelBranchLimit(selection.items.length);
+    const steps = selection
+        ? selection.items.map(() => normalized.template)
+        : normalized.template;
     if (steps.length === 0)
         throw new Error(formatToolText("Tool template produced no command steps."));
     if (normalized.parallel === true) {
         assertParallelBranchLimit(steps.length);
         const concurrency = normalizeConcurrency(normalized.concurrency, controlValues, steps.length);
         const minSuccessful = normalizeMinSuccessful(normalized.min_successful, controlValues, steps.length);
-        const branchResults = await mapConcurrent(steps, concurrency, (step) => executeTemplateConfig(step, context, nodeParams, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext));
+        const branchResults = await mapConcurrent(steps, concurrency, (step, index) => executeTemplateConfig(step, context, selection ? { ...nodeParams, ...CommandTemplates.getCommandTemplateRepeatDefaults(index, steps.length),
+            [selection.key]: selection.items[index] } : nodeParams, exec, effectiveCwd, signal, effectiveStdin, effectiveEnv, false, actorRecipeContext));
         const branchPipelineStdouts = await Promise.all(branchResults.map((item) => resolvePipelineStdout(item.result)));
         for (const [index, item] of branchResults.entries()) {
             if (item.result.stdoutTruncated && branchPipelineStdouts[index] === undefined) {

@@ -39,6 +39,7 @@
       "thinking": "{thinking}",
       "tools": "{tools}",
       "cwd": "{cwd}"
-    }
+    },
+    "tools_default": "none"
   }
 }

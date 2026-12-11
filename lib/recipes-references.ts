@@ -44,7 +44,7 @@ export interface TemplateRecipeDefinition {
   when?: boolean | string;
   timeout?: number | string;
   delay?: number | string;
-  accept_output?: "review_evidence";
+  accept_output?: "review_evidence" | "preflight";
   output?: string;
   artifacts?: Record<string, string>;
   control?: string[];
@@ -515,6 +515,13 @@ function validateRecipeExecutionContext(
     throw new Error("Recipe cwd must be a string.");
   if (node.stdin !== undefined && typeof node.stdin !== "string")
     throw new Error("Recipe stdin must be a string.");
+  if (node.tools_default !== undefined && node.tools_default !== "none")
+    throw new Error("tools_default must be none.");
+  if (node.pipeline_prompt !== undefined &&
+      (typeof node.template !== "string" ||
+       !(node.pipeline_prompt === "argv" ? !node.stdin && CommandTemplates.splitCommandTemplate(node.template).filter(word => word === "{prompt}").length === 1
+          : node.pipeline_prompt === "stdin" && node.stdin === "{prompt}")))
+    throw new Error("pipeline_prompt requires a single {prompt} argument or stdin binding.");
   if (node.env !== undefined)
     CommandTemplates.assertValidCommandTemplateEnv(node.env);
   if (node.profile !== undefined)
@@ -1065,6 +1072,7 @@ function loadDelegatedRecipe(
     value,
     dirname(currentRecipeFile),
     options.skillContext,
+    options.recipeRoot,
   );
   if (!path) return undefined;
   const config = readResolvedRecipeConfig(
@@ -1273,6 +1281,11 @@ function expandImportNodes(
       imported.config.profile,
       imported.config.args,
     );
+    // Preserve the imported dispatch contract even when the role supplies
+    // its own wider args. Dynamic members must be checked before fanout.
+    const profileType = Schema.parseToolArgDeclarationList(imported.config.args ?? []).argTypes.profile;
+    if (profileType?.kind === "enum" && typeof expanded === "object" && !Array.isArray(expanded))
+      expanded.profileBinding = { ids: profileType.values, acceptsModel: importedArgNames?.has("model") === true };
     return options.includeActorRecipeContext
       ? withActorRecipeContext(expanded, {
           alias: imported.alias,
@@ -1532,7 +1545,7 @@ export function readResolvedRecipeConfig(
     typeof substituted.delay === "string"
       ? { delay: substituted.delay }
       : {}),
-    ...(substituted.accept_output === "review_evidence"
+    ...(substituted.accept_output === "review_evidence" || substituted.accept_output === "preflight"
       ? { accept_output: substituted.accept_output }
       : {}),
     ...(typeof substituted.output === "string"

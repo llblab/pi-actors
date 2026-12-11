@@ -140,7 +140,7 @@ export interface AsyncRunStartParams {
   when?: boolean | string;
   timeout?: number | string;
   delay?: number | string;
-  accept_output?: "review_evidence";
+  accept_output?: "review_evidence" | "preflight";
   output?: string;
   artifacts?: Record<string, RunArtifactDeclaration>;
   control?: string[];

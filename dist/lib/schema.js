@@ -276,42 +276,64 @@ function collectWhenDeclarations(source, declarations) {
     if (bareCondition)
         declarations.push(parseToolArgToken(comparison ? bareCondition[1] : `${bareCondition[1]}:bool=false`));
 }
-function collectCommandTemplateConfigDeclarations(config, declarations) {
-    if (typeof config === "string") {
-        collectTemplatePlaceholderDeclarations(config, declarations);
-        return;
-    }
-    if (!config || typeof config !== "object")
-        return;
+/** A guard and default expressions read the parent scope. Only free variables
+ * of the resulting subtree contribute names and inferred types to the caller. */
+function collectCommandTemplateConfigDeclarations(config, declarations, outer) {
     if (Array.isArray(config)) {
         for (const step of config)
-            collectCommandTemplateConfigDeclarations(step, declarations);
+            collectCommandTemplateConfigDeclarations(step, declarations, outer ?? new Set());
         return;
     }
-    if (config.template !== undefined)
-        collectCommandTemplateConfigDeclarations(config.template, declarations);
-    if (config.recover !== undefined)
-        collectCommandTemplateConfigDeclarations(config.recover, declarations);
-    for (const field of [config.timeout, config.delay, config.retry, config.repeat]) {
-        if (typeof field === "string")
-            collectTemplatePlaceholderDeclarations(field, declarations);
+    const node = typeof config === "string" ? { template: config } : config;
+    if (!node || typeof node !== "object")
+        return;
+    const collect = (source, hidden, guard = false) => {
+        if (typeof source !== "string")
+            return;
+        const refs = [];
+        if (guard)
+            collectWhenDeclarations(source, refs);
+        else
+            collectTemplatePlaceholderDeclarations(source, refs);
+        for (const ref of refs)
+            if (!hidden?.has(ref.arg))
+                declarations.push(ref);
+    };
+    collect(node.when, outer, true);
+    const local = new Set(outer);
+    const bound = Object.entries(node.defaults ?? {});
+    const declared = !outer && node.args ? new Set(getExplicitToolArgNames(node.args)) : undefined;
+    const references = new Map();
+    for (const [key, value] of bound) {
+        if (!outer && (!declared || declared.has(key)))
+            continue;
+        const refs = [];
+        if (typeof value === "string")
+            collectTemplatePlaceholderDeclarations(value, refs);
+        if (!refs.some(ref => ref.arg === key))
+            local.add(key);
+        references.set(key, refs);
     }
-    if (typeof config.cwd === "string")
-        collectTemplatePlaceholderDeclarations(config.cwd, declarations);
-    if (typeof config.stdin === "string")
-        collectTemplatePlaceholderDeclarations(config.stdin, declarations);
-    if (config.env &&
-        typeof config.env === "object" &&
-        !Array.isArray(config.env)) {
-        for (const value of Object.values(config.env)) {
-            if (typeof value === "string")
-                collectTemplatePlaceholderDeclarations(value, declarations);
+    if (node.repeat && typeof node.repeat === "object") {
+        for (const key of Object.keys(node.repeat))
+            local.add(key);
+    }
+    for (const refs of references.values()) {
+        for (const ref of refs) {
+            if (local.has(ref.arg) || ref.arg === "current_model" || ref.arg === "current_thinking")
+                continue;
+            declarations.push(ref);
         }
     }
-    if (typeof config.when === "string")
-        collectWhenDeclarations(config.when, declarations);
-    if (typeof config.result_extract?.path === "string")
-        collectTemplatePlaceholderDeclarations(config.result_extract.path, declarations);
+    for (const child of [node.template, node.recover]) {
+        if (typeof child === "string")
+            collect(child, local);
+        else if (child)
+            collectCommandTemplateConfigDeclarations(child, declarations, local);
+    }
+    for (const field of [node.timeout, node.delay, node.retry, node.repeat, node.cwd,
+        node.stdin, ...Object.values(node.env ?? {}), node.result_extract?.path])
+        collect(field, local);
 }
 function getTemplatePlaceholderDeclarations(config) {
     const declarations = [];
@@ -360,101 +382,12 @@ export function getExplicitToolArgDefaults(args) {
         .filter((item) => item.defaultValue !== undefined)
         .map((item) => [item.arg, item.defaultValue]));
 }
-function collectUnboundToolArgNames(config, boundKeys, names, depth) {
-    if (typeof config === "string") {
-        for (const declaration of getTemplatePlaceholderDeclarations(config)) {
-            if (!boundKeys.has(declaration.arg))
-                names.push(declaration.arg);
-        }
-        return;
-    }
-    if (Array.isArray(config)) {
-        for (const item of config)
-            collectUnboundToolArgNames(item, boundKeys, names, depth + 1);
-        return;
-    }
-    if (!config || typeof config !== "object")
-        return;
-    if (typeof config.when === "string") {
-        const whenDeclarations = [];
-        collectWhenDeclarations(config.when, whenDeclarations);
-        for (const declaration of whenDeclarations) {
-            if (!boundKeys.has(declaration.arg))
-                names.push(declaration.arg);
-        }
-    }
-    let nextBound = boundKeys;
-    if (depth > 0 && config.defaults && typeof config.defaults === "object") {
-        const updated = new Set(boundKeys);
-        for (const [key, value] of Object.entries(config.defaults)) {
-            if (typeof value === "string" && /\{[^{}]+\}/.test(value)) {
-                const refs = [];
-                collectTemplatePlaceholderDeclarations(value, refs);
-                const refNames = new Set(refs.map((item) => item.arg));
-                for (const ref of refNames) {
-                    if (!boundKeys.has(ref))
-                        names.push(ref);
-                }
-                if (!refNames.has(key))
-                    updated.add(key);
-            }
-            else {
-                updated.add(key);
-            }
-        }
-        nextBound = updated;
-    }
-    if (config.template !== undefined)
-        collectUnboundToolArgNames(config.template, nextBound, names, depth + 1);
-    if (config.recover !== undefined)
-        collectUnboundToolArgNames(config.recover, nextBound, names, depth + 1);
-    for (const field of [config.timeout, config.delay, config.retry, config.repeat]) {
-        if (typeof field === "string") {
-            for (const declaration of getTemplatePlaceholderDeclarations(field)) {
-                if (!nextBound.has(declaration.arg))
-                    names.push(declaration.arg);
-            }
-        }
-    }
-    if (typeof config.cwd === "string") {
-        for (const declaration of getTemplatePlaceholderDeclarations(config.cwd)) {
-            if (!nextBound.has(declaration.arg))
-                names.push(declaration.arg);
-        }
-    }
-    if (typeof config.stdin === "string") {
-        for (const declaration of getTemplatePlaceholderDeclarations(config.stdin)) {
-            if (!nextBound.has(declaration.arg))
-                names.push(declaration.arg);
-        }
-    }
-    if (config.env &&
-        typeof config.env === "object" &&
-        !Array.isArray(config.env)) {
-        for (const value of Object.values(config.env)) {
-            if (typeof value === "string") {
-                for (const declaration of getTemplatePlaceholderDeclarations(value)) {
-                    if (!nextBound.has(declaration.arg))
-                        names.push(declaration.arg);
-                }
-            }
-        }
-    }
-    if (typeof config.result_extract?.path === "string") {
-        for (const declaration of getTemplatePlaceholderDeclarations(config.result_extract.path)) {
-            if (!nextBound.has(declaration.arg))
-                names.push(declaration.arg);
-        }
-    }
-}
 export function getToolArgNames(config) {
     const normalizedConfig = CommandTemplates.normalizeCommandTemplateConfig(config);
     const declaredArgs = Array.isArray(normalizedConfig.args)
         ? normalizedConfig.args.map((item) => parseToolArgToken(String(item)).arg)
         : [];
-    const unbound = [];
-    collectUnboundToolArgNames(config, new Set(), unbound, 0);
-    return mergeUnique([...declaredArgs, ...unbound]);
+    return mergeUnique([...declaredArgs, ...getTemplatePlaceholderNames(config)]);
 }
 export function getRequiredToolArgNames(config) {
     const required = new Set();

@@ -8,6 +8,7 @@
   },
   "args": [
     "prompt:string",
+    "profiles:array",
     "models:array",
     "merge_mode:enum(consensus-first,risk-first)",
     "merger_model:string",
@@ -24,18 +25,23 @@
     "judge_model": "{current_model}",
     "profile": "{subagent.defaults.profile}",
     "merger_profile": "{merger.defaults.profile}",
-    "judge_profile": "{judge.defaults.profile}"
+    "judge_profile": "{judge.defaults.profile}",
+    "models": [],
+    "profiles": []
   },
   "template": [
     {
       "parallel": true,
-      "repeat": "{models.length}",
+      "repeat": {
+        "profile": "profiles",
+        "model": "models"
+      },
       "failure": "branch",
       "template": {
         "name": "subagent",
         "values": {
           "prompt": "{prompt}",
-          "model": "{models[index]}",
+          "model": "{model}",
           "tools": "{tools}",
           "output_format": "Vote-style Markdown: Verdict, Rationale, Evidence, Confidence.",
           "profile": "{profile}"

@@ -395,6 +395,41 @@ export function scopeNestedTemplateParams(params, nodeArgs, rawNodeDefaults, res
     }
     return scoped;
 }
+export function assertSelectedProfile(options, id) {
+    if (options && (typeof id !== "string" || !options.includes(id)))
+        throw new Error(`Unknown profile. Select one of: ${options.join(", ")}.`);
+}
+/** Choose a single nonempty source for a parallel repeat. Only declared
+ * child arguments can be bound; never allow a repeat to write runtime keys. */
+export function selectRepeatInput(repeat, values, child) {
+    const sources = Object.entries(repeat);
+    const targetArgs = child && typeof child === "object" && !Array.isArray(child) ? child.args : undefined;
+    let selected;
+    for (const [key, source] of sources) {
+        if (!targetArgs?.some(arg => arg.split(/[=:]/, 1)[0] === key) ||
+            LEXICAL_SCOPE_PASSTHROUGH_KEYS.has(key) || key === "run_id" ||
+            typeof source !== "string" || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(source))
+            throw new Error("Parallel repeat must bind a declared child argument to an array input.");
+        const items = values[source];
+        if (items === undefined || (Array.isArray(items) && !items.length))
+            continue;
+        if (!Array.isArray(items) || items.some(item => typeof item !== "string" || !item.trim()))
+            throw new Error(`Invalid repeat list: ${source} must contain non-empty strings.`);
+        if (selected)
+            throw new Error("Supply exactly one non-empty repeat list.");
+        if (child && typeof child === "object" && !Array.isArray(child) && child.profileBinding) {
+            if (key === "profile")
+                for (const id of items)
+                    assertSelectedProfile(child.profileBinding.ids, id);
+            if (key === "model" && !child.profileBinding.acceptsModel)
+                throw new Error("This runner pins its models. Supply profiles instead of models.");
+        }
+        selected = { key, items };
+    }
+    if (!selected)
+        throw new Error(`Supply exactly one non-empty repeat list: ${Object.values(repeat).join(", ")}.`);
+    return selected;
+}
 export function resolveCommandTemplateRepeat(value, values = {}) {
     if (value === undefined)
         return undefined;
@@ -563,6 +598,9 @@ export function getCommandTemplateRepeatDefaults(index, repeat) {
     return values;
 }
 function expandRepeatConfig(config, context) {
+    // Inspect the body once; per-member dispatch needs launch values.
+    if (typeof config.repeat === "object")
+        return undefined;
     const repeat = resolveCommandTemplateRepeat(config.repeat, context.defaults ?? {});
     if (repeat === undefined)
         return undefined;
@@ -1284,9 +1322,20 @@ export function buildCommandTemplateInvocation(config, values, cwd, options = {}
         ...values,
     };
     const command = expandCommandTemplateExecutable(substituteCommandTemplateToken(commandPart, resolvedValues, options.missingLabel), cwd);
-    const args = parts
-        .slice(1)
-        .map((part) => substituteCommandTemplateToken(part, resolvedValues, options.missingLabel))
-        .filter((part) => part !== "");
-    return resolveCommandTemplateScriptInvocation({ command, args });
+    const args = [];
+    let promptIndex;
+    for (const part of parts.slice(1)) {
+        const value = substituteCommandTemplateToken(part, resolvedValues, options.missingLabel);
+        if (normalizedConfig.pipeline_prompt === "argv" && part === "{prompt}") {
+            if (!value || promptIndex !== undefined)
+                throw new Error("Expected one nonempty prompt argument.");
+            promptIndex = args.length;
+        }
+        if (value !== "")
+            args.push(value);
+    }
+    const invocation = resolveCommandTemplateScriptInvocation({ command, args });
+    if (promptIndex !== undefined)
+        invocation.promptIndex = promptIndex + invocation.args.length - args.length;
+    return invocation;
 }

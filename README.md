@@ -2,7 +2,9 @@
 
 ![pi-actors banner](https://raw.githubusercontent.com/llblab/pi-actors/main/banner.jpg)
 
-Local Run kernel and persistent tool registry for [Pi](https://github.com/earendil-works/pi).
+A **declarative language for composing subagents** and a local Run kernel for [Pi](https://github.com/earendil-works/pi).
+
+Write a command once, bind it to a profile, then use that profile for a single task or as one voter in a review. Change the harness without rewriting the reviewers. [How composition works](docs/subagent-composition.md).
 
 ```text
 Recipe --spawn--> Run
@@ -133,7 +135,7 @@ Ordinary one-shot Recipes should omit `control`. Recipe imports compose definiti
 
 Skill Recipe identity is `<active Skill name>/<Recipe filename stem>`. Recipe files have no top-level `name`; the filename is identity. `SKILL.md` `name` remains Pi host metadata and matches the Skill directory—pi-actors adds no second Skill identity field.
 
-References have two classes: exact active-Skill identities such as `project-work/repo-health`, and explicit `.json` / `.md` paths. Entry file paths resolve from invocation `cwd`; relative imports resolve from the importing Recipe's directory; absolute paths remain exact. File-backed Recipes receive immutable `{recipe_dir}` and Skill Recipes also receive `{skill_dir}`. Skill components never become tools automatically.
+Use exact active-Skill identities such as `project-work/repo-health`, user Recipes such as `user/subagent`, or explicit `.json` / `.md` paths. Entry file paths resolve from invocation `cwd`; relative imports resolve from the importing Recipe's directory; absolute paths remain exact. File-backed Recipes receive immutable `{recipe_dir}` and Skill Recipes also receive `{skill_dir}`. Skill components never become tools automatically.
 
 String command-template leaves execute directly without shell interpretation. Use template arrays for sequencing or an explicit trusted shell/script when shell semantics matter.
 

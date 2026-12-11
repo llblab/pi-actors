@@ -48,12 +48,19 @@ export interface CommandTemplateObjectConfig {
     defaults?: Record<string, unknown>;
     timeout?: number | string;
     delay?: number | string;
-    accept_output?: "review_evidence";
+    accept_output?: "review_evidence" | "preflight";
     output?: string;
     retry?: number | string;
     failure?: CommandTemplateFailureScope;
     recover?: CommandTemplateValue;
-    repeat?: number | string;
+    repeat?: number | string | Record<string, string>;
+    pipeline_prompt?: "stdin" | "argv";
+    tools_default?: "none";
+    /** Resolved import enum, retained separately from the outer role args. */
+    profileBinding?: {
+        ids: string[];
+        acceptsModel: boolean;
+    };
     cwd?: string;
     stdin?: string;
     env?: Record<string, string | null>;
@@ -68,6 +75,7 @@ export interface CommandTemplateLeafConfig extends CommandTemplateObjectConfig {
 export interface CommandTemplateInvocation {
     command: string;
     args: string[];
+    promptIndex?: number;
 }
 export interface CommandTemplateExecOptions {
     /** Kernel-only synchronous admission around each native spawn, including retries. */
@@ -144,6 +152,13 @@ export declare function resolveInheritedDefaultReferences(ownDefaults: Record<st
  *    let that resolved binding shadow any same-named outer param.
  */
 export declare function scopeNestedTemplateParams(params: Record<string, unknown>, nodeArgs: string[] | undefined, rawNodeDefaults: Record<string, unknown> | undefined, resolvedNodeDefaults: Record<string, unknown> | undefined, pinStaticLiterals?: boolean): Record<string, unknown>;
+export declare function assertSelectedProfile(options: string[] | undefined, id: unknown): void;
+/** Choose a single nonempty source for a parallel repeat. Only declared
+ * child arguments can be bound; never allow a repeat to write runtime keys. */
+export declare function selectRepeatInput(repeat: Record<string, string>, values: Record<string, unknown>, child: CommandTemplateValue | undefined): {
+    key: string;
+    items: string[];
+};
 export declare function resolveCommandTemplateRepeat(value: number | string | undefined, values?: Record<string, unknown>): number | undefined;
 export declare function isCommandTemplateRepeatPlaceholder(name: string): boolean;
 export declare function getCommandTemplateRepeatDefaults(index: number, repeat: number): Record<string, string>;

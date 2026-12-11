@@ -43,10 +43,6 @@ Exit: Real loaded rendering is checked separately from source/headless/native pr
 - [ ] **U1.5 — Retest loaded Inspector YAML documents.** After separately authorized reload, verify real block YAML in Recipe, Control, non-agent Trace detail (including process.stderr) and captured Kill fields, with actual sequence shapes, preserved log scalars and independent exact agent Markdown. Check narrow/wide wrapping, stripes, scrolling and unchanged actions on terminal/phone. Source, compiled and independent-review evidence is not already-loaded-host acceptance.
 - [ ] **U1.6 — Retest loaded read-only Control utility.** After separately authorized reload, verify recorded readiness/actions/queue diagnostics, status-first request rows and Enter→redacted YAML on terminal/phone. Check empty/partial history, the20-parsed-record suffix, narrow/low viewports, refresh selection and generation replacement without new Trace reads or actions. Preserve actual status/timestamps and existing Kill guards. Source/compiled/review acceptance is not already-loaded-host proof; no command submission, automatic replay or new protocol.
 
-### Follow-up workflow evidence — not release work
-
-- [ ] **Swarm preflight:** Verify the intended acceptance rule for `swarm/subagent-preflight`. In `release-2-k8-diff-review`, all four preflight commands exited zero but lacked the requested `ACTOR_PREFLIGHT_OK` and reviewer fanout still started. Check caller `output_format` inheritance and distinguish provider invocation from proof of tools or semantic readiness. Do not weaken merge/result acceptance.
-
 ### Future Inspector actions — not release work
 
 - [ ] Consider buttons for actor-declared actions only after Recipes can declare which actions require input. Until then Status and request browsing do not submit actor-local Controls.

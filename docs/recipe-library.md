@@ -22,7 +22,7 @@ Active Skills provide maintained execution graphs and service definitions. Skill
 - `swarm/architect` — competing architecture directions and one validated smallest next slice.
 - `swarm/subagent-review-coordinator` — lower-level review/verify/merge/judge composition.
 
-Callers should own model, thinking, concurrency, quorum, and mission policy. Review pipelines preflight provider/model availability before expensive fanout.
+Choose enrolled profiles for pinned runners; the Pi starter also accepts model and thinking overrides. Callers own concurrency, quorum and mission policy. The review coordinator checks each stage's response before reviewer fanout.
 
 ### Subagents and external harnesses
 

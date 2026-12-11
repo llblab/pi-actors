@@ -10,14 +10,16 @@
     "readme:path",
     "change_summary:string",
     "model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string"
   ],
   "defaults": {
     "docs_dir": "docs",
     "readme": "README.md",
     "change_summary": "Recent project changes require documentation/index consistency review.",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{reviewer.defaults.profile}"
   },
   "template": [
     {
@@ -36,7 +38,8 @@
         "instructions": "Review whether docs navigation, README entrypoints, and changed behavior are coherent. Change summary: {change_summary}",
         "output_format": "Markdown sections: Missing Links, Stale Docs, Needed Updates, Safe No-op Areas.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -47,7 +50,8 @@
         "constraints": "Prefer smallest documentation changes; do not rewrite stable docs cosmetically.",
         "output_format": "Markdown sections: Required Edits, Optional Edits, Validation, Stop Conditions.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     }
   ]

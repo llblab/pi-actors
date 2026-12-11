@@ -7,6 +7,7 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 ## Next bounded work
 
 - **Release first:** section 1 is the active plan. F1.7 and U1 supply its loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
+- **Priority design intake:** [N1 — `notify` and context inversion](#7-context-inversion-via-notify) is ready for contract review, not runtime activation or package migration.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
 
@@ -182,6 +183,24 @@ Outcome: Refine the [recorded design intake](docs/composition-transport.md) sepa
 
 - [ ] **T2.1 — Update actual owning Skills.** Teach optional preflight/conditional chains, bounded awaited fan-out, real-completion fan-in and selective result reading with omission counts. actors owns shared lifecycle mechanics; swarm owns independence/scopes/dissent/integration. Include benefit/overhead/contracts/failure/cancellation and ordinary-tool fallback; docs alone do not complete delivery.
 - [ ] **T2.2 — Validate real host interoperability.** Exercise actual spawn/active registered-tool calls through CodeMode with awaited receipt, independent outcome delivery, context/generation, cancellation before/after materialization and partial effects. Preserve failure/source/omission semantics; no polling, new wait service, abandoned Promise, raised Pi floor or implicit JS Recipe backend. Verify: source/packed host-capability journeys.
+
+## 7. Context inversion via `notify`
+
+Outcome: Let the agent compose its next input from available Skills and request one visible delivery to its own session. The Recipe chooses **when** to deliver; the caller supplies **what** (for example `drying`, `grow loop` or `continue | looper`). Repetition requires a fresh agent decision. No domain-aware scheduler, arbitrary event hooks or automatic tool registration.
+
+### N1 — Delivery contract and acceptance
+
+- [ ] **N1.1 — Specify the minimal `notify` Recipe.** Distinguish `steer` (next eligible active boundary) from `followUp` (only after the current run fully settles, not immediate insertion into Pi’s follow-up queue). Specify idle calls, replacement, cancellation, delay and observable acceptance vs delivery. Keep pending state in memory: no child process, Run directory, Trace or result files. Preserve native history and agent origin; text is neither fresh user permission nor a slash command. Verify: review both paths against [coordinator delivery](docs/coordinator-delivery.md), including stale sessions and ambiguous delivery. Leave ordinary Run completion and urgent steer unchanged.
+- [ ] **N1.2 — Prove coexistence before adoption.** After N1.1, test user input, queued `pi-telegram` turns and pending Actor results taking precedence over self-continuation. Pi idle alone does not prove the Telegram queue is empty. Cover retry/compaction, busy countdown restart, abort, reload, session switch and shutdown; no duplicate, stale or misrouted wake or reply. Verify with isolated source/packed host cases and separately authorized live Telegram checks. Report any missing coordination contract rather than assuming delivery order.
+
+### N2 — Composition ownership and migration decision
+
+- [ ] **N2.1 — Evaluate the package split.** Candidate: `pi-actors` owns `notify`, `while-true` (decompose and compose one bounded pass) and `looper` (continuation policy; consider `loop` as the name). `@llblab/skills` owns portable `grow` and `drying`. Verify standalone use, composition with an unrelated Skill, one owner per name in `pi-kit`, and no implicit dependency on project-specific Skills.
+- [ ] **N2.2 — Decide `pi-grow-loop` parity and retirement separately.** Require N1 evidence and agreement on N2.1 before migration. Compare against visible interruptible continuation, 3–3600 s idle-based delay, same-turn replacement, cancellation, scope recovery or safe stop, status and both Telegram launchers. Require a compatible install/upgrade path without duplicate tools, missing Skills or competing schedulers. Keep the existing extension until equivalence and migration are explicitly approved.
+
+## 8. Documentation validation
+
+- [ ] **D8.1 — Restore context validation.** Remove the blank line splitting the list before “Declarative result extraction” in [external harness actors](docs/external-harness-actors.md). Verify: the ABCd context validator no longer reports the list error at line 58.
 
 ## Evidence and scope notes
 

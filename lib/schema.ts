@@ -456,6 +456,92 @@ export function getExplicitToolArgDefaults(
   );
 }
 
+function collectUnboundToolArgNames(
+  config: CommandTemplates.CommandTemplateValue,
+  boundKeys: ReadonlySet<string>,
+  names: string[],
+  depth: number,
+): void {
+  if (typeof config === "string") {
+    for (const declaration of getTemplatePlaceholderDeclarations(config)) {
+      if (!boundKeys.has(declaration.arg)) names.push(declaration.arg);
+    }
+    return;
+  }
+  if (Array.isArray(config)) {
+    for (const item of config)
+      collectUnboundToolArgNames(item, boundKeys, names, depth + 1);
+    return;
+  }
+  if (!config || typeof config !== "object") return;
+  if (typeof config.when === "string") {
+    const whenDeclarations: ParsedToolArgToken[] = [];
+    collectWhenDeclarations(config.when, whenDeclarations);
+    for (const declaration of whenDeclarations) {
+      if (!boundKeys.has(declaration.arg)) names.push(declaration.arg);
+    }
+  }
+  let nextBound = boundKeys;
+  if (depth > 0 && config.defaults && typeof config.defaults === "object") {
+    const updated = new Set(boundKeys);
+    for (const [key, value] of Object.entries(config.defaults)) {
+      if (typeof value === "string" && /\{[^{}]+\}/.test(value)) {
+        const refs: ParsedToolArgToken[] = [];
+        collectTemplatePlaceholderDeclarations(value, refs);
+        const refNames = new Set(refs.map((item) => item.arg));
+        for (const ref of refNames) {
+          if (!boundKeys.has(ref)) names.push(ref);
+        }
+        if (!refNames.has(key)) updated.add(key);
+      } else {
+        updated.add(key);
+      }
+    }
+    nextBound = updated;
+  }
+  if (config.template !== undefined)
+    collectUnboundToolArgNames(config.template, nextBound, names, depth + 1);
+  if (config.recover !== undefined)
+    collectUnboundToolArgNames(config.recover, nextBound, names, depth + 1);
+  for (const field of [config.timeout, config.delay, config.retry, config.repeat]) {
+    if (typeof field === "string") {
+      for (const declaration of getTemplatePlaceholderDeclarations(field)) {
+        if (!nextBound.has(declaration.arg)) names.push(declaration.arg);
+      }
+    }
+  }
+  if (typeof config.cwd === "string") {
+    for (const declaration of getTemplatePlaceholderDeclarations(config.cwd)) {
+      if (!nextBound.has(declaration.arg)) names.push(declaration.arg);
+    }
+  }
+  if (typeof config.stdin === "string") {
+    for (const declaration of getTemplatePlaceholderDeclarations(config.stdin)) {
+      if (!nextBound.has(declaration.arg)) names.push(declaration.arg);
+    }
+  }
+  if (
+    config.env &&
+    typeof config.env === "object" &&
+    !Array.isArray(config.env)
+  ) {
+    for (const value of Object.values(config.env)) {
+      if (typeof value === "string") {
+        for (const declaration of getTemplatePlaceholderDeclarations(value)) {
+          if (!nextBound.has(declaration.arg)) names.push(declaration.arg);
+        }
+      }
+    }
+  }
+  if (typeof config.result_extract?.path === "string") {
+    for (const declaration of getTemplatePlaceholderDeclarations(
+      config.result_extract.path,
+    )) {
+      if (!nextBound.has(declaration.arg)) names.push(declaration.arg);
+    }
+  }
+}
+
 export function getToolArgNames(
   config: CommandTemplates.CommandTemplateConfig,
 ): string[] {
@@ -464,7 +550,9 @@ export function getToolArgNames(
   const declaredArgs = Array.isArray(normalizedConfig.args)
     ? normalizedConfig.args.map((item) => parseToolArgToken(String(item)).arg)
     : [];
-  return mergeUnique([...declaredArgs, ...getTemplatePlaceholderNames(config)]);
+  const unbound: string[] = [];
+  collectUnboundToolArgNames(config, new Set(), unbound, 0);
+  return mergeUnique([...declaredArgs, ...unbound]);
 }
 
 export function getRequiredToolArgNames(

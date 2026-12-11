@@ -985,6 +985,8 @@ test("actors_tool_register persists imports-based subagent composition and route
       registerDeps,
     );
     assert.equal(registered.details.callable_now, true);
+    assert.deepEqual(registered.details.args, ["profile", "prompt", "cwd", "tools"]);
+    assert.deepEqual(registered.details.required_args, ["prompt"]);
     const saved = JSON.parse(await readFile(join(recipeRoot, "subagent.json"), "utf8"));
     assert.deepEqual(saved.imports, {
       pi: "swarm/harness-pi",

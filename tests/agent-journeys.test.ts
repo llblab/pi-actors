@@ -835,8 +835,9 @@ test("actors_tool_register persists imports-based subagent composition and route
   try {
     await mkdir(recipeRoot, { recursive: true });
     await mkdir(binDir, { recursive: true });
+    const fakePiScript = join(binDir, "fake-pi.mjs");
     await writeFile(
-      join(binDir, "fake-pi.mjs"),
+      fakePiScript,
       [
         'import { readFileSync } from "node:fs";',
         'const args = process.argv.slice(2);',
@@ -852,22 +853,16 @@ test("actors_tool_register persists imports-based subagent composition and route
       ].join("\n"),
       "utf8",
     );
-    if (process.platform === "win32") {
-      await writeFile(
-        join(binDir, "pi.cmd"),
-        `@echo off\r\n"${process.execPath}" "${join(binDir, "fake-pi.mjs")}" %*\r\n`,
-        "utf8",
-      );
-    } else {
+    if (process.platform !== "win32") {
       const fakePi = join(binDir, "pi");
       await writeFile(
         fakePi,
-        `#!/bin/sh\nexec "${process.execPath}" "${join(binDir, "fake-pi.mjs")}" "$@"\n`,
+        `#!/bin/sh\nexec "${process.execPath}" "${fakePiScript}" "$@"\n`,
         "utf8",
       );
       await chmod(fakePi, 0o755);
+      process.env.PATH = `${binDir}:${priorPath ?? ""}`;
     }
-    process.env.PATH = `${binDir}${process.platform === "win32" ? ";" : ":"}${priorPath ?? ""}`;
 
     const activeSkills = createActiveSkillRecipeContext([
       { name: "actors", baseDir: join(packageRoot, "skills", "actors") },
@@ -931,6 +926,7 @@ test("actors_tool_register persists imports-based subagent composition and route
       /cannot be combined with imports/,
     );
 
+    const node = JSON.stringify(process.execPath);
     const registered = await executeRegisterTool(
       {
         name: "subagent",
@@ -940,7 +936,7 @@ test("actors_tool_register persists imports-based subagent composition and route
           pi: "swarm/harness-pi",
           ext: "swarm/harness-agy",
         },
-        args: "profile:enum(worker-a,ext-no-tools)=worker-a,prompt:string,cwd:path=.,tools:string=",
+        args: "profile:enum(worker-a,worker-node,ext-no-tools)=worker-a,prompt:string,cwd:path=.,tools:string=",
         template: [
           {
             label: "worker-a",
@@ -953,6 +949,23 @@ test("actors_tool_register persists imports-based subagent composition and route
               prompt: "{prompt}",
               cwd: "{cwd}",
               tools: "{tools}",
+            },
+          },
+          {
+            label: "worker-node",
+            when: "profile == worker-node",
+            cwd: "{cwd}",
+            failure: "branch",
+            timeout: 60000,
+            template: `${node} ${JSON.stringify(fakePiScript)} --model vendor-a/pinned-model --thinking high {tools?--tools:} {tools} {prompt}`,
+            profile: {
+              kind: "builtin" as const,
+              harness: "pi",
+              binary: "node",
+              model: "vendor-a/pinned-model",
+              reasoning: "high",
+              auth_mode: "native" as const,
+              supports_tools_allowlist: true,
             },
           },
           {
@@ -1009,12 +1022,15 @@ test("actors_tool_register persists imports-based subagent composition and route
     );
 
     const spawnTool = createSpawnToolDefinition();
+    // On POSIX, exercise the Level-1 swarm/harness-pi branch (worker-a) via the fake `pi` binary;
+    // on Windows (where shell:false cannot execute .cmd shims), exercise the portable Level-0 node branch (worker-node) in the same user/subagent configurator.
     const spawnReceipt = await spawnTool.execute(
       "dsl-swarm-review",
       {
         recipe: "swarm/subagent-review",
         as: "run:dsl-swarm-review",
         values: {
+          ...(process.platform === "win32" ? { profile: "worker-node" } : {}),
           scope: "lib/registry.ts",
           lens: "correctness",
           model: "outer/should-not-override",

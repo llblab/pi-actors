@@ -3,8 +3,8 @@
  * Zones: prompts, onboarding, tool schema copy
  * Owns LLM-facing descriptions, prompt snippets, guidelines, and parameter descriptions
  */
-export const REGISTER_TOOL_DESCRIPTION = "Register a persistent custom tool from one maintained Recipe, command template, or captured draft. " +
-    "Use from for Recipe specialization, template for trusted commands, or draft for promotion. " +
+export const REGISTER_TOOL_DESCRIPTION = "Register a persistent custom tool from one maintained Recipe, command template (optionally composing named Recipe imports), or captured draft. " +
+    "Use from for single-Recipe specialization, template (with optional imports) for trusted commands or multi-branch composition, or draft for promotion. " +
     "Definitions persist under ~/.pi/agent/recipes; activation is reported separately.";
 export const REGISTER_TOOL_PROMPT_SNIPPET = "Persist command templates or Recipes as tools with actors_tool_register";
 export const REGISTER_TOOL_GUIDELINES = [
@@ -30,6 +30,7 @@ export const REGISTER_TOOL_PARAM_DESCRIPTIONS = {
     name: "Tool name in snake_case under its functional owner's namespace (e.g., 'audio_transcribe' or 'music_player'); keep existing persisted names when updating",
     description: "Describe what the tool does for the LLM. Required unless deleting; omitted updates keep the old description.",
     from: "Recipe to specialize by canonical <skill>/<recipe> identity or explicit .json/.md path. Inherits async, args/types, source defaults, artifacts, Control, and runtime origins.",
+    imports: "Optional named Recipe import map ({ alias: '<skill>/<recipe>' | 'user/<recipe>' | explicit .json/.md path | { from, fallback?, defaults?, values? } }) for multi-node template composition. Valid only with template; do not combine with from or draft.",
     defaults: "Optional caller-owned defaults. Keys and values must satisfy the effective source or command-template argument contract.",
     draft: "Promote a captured draft Recipe path from ~/.pi/agent/recipes/drafts. This is a source mode; do not combine it with from or template.",
     async: "Set true for a co-located async template recipe. Omit for ordinary command templates or file-backed recipe references.",

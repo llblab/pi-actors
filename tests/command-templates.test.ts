@@ -13,6 +13,7 @@ import {
   describe,
 } from "node:test";
 import {
+  assertProfileToolsAllowlistSupported,
   assertValidCommandTemplateEnv,
   assertValidCommandTemplateProfile,
   assertValidCommandTemplateResultExtract,
@@ -1136,6 +1137,47 @@ test("Command template external-harness profiles add network and external side-e
     "risk.network",
   ]);
   assert.deepEqual(getCommandTemplateRiskLabels("echo ok"), []);
+});
+
+test("Command template profiles validate supports_tools_allowlist and fail closed on unsupported non-empty tools", () => {
+  const noTools = assertValidCommandTemplateProfile({
+    kind: "external_harness",
+    harness: "antigravity",
+    supports_tools_allowlist: false,
+  });
+  assert.equal(noTools.supports_tools_allowlist, false);
+  assert.throws(
+    () =>
+      assertValidCommandTemplateProfile({
+        kind: "external_harness",
+        harness: "antigravity",
+        supports_tools_allowlist: "no",
+      }),
+    /supports_tools_allowlist must be a boolean/,
+  );
+  assert.doesNotThrow(() =>
+    assertProfileToolsAllowlistSupported(noTools, { tools: "" }, "ext-sandbox"),
+  );
+  assert.doesNotThrow(() =>
+    assertProfileToolsAllowlistSupported(noTools, {}, "ext-sandbox"),
+  );
+  assert.throws(
+    () =>
+      assertProfileToolsAllowlistSupported(
+        noTools,
+        { tools: "read,grep" },
+        "ext-sandbox",
+      ),
+    /does not support a tools allowlist/,
+  );
+  const withTools = assertValidCommandTemplateProfile({
+    kind: "builtin",
+    harness: "pi",
+    supports_tools_allowlist: true,
+  });
+  assert.doesNotThrow(() =>
+    assertProfileToolsAllowlistSupported(withTools, { tools: "read" }, "pi"),
+  );
 });
 
 });

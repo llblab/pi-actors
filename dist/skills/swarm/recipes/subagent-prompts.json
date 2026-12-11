@@ -8,13 +8,15 @@
     "model:string",
     "thinking:string",
     "tools:string",
-    "output_format:string"
+    "output_format:string",
+    "profile:string"
   ],
   "defaults": {
     "thinking": "{current_thinking}",
     "tools": "",
     "output_format": "Concise Markdown with assumptions and next actions.",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{subagent.defaults.profile}"
   },
   "repeat": "{prompts.length}",
   "parallel": true,
@@ -26,7 +28,8 @@
       "model": "{model}",
       "thinking": "{thinking}",
       "tools": "{tools}",
-      "output_format": "{output_format}"
+      "output_format": "{output_format}",
+      "profile": "{profile}"
     }
   }
 }

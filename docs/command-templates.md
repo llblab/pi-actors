@@ -216,7 +216,7 @@ Parallel children use the same object shape: flags come first and `template` sta
 
 ## Failure Propagation
 
-By default, failed steps use `failure: "continue"`: record the failure, clear stdout for that step, and continue the current sequence. This preserves the fail-open profile.
+By default, failed steps use `failure: "continue"`: record the failure, clear stdout for that step, and continue the current sequence. This preserves the fail-open profile. Two cases fail closed unless `failure: "continue"` is explicitly set: a root sequence that executes only one non-skipped step (such as a `when`-dispatched profile branch), and a declared `result_extract` failure (`result_extract_*`).
 
 Use `failure` when a node should stop more aggressively:
 

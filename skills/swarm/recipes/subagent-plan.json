@@ -1,5 +1,11 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "goal:string",
     "constraints:string",
@@ -7,7 +13,9 @@
     "output_format:string",
     "model:string",
     "thinking:string",
-    "tools:string"
+    "tools:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "constraints": "Prefer small reversible slices, explicit validation gates, and no broad speculative rewrites.",
@@ -15,7 +23,19 @@
     "output_format": "Markdown sections: Goal, Constraints, Plan Slices, Risks, Validation Gates, Stop Conditions.",
     "thinking": "{current_thinking}",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Plan how to reach this goal: {goal}. Scope: {scope}. Constraints: {constraints}. Output format: {output_format}"
+  "template": {
+    "name": "runner",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "Plan how to reach this goal: {goal}. Scope: {scope}. Constraints: {constraints}. Output format: {output_format}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

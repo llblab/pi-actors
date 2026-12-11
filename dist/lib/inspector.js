@@ -330,8 +330,15 @@ export function readNamedDirectRunSummary(root, ownerId, run, current) {
         if (!admitted())
             return undefined;
         let reference;
+        let projectedProfile;
         try {
-            reference = projectRunRecipe(meta.value).identity.logical_reference;
+            const projected = projectRunRecipe(meta.value);
+            reference = projected.identity.logical_reference;
+            if (projected.launch.profile &&
+                typeof projected.launch.profile === "object" &&
+                !Array.isArray(projected.launch.profile)) {
+                projectedProfile = projected.launch.profile;
+            }
         }
         catch { /* No Recipe projection. */ }
         const safe = createContextIdentityPrivacyCheck(meta.value);
@@ -377,6 +384,7 @@ export function readNamedDirectRunSummary(root, ownerId, run, current) {
         return Object.freeze({ ownerId, status: resultCurrent && (!statusUsesTrace || traceCurrent) ? status : "unknown",
             files: Object.freeze({ directory, ...files }), trace: traceCurrent ? trace : undefined, control,
             ...(typeof reference === "string" && reference !== "unknown" ? { recipe: reference } : {}),
+            ...(projectedProfile ? { profile: Object.freeze(projectedProfile) } : {}),
             ...(typeof meta.value.createdAt === "string" ? { started_at: meta.value.createdAt } : {}),
             ...(resultCurrent && typeof result?.completedAt === "string" ? { finished_at: result.completedAt } : {}),
             ...(resultCurrent && typeof result?.code === "number" ? { exit_code: result.code } : {}),

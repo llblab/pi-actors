@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -630,6 +630,14 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     const agyOkSteps = await readSteps(agyOk.details.state_dir);
     assert.equal(agyOkSteps.status, "done");
     assert.equal(agyOkSteps.commands[0].attempts.at(-1).stdout.path, "step-1.stdout.txt");
+    assert.deepEqual(agyOk.details.model_policy, {
+      model: { source: "explicit", value: "gemini-4-neon-high" },
+      thinking: { source: "explicit", value: "high" },
+    });
+    assert.deepEqual(agyOkSteps.model_policy, agyOk.details.model_policy);
+    assert.equal(agyOkSteps.profile?.harness, "antigravity");
+    assert.equal(agyOkSteps.profile?.model, "gemini-4-neon-high");
+    assert.equal(agyOkSteps.profile?.reasoning, "high");
 
     // An exit-0 TIMEOUT envelope fails the Run closed while the raw JSON stays inspectable.
     const agyTimeout = await launchSubagent("stub-agy-timeout", {
@@ -658,6 +666,10 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     assert.equal(claudeOkResult.output.text_basis, "actor_response");
     assert.equal(await readFile(join(claudeOk.details.state_dir, "stdout.txt"), "utf8"),
       `CLAUDE_OK len=${Buffer.byteLength(claudePrompt)}`);
+    assert.deepEqual(claudeOk.details.model_policy, {
+      model: { source: "explicit", value: "opus" },
+      thinking: { source: "unused" },
+    });
 
     const claudeError = await launchSubagent("stub-claude-error", {
       profile: "claude-ro", prompt: "FORCE_ERROR claude envelope check", cwd: "work-claude", run_id: "stub-claude-error",
@@ -684,6 +696,10 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     const codexNoise = await readFile(join(codexOk.details.state_dir, "step-1.stdout.txt"), "utf8");
     assert.match(codexNoise, /\[codex\] progress 50%/);
     assert.doesNotMatch(codexNoise, /CODEX_FINAL/);
+    assert.deepEqual(codexOk.details.model_policy, {
+      model: { source: "explicit", value: "gpt-5" },
+      thinking: { source: "explicit", value: "high" },
+    });
 
     // The default pi profile keeps the plain stdout capture and the delivery owner env intact.
     const piOk = await launchSubagent("stub-pi-ok", {
@@ -707,6 +723,10 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     const okView = await inspect.execute("inspect-ok", { run: "stub-agy-ok" }, undefined, undefined, launch);
     assert.equal(okView.details.status, "done");
     assert.equal(okView.details.exit_code, 0);
+    assert.equal(okView.details.profile?.harness, "antigravity");
+    assert.equal(okView.details.profile?.model, "gemini-4-neon-high");
+    assert.equal(okView.details.profile?.reasoning, "high");
+    assert.equal(okView.details.profile?.isolation, "sandbox");
     assert.equal(okView.details.files.stdout?.path, join(agyOk.details.state_dir, "stdout.txt"));
     assert.equal(okView.details.files.result?.path, join(agyOk.details.state_dir, "result.json"));
     assert.equal(okView.details.files.steps?.path, join(agyOk.details.state_dir, "steps.json"));
@@ -797,6 +817,295 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
       } catch (error) { errors.push(error); }
     }
     if (errors.length || settleErrors.length) t.diagnostic(`Subagent journey fixture retained: ${root}`);
+    errors.push(...settleErrors);
+  }
+  throwFixtureErrors(errors);
+});
+
+test("actors_tool_register persists imports-based subagent composition and routes swarm/subagent-review through user/subagent with fail-closed tools guard", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-dsl-journey-")));
+  const recipeRoot = join(root, "recipes");
+  const launchRoot = join(root, "runs");
+  const binDir = join(root, "bin");
+  const packageRoot = fileURLToPath(new URL("..", import.meta.url));
+  const capture = captureFixtureBirths(t);
+  const entries: Array<{ birth: FixtureBirth; path: string }> = [];
+  const errors: unknown[] = [];
+  const priorPath = process.env.PATH;
+  try {
+    await mkdir(recipeRoot, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    const fakePiScript = join(binDir, "fake-pi.mjs");
+    await writeFile(
+      fakePiScript,
+      [
+        'import { readFileSync } from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'const modelIdx = args.indexOf("--model");',
+        'const thinkingIdx = args.indexOf("--thinking");',
+        'const toolsIdx = args.indexOf("--tools");',
+        'const model = modelIdx >= 0 ? args[modelIdx + 1] : "";',
+        'const thinking = thinkingIdx >= 0 ? args[thinkingIdx + 1] : "";',
+        'const tools = toolsIdx >= 0 ? args[toolsIdx + 1] : "";',
+        'const promptArg = args.at(-1) || "";',
+        'const prompt = promptArg.startsWith("@") ? readFileSync(promptArg.slice(1), "utf8") : promptArg;',
+        'process.stdout.write(`ACTOR_REVIEW_RESULT\\nmodel=${model} thinking=${thinking} tools=${tools}\\n${prompt.slice(0, 60)}\\n`);',
+      ].join("\n"),
+      "utf8",
+    );
+    if (process.platform !== "win32") {
+      const fakePi = join(binDir, "pi");
+      await writeFile(
+        fakePi,
+        `#!/bin/sh\nexec "${process.execPath}" "${fakePiScript}" "$@"\n`,
+        "utf8",
+      );
+      await chmod(fakePi, 0o755);
+      process.env.PATH = `${binDir}:${priorPath ?? ""}`;
+    }
+
+    const activeSkills = createActiveSkillRecipeContext([
+      { name: "actors", baseDir: join(packageRoot, "skills", "actors") },
+      { name: "swarm", baseDir: join(packageRoot, "skills", "swarm") },
+    ]);
+    const context = createRecipeResolutionContext(
+      "dsl-journey-session",
+      root,
+      activeSkills,
+    );
+    const definitions = new Map<string, any>();
+    let activeTools = ["actors_tool_register", "actors_spawn"];
+    const runtime = createAutoToolsRuntime({
+      configPath: join(root, "tool-registry.json"),
+      exec,
+      getActiveTools: () => activeTools,
+      getAllTools: () => [...definitions.keys()].map((name) => ({ name })),
+      recipeRoot,
+      registerTool: (definition) => {
+        definitions.set(definition.name, definition);
+      },
+      reservedToolNames: new Set(["actors_tool_register", "actors_spawn", "actors_inspect", "actors_control_apply"]),
+      setActiveTools: (names) => {
+        activeTools = [...names];
+      },
+    });
+    const registerDeps = {
+      configPath: join(root, "tool-registry.json"),
+      getActiveTools: () => activeTools,
+      getToolNameBlocker: runtime.getToolNameBlocker,
+      getTools: runtime.getTools,
+      notify: () => undefined,
+      recipeRoot,
+      registerRuntimeTool: runtime.registerRuntimeTool,
+      reservedToolNames: new Set(["actors_tool_register", "actors_spawn", "actors_inspect", "actors_control_apply"]),
+      setActiveTools: (names: string[]) => {
+        activeTools = [...names];
+      },
+    };
+    const registerCtx = { recipeResolutionContext: context };
+    const ownerId = "dsl-journey-session";
+    const baseLaunch = fixtureFlatLaunchContext(launchRoot, ownerId, root);
+    const launch = {
+      ...baseLaunch,
+      recipeResolutionContext: context,
+      launchRun: (params: any, cwd: string, options: any) =>
+        baseLaunch.launchRun(params, cwd, { ...options, recipeRoot }),
+    };
+
+    await assert.rejects(
+      () =>
+        executeRegisterTool(
+          {
+            name: "bad_combo",
+            from: "swarm/subagent",
+            imports: { pi: "swarm/harness-pi" },
+          },
+          registerCtx,
+          registerDeps,
+        ),
+      /cannot be combined with imports/,
+    );
+
+    const node = JSON.stringify(process.execPath);
+    const registered = await executeRegisterTool(
+      {
+        name: "subagent",
+        async: true,
+        description: "Thin DSL subagent configurator over swarm/harness-pi and swarm/harness-agy.",
+        imports: {
+          pi: "swarm/harness-pi",
+          ext: "swarm/harness-agy",
+        },
+        args: "profile:enum(worker-a,worker-node,ext-no-tools)=worker-a,prompt:string,cwd:path=.,tools:string=",
+        template: [
+          {
+            label: "worker-a",
+            when: "profile == worker-a",
+            failure: "branch",
+            name: "pi",
+            values: {
+              model: "vendor-a/pinned-model",
+              thinking: "high",
+              prompt: "{prompt}",
+              cwd: "{cwd}",
+              tools: "{tools}",
+            },
+          },
+          {
+            label: "worker-node",
+            when: "profile == worker-node",
+            cwd: "{cwd}",
+            failure: "branch",
+            timeout: 60000,
+            template: `${node} ${JSON.stringify(fakePiScript)} --model vendor-a/pinned-model --thinking high {tools?--tools:} {tools} {prompt}`,
+            profile: {
+              kind: "builtin" as const,
+              harness: "pi",
+              binary: "node",
+              model: "vendor-a/pinned-model",
+              reasoning: "high",
+              auth_mode: "native" as const,
+              supports_tools_allowlist: true,
+            },
+          },
+          {
+            label: "ext-no-tools",
+            when: "profile == ext-no-tools",
+            failure: "branch",
+            name: "ext",
+            values: {
+              model_id: "ext-model-high",
+              prompt: "{prompt}",
+              cwd: "{cwd}",
+            },
+          },
+        ],
+      },
+      registerCtx,
+      registerDeps,
+    );
+    assert.equal(registered.details.callable_now, true);
+    const saved = JSON.parse(await readFile(join(recipeRoot, "subagent.json"), "utf8"));
+    assert.deepEqual(saved.imports, {
+      pi: "swarm/harness-pi",
+      ext: "swarm/harness-agy",
+    });
+
+    const metaUpdated = await executeRegisterTool(
+      {
+        name: "subagent",
+        update: true,
+        description: "Updated DSL description preserving imports.",
+      },
+      registerCtx,
+      registerDeps,
+    );
+    assert.equal(metaUpdated.details.callable_now, true);
+    const afterMeta = JSON.parse(await readFile(join(recipeRoot, "subagent.json"), "utf8"));
+    assert.deepEqual(afterMeta.imports, {
+      pi: "swarm/harness-pi",
+      ext: "swarm/harness-agy",
+    });
+
+    const subagentTool = definitions.get("subagent");
+    assert.ok(subagentTool);
+    await assert.rejects(
+      () =>
+        subagentTool.execute(
+          "fail-tools",
+          { profile: "ext-no-tools", prompt: "Inspect", tools: "read,grep" },
+          undefined,
+          undefined,
+          launch,
+        ),
+      /does not support a tools allowlist/,
+    );
+
+    const spawnTool = createSpawnToolDefinition();
+    // On POSIX, exercise the Level-1 swarm/harness-pi branch (worker-a) via the fake `pi` binary;
+    // on Windows (where shell:false cannot execute .cmd shims), exercise the portable Level-0 node branch (worker-node) in the same user/subagent configurator.
+    const spawnReceipt = await spawnTool.execute(
+      "dsl-swarm-review",
+      {
+        recipe: "swarm/subagent-review",
+        as: "run:dsl-swarm-review",
+        values: {
+          ...(process.platform === "win32" ? { profile: "worker-node" } : {}),
+          scope: "lib/registry.ts",
+          lens: "correctness",
+          model: "outer/should-not-override",
+          thinking: "low",
+          tools: "read",
+          current_model: "coord/model",
+          current_thinking: "medium",
+        },
+      },
+      undefined,
+      undefined,
+      launch,
+    );
+    const spawnDetails = spawnReceipt.details as Record<string, any>;
+    const birth = bindFixtureBirth(capture.births, spawnDetails.pid);
+    entries.push({ birth, path: join(spawnDetails.state_dir, "result.json") });
+    await birth.closed;
+    requireFreshFixtureAbsence(birth);
+    const result = JSON.parse(await readFile(join(spawnDetails.state_dir, "result.json"), "utf8"));
+    const stdout = await readFile(join(spawnDetails.state_dir, "stdout.txt"), "utf8");
+    assert.equal(result.code, 0, stdout);
+    assert.match(stdout, /ACTOR_REVIEW_RESULT/);
+    assert.match(stdout, /model=vendor-a\/pinned-model thinking=high tools=read/);
+    assert.equal(spawnDetails.model_policy?.model.source, "explicit");
+    assert.equal(spawnDetails.model_policy?.model.value, "vendor-a/pinned-model");
+
+    await executeRegisterTool(
+      { name: "subagent", update: true, disabled: true },
+      registerCtx,
+      registerDeps,
+    );
+    await assert.rejects(
+      () =>
+        spawnTool.execute(
+          "dsl-disabled-fail",
+          {
+            recipe: "swarm/subagent-review",
+            as: "run:dsl-disabled-fail",
+            values: { scope: "lib/registry.ts" },
+          },
+          undefined,
+          undefined,
+          launch,
+        ),
+      /Imported or delegated Recipe is disabled/,
+    );
+  } catch (error) {
+    errors.push(error);
+  } finally {
+    process.env.PATH = priorPath;
+    const settleErrors: unknown[] = [];
+    await Promise.allSettled(
+      entries.map(async ({ birth }) => {
+        await birth.closed;
+        try {
+          requireFreshFixtureAbsence(birth);
+        } catch (error) {
+          settleErrors.push(error);
+        }
+      }),
+    );
+    try {
+      capture.restore();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (!errors.length && !settleErrors.length) {
+      try {
+        assert.equal(entries.length, capture.births.length, "Unbound runner births");
+        await rm(root, { force: true, recursive: true });
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length || settleErrors.length) t.diagnostic(`DSL journey fixture retained: ${root}`);
     errors.push(...settleErrors);
   }
   throwFixtureErrors(errors);

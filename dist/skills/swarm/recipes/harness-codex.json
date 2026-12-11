@@ -1,0 +1,46 @@
+{
+  "description": "Un-enrolled bounded-default Codex CLI harness primitive (stdin prompt, native auth, OPENAI_API_KEY unset, file result extraction; bind model_id and reasoning_effort in the importing profile).",
+  "async": true,
+  "args": [
+    "prompt:string",
+    "model_id:string",
+    "reasoning_effort:string",
+    "sandbox:string=workspace-write",
+    "cwd:path=."
+  ],
+  "defaults": {
+    "sandbox": "workspace-write",
+    "cwd": "."
+  },
+  "template": {
+    "cwd": "{cwd}",
+    "stdin": "{prompt}",
+    "timeout": 600000,
+    "env": {
+      "NO_COLOR": "1",
+      "OPENAI_API_KEY": null
+    },
+    "template": "codex exec - --model {model_id} -c model_reasoning_effort={reasoning_effort} -s {sandbox} --ephemeral -o {state_dir}/final.md",
+    "result_extract": {
+      "from": "file",
+      "path": "{state_dir}/final.md",
+      "format": "text"
+    },
+    "profile": {
+      "kind": "external_harness",
+      "harness": "codex",
+      "binary": "codex",
+      "model": "{model_id}",
+      "reasoning": "{reasoning_effort}",
+      "isolation": "{sandbox}",
+      "capabilities": [
+        "research",
+        "execution",
+        "review"
+      ],
+      "auth_mode": "native",
+      "check_command": "codex doctor",
+      "supports_tools_allowlist": false
+    }
+  }
+}

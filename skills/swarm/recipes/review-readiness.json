@@ -16,7 +16,11 @@
     "subagent_ttl_ms:int",
     "reviewer_concurrency:string",
     "min_successful_reviewers:int",
-    "merge_policy:string"
+    "merge_policy:string",
+    "reviewer_profile:string",
+    "verifier_profile:string",
+    "merger_profile:string",
+    "judge_profile:string"
   ],
   "defaults": {
     "lenses": [
@@ -35,7 +39,11 @@
     "subagent_ttl_ms": 600000,
     "reviewer_concurrency": "",
     "min_successful_reviewers": 1,
-    "merge_policy": "Preserve partial reviewer reports, branch status, and degraded confidence markers. If reviewer evidence is below threshold, do not invent consensus."
+    "merge_policy": "Preserve partial reviewer reports, branch status, and degraded confidence markers. If reviewer evidence is below threshold, do not invent consensus.",
+    "reviewer_profile": "{coordinator.defaults.reviewer_profile}",
+    "verifier_profile": "{coordinator.defaults.verifier_profile}",
+    "merger_profile": "{coordinator.defaults.merger_profile}",
+    "judge_profile": "{coordinator.defaults.judge_profile}"
   },
   "template": {
     "name": "coordinator",
@@ -53,7 +61,11 @@
       "reviewer_concurrency": "{reviewer_concurrency}",
       "min_successful_reviewers": "{min_successful_reviewers}",
       "merge_policy": "{merge_policy}",
-      "output_format": "Markdown sections: Status (complete/degraded/insufficient_data), Ship Verdict, Blocking Findings, Nonblocking Risks, Evidence, Required Follow-up."
+      "output_format": "Markdown sections: Status (complete/degraded/insufficient_data), Ship Verdict, Blocking Findings, Nonblocking Risks, Evidence, Required Follow-up.",
+      "reviewer_profile": "{reviewer_profile}",
+      "verifier_profile": "{verifier_profile}",
+      "merger_profile": "{merger_profile}",
+      "judge_profile": "{judge_profile}"
     }
   }
 }

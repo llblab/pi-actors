@@ -5,8 +5,8 @@
  */
 
 export const REGISTER_TOOL_DESCRIPTION =
-  "Register a persistent custom tool from one maintained Recipe, command template, or captured draft. " +
-  "Use from for Recipe specialization, template for trusted commands, or draft for promotion. " +
+  "Register a persistent custom tool from one maintained Recipe, command template (optionally composing named Recipe imports), or captured draft. " +
+  "Use from for single-Recipe specialization, template (with optional imports) for trusted commands or multi-branch composition, or draft for promotion. " +
   "Definitions persist under ~/.pi/agent/recipes; activation is reported separately.";
 
 export const REGISTER_TOOL_PROMPT_SNIPPET =
@@ -39,6 +39,8 @@ export const REGISTER_TOOL_PARAM_DESCRIPTIONS = {
     "Describe what the tool does for the LLM. Required unless deleting; omitted updates keep the old description.",
   from:
     "Recipe to specialize by canonical <skill>/<recipe> identity or explicit .json/.md path. Inherits async, args/types, source defaults, artifacts, Control, and runtime origins.",
+  imports:
+    "Optional named Recipe import map ({ alias: '<skill>/<recipe>' | 'user/<recipe>' | explicit .json/.md path | { from, fallback?, defaults?, values? } }) for multi-node template composition. Valid only with template; do not combine with from or draft.",
   defaults:
     "Optional caller-owned defaults. Keys and values must satisfy the effective source or command-template argument contract.",
   draft:

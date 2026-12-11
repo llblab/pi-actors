@@ -1,0 +1,38 @@
+{
+  "description": "Un-enrolled bounded-default OpenCode CLI harness primitive (native auth, stdout text result extraction; bind model_id in the importing profile).",
+  "async": true,
+  "args": [
+    "prompt:string",
+    "model_id:string",
+    "cwd:path=."
+  ],
+  "defaults": {
+    "cwd": "."
+  },
+  "template": {
+    "cwd": "{cwd}",
+    "timeout": 600000,
+    "env": {
+      "NO_COLOR": "1"
+    },
+    "template": "opencode run --model {model_id} {prompt}",
+    "result_extract": {
+      "from": "stdout",
+      "format": "text"
+    },
+    "profile": {
+      "kind": "external_harness",
+      "harness": "opencode",
+      "binary": "opencode",
+      "model": "{model_id}",
+      "capabilities": [
+        "research",
+        "execution",
+        "review"
+      ],
+      "auth_mode": "native",
+      "check_command": "opencode auth list",
+      "supports_tools_allowlist": false
+    }
+  }
+}

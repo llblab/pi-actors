@@ -1,20 +1,40 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "input:string",
     "format:string",
     "preservation_policy:string",
     "model:string",
     "thinking:string",
-    "tools:string"
+    "tools:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "format": "Markdown sections: Summary, Findings, Evidence, Risks, Next Actions.",
     "preservation_policy": "Do not change meaning, severity, evidence, or uncertainty while normalizing.",
     "model": "{current_model}",
     "thinking": "{current_thinking}",
-    "tools": ""
+    "tools": "",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "accept_output": "review_evidence",
-  "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Normalize this subagent output. Begin the response with ACTOR_REVIEW_RESULT on its own line. Target format: {format}. Preservation policy: {preservation_policy}. Input: {input}"
+  "template": {
+    "name": "runner",
+    "accept_output": "review_evidence",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "Normalize this subagent output. Begin the response with ACTOR_REVIEW_RESULT on its own line. Target format: {format}. Preservation policy: {preservation_policy}. Input: {input}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

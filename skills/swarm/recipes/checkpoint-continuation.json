@@ -11,13 +11,15 @@
     "reply:string",
     "mode:enum(same-context,degraded-new-branch)",
     "model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string"
   ],
   "defaults": {
     "reply": "No coordinator reply provided yet; produce a checkpoint artifact only.",
     "mode": "degraded-new-branch",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{checkpoint.defaults.profile}"
   },
   "template": [
     {
@@ -26,7 +28,8 @@
         "state": "{state}",
         "question": "{question}",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -36,7 +39,8 @@
         "reply": "{reply}",
         "mode": "{mode}",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     },
     {
@@ -45,7 +49,8 @@
         "input": "Use checkpoint and follow-up outputs from stdin.",
         "format": "Markdown sections: Checkpoint, Coordinator Reply, Continuation Mode, Lost Context, Next Actions.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     }
   ]

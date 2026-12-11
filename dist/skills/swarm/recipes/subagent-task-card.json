@@ -1,5 +1,11 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "goal:string",
     "allowed:string",
@@ -8,7 +14,9 @@
     "handoff_format:string",
     "model:string",
     "thinking:string",
-    "tools:string"
+    "tools:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "allowed": "Caller must name allowed files, directories, or logical scope.",
@@ -17,7 +25,19 @@
     "handoff_format": "Markdown sections: Task, Allowed Files, Avoid Files, Expected Output, Checks, Handoff Notes.",
     "thinking": "{current_thinking}",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} Create a bounded implementation task card. Goal: {goal}. Allowed: {allowed}. Avoided: {avoided}. Checks: {checks}. Handoff format: {handoff_format}"
+  "template": {
+    "name": "runner",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "Create a bounded implementation task card. Goal: {goal}. Allowed: {allowed}. Avoided: {avoided}. Checks: {checks}. Handoff format: {handoff_format}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

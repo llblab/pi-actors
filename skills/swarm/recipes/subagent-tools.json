@@ -1,16 +1,36 @@
 {
   "async": true,
+  "imports": {
+    "runner": {
+      "from": "user/subagent",
+      "fallback": "swarm/subagent"
+    }
+  },
   "args": [
     "prompt:string",
     "tools:string",
     "model:string",
     "thinking:string",
-    "output_format:string"
+    "output_format:string",
+    "profile:string",
+    "cwd:path"
   ],
   "defaults": {
     "thinking": "{current_thinking}",
     "output_format": "Concise Markdown with assumptions and next actions.",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{runner.defaults.profile}",
+    "cwd": "."
   },
-  "template": "pi -p --model {model} --thinking {thinking} --tools {tools} {prompt}. Output format: {output_format}"
+  "template": {
+    "name": "runner",
+    "values": {
+      "profile": "{profile}",
+      "prompt": "{prompt}. Output format: {output_format}",
+      "model": "{model}",
+      "thinking": "{thinking}",
+      "tools": "{tools}",
+      "cwd": "{cwd}"
+    }
+  }
 }

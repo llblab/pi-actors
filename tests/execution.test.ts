@@ -581,6 +581,120 @@ test("Registered tool execution fails closed on declared result_extract errors",
   }
 });
 
+test("Registered tool execution fails closed for single-active when-dispatched root branches and multi-branch result_extract errors", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-actors-when-fail-closed-"));
+  try {
+    // A multi-branch when-dispatched root sequence where only one branch executes fails closed even without explicit failure: "root".
+    await assert.rejects(
+      () =>
+        executeRegisteredTool(
+          {
+            ...tool,
+            args: ["profile"],
+            defaults: {},
+            template: [
+              { label: "pi", when: "profile == pi", template: "pi-branch" },
+              { label: "agy", when: "profile == agy", template: "agy-branch" },
+              { label: "glm", when: "profile == glm", template: "glm-branch" },
+            ],
+          },
+          { profile: "agy" },
+          async () => ({
+            code: 1,
+            killed: false,
+            stderr: "429 usage limit reached",
+            stdout: "",
+          }),
+          root,
+        ),
+      (error: any) => {
+        assert.equal(error.details.code, 1);
+        assert.match(error.message, /429 usage limit reached/);
+        assert.equal(error.details.nonCriticalFailures, undefined);
+        return true;
+      },
+    );
+
+    // Explicit failure: "continue" on the branch still preserves fail-open behavior.
+    const optedIn = await executeRegisteredTool(
+      {
+        ...tool,
+        args: ["profile"],
+        defaults: {},
+        template: [
+          { label: "pi", when: "profile == pi", template: "pi-branch" },
+          {
+            failure: "continue",
+            label: "agy",
+            when: "profile == agy",
+            template: "agy-branch",
+          },
+        ],
+      },
+      { profile: "agy" },
+      async () => ({
+        code: 1,
+        killed: false,
+        stderr: "soft failure",
+        stdout: "",
+      }),
+      root,
+    );
+    assert.equal(optedIn.details.code, 0);
+    assert.equal(optedIn.details.nonCriticalFailures?.length, 1);
+
+    // A result_extract failure in a multi-step sequence fails closed by default even when a later step would run.
+    const timeoutScript = join(root, "timeout.mjs");
+    writeFileSync(
+      timeoutScript,
+      'process.stdout.write(JSON.stringify({ status: "TIMEOUT", response: "partial" }));',
+    );
+    const executedCommands: string[] = [];
+    await assert.rejects(
+      () =>
+        executeRegisteredTool(
+          {
+            ...tool,
+            args: [],
+            defaults: {},
+            template: [
+              {
+                label: "agy",
+                result_extract: {
+                  format: "json",
+                  from: "stdout",
+                  ok_values: ["SUCCESS"],
+                  status_path: "status",
+                  text_path: "response",
+                },
+                template: `${JSON.stringify(process.execPath)} ${JSON.stringify(timeoutScript)}`,
+              },
+              {
+                label: "after",
+                template: `${JSON.stringify(process.execPath)} -e "process.stdout.write('should-not-run')"`,
+              },
+            ],
+          },
+          {},
+          (command, args, options) => {
+            executedCommands.push(command);
+            return execCommandTemplate(command, args, options);
+          },
+          root,
+        ),
+      (error: any) => {
+        assert.equal(error.details.code, 1);
+        assert.equal(error.details.failureReason, "result_extract_status");
+        assert.match(error.message, /status "TIMEOUT" is not in ok_values/);
+        return true;
+      },
+    );
+    assert.equal(executedCommands.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Registered tool execution extracts a declared result file", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-actors-extract-file-"));
   try {

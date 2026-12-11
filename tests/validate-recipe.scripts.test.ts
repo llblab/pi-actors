@@ -493,6 +493,54 @@ test("validate-recipe QA requires explicit timeouts on external_harness profiles
         return true;
       },
     );
+    // Multi-branch profile sequences must declare failure: "root" or "branch" explicitly.
+    const multiMissingFailure = await write("multi-missing-failure.json", {
+      args: ["profile:enum(pi,agy)=pi", "task:string"],
+      template: [
+        {
+          label: "pi",
+          when: "profile == pi",
+          profile: { kind: "builtin", harness: "pi", binary: "pi" },
+          template: "pi -p {task}",
+        },
+        {
+          label: "agy",
+          when: "profile == agy",
+          timeout: 600000,
+          profile,
+          template: "agy -p {task}",
+        },
+      ],
+    });
+    const multiMissingReport = await run(multiMissingFailure);
+    assert.equal(multiMissingReport.ok, false);
+    assert.match(
+      multiMissingReport.diagnostics.join("\n"),
+      /profile: multi-branch profile recipes must declare failure: "root" or "branch"/,
+    );
+    const multiWithFailure = await write("multi-with-failure.json", {
+      args: ["profile:enum(pi,agy)=pi", "task:string"],
+      template: [
+        {
+          label: "pi",
+          when: "profile == pi",
+          failure: "root",
+          profile: { kind: "builtin", harness: "pi", binary: "pi" },
+          template: "pi -p {task}",
+        },
+        {
+          label: "agy",
+          when: "profile == agy",
+          failure: "root",
+          timeout: 600000,
+          profile,
+          template: "agy -p {task}",
+        },
+      ],
+    });
+    const multiOkReport = await run(multiWithFailure);
+    assert.equal(multiOkReport.ok, true);
+    assert.deepEqual(multiOkReport.diagnostics, []);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

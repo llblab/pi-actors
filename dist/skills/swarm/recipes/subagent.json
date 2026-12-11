@@ -1,6 +1,9 @@
 {
-  "description": "Launch an enrolled subagent (async Run). Active profile: pi (default Pi subagent using current model/thinking, optional tools allowlist, optional cwd). Update this Recipe via actors_tool_register to add Pi model profiles or explicitly enrolled external CLI harnesses.",
+  "description": "Launch an enrolled subagent (async Run). Active profile: pi (default Pi subagent using current model/thinking, optional tools allowlist, optional cwd). Update this Recipe via actors_tool_register with imports to compose swarm/harness-* primitives or Level-0 custom branches.",
   "async": true,
+  "imports": {
+    "pi": "swarm/harness-pi"
+  },
   "args": [
     "profile:enum(pi)=pi",
     "prompt:string",
@@ -10,26 +13,24 @@
     "cwd:path=."
   ],
   "defaults": {
+    "profile": "pi",
     "model": "{current_model}",
-    "thinking": "{current_thinking}"
+    "thinking": "{current_thinking}",
+    "tools": "",
+    "cwd": "."
   },
-  "cwd": "{cwd}",
   "template": [
     {
       "label": "pi",
       "when": "profile == pi",
-      "timeout": 600000,
-      "template": "pi -p --model {model} --thinking {thinking} {tools?--tools:--no-tools} {tools} {prompt}",
-      "profile": {
-        "kind": "builtin",
-        "harness": "pi",
-        "binary": "pi",
-        "capabilities": [
-          "research",
-          "execution",
-          "review"
-        ],
-        "auth_mode": "native"
+      "failure": "branch",
+      "name": "pi",
+      "values": {
+        "prompt": "{prompt}",
+        "model": "{model}",
+        "thinking": "{thinking}",
+        "tools": "{tools}",
+        "cwd": "{cwd}"
       }
     }
   ]

@@ -169,6 +169,7 @@ const COMMAND_TEMPLATE_PROFILE_KEYS = new Set([
     "isolation",
     "auth_mode",
     "check_command",
+    "supports_tools_allowlist",
 ]);
 /**
  * Pure validator for non-executing actor profile metadata. Rejects unknown keys,
@@ -207,7 +208,54 @@ export function assertValidCommandTemplateProfile(value) {
     }
     if (node.auth_mode !== undefined && node.auth_mode !== "native")
         throw new Error('Command template profile.auth_mode must be "native".');
+    if (node.supports_tools_allowlist !== undefined &&
+        typeof node.supports_tools_allowlist !== "boolean")
+        throw new Error("Command template profile.supports_tools_allowlist must be a boolean when present.");
     return node;
+}
+const PROFILE_SUBSTITUTABLE_SCALAR_KEYS = [
+    "binary",
+    "harness_version",
+    "model",
+    "reasoning",
+    "isolation",
+    "check_command",
+];
+/** Resolve `{placeholder}` tokens inside scalar profile fields against concrete non-empty values. */
+export function resolveProfilePlaceholders(profile, values) {
+    let changed = false;
+    const resolved = { ...profile };
+    for (const key of PROFILE_SUBSTITUTABLE_SCALAR_KEYS) {
+        const raw = profile[key];
+        if (typeof raw !== "string" || !raw.includes("{"))
+            continue;
+        const next = raw.replaceAll(/\{([A-Za-z_][A-Za-z0-9_-]*)\}/g, (token, name) => {
+            if (!Object.hasOwn(values, name))
+                return token;
+            const replacement = values[name];
+            if (typeof replacement !== "string")
+                return token;
+            const trimmed = replacement.trim();
+            if (!trimmed || /\{[^{}]+\}/.test(trimmed))
+                return token;
+            return trimmed;
+        });
+        if (next !== raw) {
+            resolved[key] = next;
+            changed = true;
+        }
+    }
+    return changed ? resolved : profile;
+}
+/** Fail closed when a non-empty `tools` allowlist targets a harness that cannot restrict tools. */
+export function assertProfileToolsAllowlistSupported(profile, values, label) {
+    if (profile?.supports_tools_allowlist !== false)
+        return;
+    const tools = values.tools;
+    if (typeof tools !== "string" || !tools.trim())
+        return;
+    const target = label?.trim() || profile.harness;
+    throw new Error(`Profile "${target}" (harness "${profile.harness}") does not support a tools allowlist, but non-empty tools "${tools.trim()}" was requested. Omit tools or select a profile whose harness enforces tool restrictions.`);
 }
 const COMMAND_TEMPLATE_RISK_LABEL_ORDER = [
     "risk.shell",
@@ -260,21 +308,92 @@ export function resolveInheritedDefaultReferences(ownDefaults, inheritedDefaults
             continue;
         }
         const indexed = value.match(/^\{([A-Za-z_][A-Za-z0-9_-]*)\[([A-Za-z_][A-Za-z0-9_-]*|\d+)\]\}$/);
-        if (!indexed)
+        if (indexed) {
+            const source = values[indexed[1]];
+            const indexValue = /^\d+$/.test(indexed[2])
+                ? indexed[2]
+                : values[indexed[2]];
+            const index = Number(indexValue);
+            if (Array.isArray(source) &&
+                Number.isInteger(index) &&
+                index >= 0 &&
+                index < source.length) {
+                resolved[key] = source[index] ?? "";
+            }
             continue;
-        const source = values[indexed[1]];
-        const indexValue = /^\d+$/.test(indexed[2])
-            ? indexed[2]
-            : values[indexed[2]];
-        const index = Number(indexValue);
-        if (Array.isArray(source) &&
-            Number.isInteger(index) &&
-            index >= 0 &&
-            index < source.length) {
-            resolved[key] = source[index] ?? "";
+        }
+        if (value.includes("{")) {
+            resolved[key] = value.replaceAll(/\{([A-Za-z_][A-Za-z0-9_-]*)\}/g, (token, name) => {
+                if (!Object.hasOwn(values, name))
+                    return token;
+                const replacement = values[name];
+                if (replacement === undefined || replacement === null)
+                    return "";
+                return typeof replacement === "string"
+                    ? replacement
+                    : Array.isArray(replacement)
+                        ? replacement.join(", ")
+                        : String(replacement);
+            });
         }
     }
     return resolved;
+}
+const LEXICAL_SCOPE_PASSTHROUGH_KEYS = new Set([
+    "count",
+    "current_model",
+    "current_thinking",
+    "index",
+    "index0",
+    "owner_id",
+    "recipe_dir",
+    "run_instance_id",
+    "runtime_state_root",
+    "session_id",
+    "skill_dir",
+    "state_dir",
+    "trace_file",
+]);
+/**
+ * Scope outer runtime `params` when entering a nested imported Recipe node:
+ * 1. Keep only keys declared in the imported node's `args` (plus runtime/repeat keys),
+ *    preventing outer caller args such as `model` from leaking past a profile-pinned subagent.
+ * 2. When the node's own `defaults` bound a placeholder expression (such as `prompt: "Review {scope}..."`),
+ *    let that resolved binding shadow any same-named outer param.
+ */
+export function scopeNestedTemplateParams(params, nodeArgs, rawNodeDefaults, resolvedNodeDefaults, pinStaticLiterals = false) {
+    let declaredNames;
+    if (Array.isArray(nodeArgs) && nodeArgs.length > 0) {
+        declaredNames = new Set(nodeArgs
+            .map((decl) => decl.split(/[=:]/, 1)[0]?.trim() ?? "")
+            .filter(Boolean));
+    }
+    const scoped = {};
+    for (const [key, value] of Object.entries(params)) {
+        if (declaredNames &&
+            !declaredNames.has(key) &&
+            !LEXICAL_SCOPE_PASSTHROUGH_KEYS.has(key)) {
+            continue;
+        }
+        scoped[key] = value;
+    }
+    if (rawNodeDefaults && resolvedNodeDefaults) {
+        for (const [key, rawValue] of Object.entries(rawNodeDefaults)) {
+            if (!Object.hasOwn(resolvedNodeDefaults, key))
+                continue;
+            const resolvedValue = resolvedNodeDefaults[key];
+            if (typeof rawValue === "string" && rawValue.includes("{")) {
+                if (typeof resolvedValue !== "string" || resolvedValue !== rawValue) {
+                    scoped[key] = resolvedValue;
+                }
+                continue;
+            }
+            if (pinStaticLiterals && typeof rawValue === "string" && rawValue.trim()) {
+                scoped[key] = resolvedValue;
+            }
+        }
+    }
+    return scoped;
 }
 export function resolveCommandTemplateRepeat(value, values = {}) {
     if (value === undefined)

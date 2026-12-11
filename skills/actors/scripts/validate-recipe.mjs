@@ -347,30 +347,44 @@ function validateEnvSecrets(config) {
   return diagnostics;
 }
 
-/** QA guard: external-harness profiles must declare an explicit timeout and stay on native auth. */
+/** QA guard: external-harness profiles must declare an explicit timeout and stay on native auth, and multi-branch profile sequences must fail closed explicitly. */
 function validateActorProfiles(config) {
   const diagnostics = [];
-  const checkProfile = (profile, timeout) => {
-    if (!profile || typeof profile !== "object" || profile.kind !== "external_harness") return;
+  const checkProfile = (profile, timeout, failure, inMultiBranchSequence) => {
+    if (!profile || typeof profile !== "object") return;
+    if (inMultiBranchSequence && failure !== "root" && failure !== "branch")
+      diagnostics.push(
+        'profile: multi-branch profile recipes must declare failure: "root" or "branch" so branch failures fail closed',
+      );
+    if (profile.kind !== "external_harness") return;
     if (timeout === undefined)
       diagnostics.push("profile: external_harness recipes must declare an explicit timeout");
     if (profile.auth_mode !== undefined && profile.auth_mode !== "native")
       diagnostics.push('profile: external_harness auth_mode must be "native"');
   };
-  checkProfile(config.profile, config.timeout);
-  const visit = (value, inheritedTimeout) => {
+  checkProfile(config.profile, config.timeout, config.failure, false);
+  const visit = (value, inheritedTimeout, inheritedFailure, inMultiBranchSequence, isParallelParent = false) => {
     if (typeof value === "string") return;
     if (Array.isArray(value)) {
-      value.forEach((item) => visit(item, inheritedTimeout));
+      const multi = isParallelParent ? false : inMultiBranchSequence || value.length > 1;
+      value.forEach((item) => visit(item, inheritedTimeout, inheritedFailure, multi, false));
       return;
     }
     if (!value || typeof value !== "object") return;
     const timeout = value.timeout !== undefined ? value.timeout : inheritedTimeout;
-    checkProfile(value.profile, timeout);
-    visit(value.template, timeout);
-    visit(value.recover, timeout);
+    const failure = value.failure !== undefined ? value.failure : inheritedFailure;
+    checkProfile(value.profile, timeout, failure, inMultiBranchSequence);
+    const isParallel = value.parallel === true;
+    visit(value.template, timeout, failure, isParallel ? false : inMultiBranchSequence, isParallel);
+    visit(value.recover, timeout, failure, false, false);
   };
-  visit(config.template, config.timeout);
+  visit(
+    config.template,
+    config.timeout,
+    config.failure,
+    false,
+    config.parallel === true,
+  );
   return diagnostics;
 }
 
@@ -402,10 +416,18 @@ function qaOk(qaReport) {
   return qaReport.diagnostics.length === 0 && qaReport.warnings.length === 0;
 }
 
-function validateFile(file, qa = false, skillContext = packageSkillContext) {
+function validateFile(
+  file,
+  qa = false,
+  skillContext = packageSkillContext,
+  recipeRoot = undefined,
+) {
   try {
     const rawConfig = readRawRecipeConfig(file);
-    const config = readResolvedRecipeConfig(file, [], { skillContext });
+    const config = readResolvedRecipeConfig(file, [], {
+      ...(recipeRoot ? { recipeRoot } : {}),
+      skillContext,
+    });
     if (!config?.template)
       throw new Error("Recipe must define a non-empty template.");
     const expectedName = basename(file, extname(file));
@@ -460,9 +482,14 @@ export function validateRecipes(argv) {
   const scan = skills
     ? scanSkillRecipes(target)
     : { files: recipeFiles(target, all), failures: [], skillContext: packageSkillContext };
+  const skillQaRecipeRoot = skills
+    ? join(target, ".qa-empty-user-recipes")
+    : undefined;
   const results = [
     ...scan.failures,
-    ...scan.files.map((file) => validateFile(file, qa, scan.skillContext)),
+    ...scan.files.map((file) =>
+      validateFile(file, qa, scan.skillContext, skillQaRecipeRoot),
+    ),
   ];
   const failed = results.filter((result) => !result.ok).length;
   return {

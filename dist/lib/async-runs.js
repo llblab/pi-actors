@@ -9,8 +9,9 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { Document } from "yaml";
+import { assertProfileToolsAllowlistSupported, } from "./command-templates.js";
 import { acquireFileMutationLock, mutationLockPath, withFileMutationLock, writeJsonAtomic, writeTextAtomic } from "./file-state.js";
-import { CURRENT_MODEL_VALUE_KEY, CURRENT_THINKING_VALUE_KEY, describeCurrentPolicyProvenance, } from "./model-context.js";
+import { CURRENT_MODEL_VALUE_KEY, CURRENT_THINKING_VALUE_KEY, collectReferencedPlaceholderNames, describeActiveActorProfile, describeCurrentPolicyProvenance, pruneActiveTemplateNodes, } from "./model-context.js";
 import { RUN_LAUNCH_REQUEST_BODY_MAX_BYTES, RUN_LAUNCH_REQUEST_MAX, RUN_RECORD_READ_MAX_BYTES } from "./limits.js";
 import * as Paths from "./paths.js";
 import { encodeEmptyRunDeliveryJournal, observeDirectOrdinaryRunDeliveryJournal } from "./run-delivery.js";
@@ -112,10 +113,10 @@ function launchNameIntent(caller, resolved) {
     return { requested, recipe };
 }
 function resolveRecipeFile(file, cwd, options) {
-    const path = RecipesReferences.resolveRecipeReferencePath(file, cwd, options.skillContext);
+    const path = RecipesReferences.resolveRecipeReferencePath(file, cwd, options.skillContext, options.recipeRoot);
     if (path)
         return path;
-    throw new Error(`Recipe reference not found. Use <skill>/<recipe> or an explicit .json/.md file path: ${file}`);
+    throw new Error(`Recipe reference not found. Use <skill>/<recipe>, user/<recipe>, or an explicit .json/.md file path: ${file}`);
 }
 function readRecipeFile(file, cwd, options) {
     const path = resolveRecipeFile(file, cwd, options);
@@ -123,6 +124,7 @@ function readRecipeFile(file, cwd, options) {
     const includeActorRecipeContext = raw?.actor_context !== false && raw?.actor_context !== "off";
     const config = RecipesReferences.readResolvedRecipeConfig(path, [], {
         includeActorRecipeContext,
+        recipeRoot: options.recipeRoot,
         skillContext: options.skillContext,
     });
     if (!config) {
@@ -195,7 +197,7 @@ function isFalsyValue(value) {
 function stringReferencesPlaceholder(value, placeholder) {
     return new RegExp(`\\{\\s*${placeholder}\\s*\\}`).test(value);
 }
-function collectUnresolvedCurrentPlaceholderReferences(value, values, placeholder, valueKey, path = "template", refs = []) {
+function collectUnresolvedCurrentPlaceholderReferences(value, values, placeholder, valueKey, referencedNames, path = "template", refs = []) {
     if (typeof value === "string") {
         if (stringReferencesPlaceholder(value, placeholder) &&
             isFalsyValue(values[valueKey])) {
@@ -204,7 +206,7 @@ function collectUnresolvedCurrentPlaceholderReferences(value, values, placeholde
         return refs;
     }
     if (Array.isArray(value)) {
-        value.forEach((item, index) => collectUnresolvedCurrentPlaceholderReferences(item, values, placeholder, valueKey, `${path}[${index}]`, refs));
+        value.forEach((item, index) => collectUnresolvedCurrentPlaceholderReferences(item, values, placeholder, valueKey, referencedNames, `${path}[${index}]`, refs));
         return refs;
     }
     if (!isRecord(value))
@@ -212,20 +214,28 @@ function collectUnresolvedCurrentPlaceholderReferences(value, values, placeholde
     for (const [key, child] of Object.entries(value)) {
         if (key === "defaults" && isRecord(child)) {
             for (const [defaultKey, defaultValue] of Object.entries(child)) {
+                if (referencedNames && !referencedNames.has(defaultKey))
+                    continue;
                 if (typeof defaultValue === "string" &&
                     stringReferencesPlaceholder(defaultValue, placeholder) &&
-                    isFalsyValue(values[defaultKey]) &&
+                    (isFalsyValue(values[defaultKey]) ||
+                        (typeof values[defaultKey] === "string" &&
+                            stringReferencesPlaceholder(values[defaultKey], placeholder))) &&
                     isFalsyValue(values[valueKey])) {
                     refs.push(`${path}.defaults.${defaultKey}`);
                 }
             }
             continue;
         }
-        collectUnresolvedCurrentPlaceholderReferences(child, values, placeholder, valueKey, `${path}.${key}`, refs);
+        if (key === "profile")
+            continue;
+        collectUnresolvedCurrentPlaceholderReferences(child, values, placeholder, valueKey, referencedNames, `${path}.${key}`, refs);
     }
     return refs;
 }
 function assertCurrentPlaceholderReferencesResolved(template, defaults, values, modelPolicy) {
+    const activeTemplate = pruneActiveTemplateNodes(template, values);
+    const referencedNames = collectReferencedPlaceholderNames(activeTemplate, defaults);
     const checks = [
         {
             label: "model",
@@ -239,9 +249,9 @@ function assertCurrentPlaceholderReferencesResolved(template, defaults, values, 
         },
     ];
     for (const check of checks) {
-        const refs = collectUnresolvedCurrentPlaceholderReferences(template, values, check.placeholder, check.valueKey);
+        const refs = collectUnresolvedCurrentPlaceholderReferences(activeTemplate, values, check.placeholder, check.valueKey, referencedNames);
         if (defaults) {
-            collectUnresolvedCurrentPlaceholderReferences({ defaults }, values, check.placeholder, check.valueKey, "recipe", refs);
+            collectUnresolvedCurrentPlaceholderReferences({ defaults }, values, check.placeholder, check.valueKey, referencedNames, "recipe", refs);
         }
         if (refs.length === 0)
             continue;
@@ -606,9 +616,16 @@ function startResolvedRun(resolvedParams, params, cwd, options, direct) {
         : resolved.template;
     const modelPolicy = describeCurrentPolicyProvenance({
         defaults: startParams.defaults,
+        resolvedValues: values,
         template: resolved.template,
         values: startParams.policy_values ?? startParams.values ?? {},
     });
+    const activeProfile = describeActiveActorProfile({
+        defaults: startParams.defaults,
+        template: resolved.template,
+        values,
+    });
+    assertProfileToolsAllowlistSupported(activeProfile, { ...(startParams.defaults ?? {}), ...values });
     assertCurrentPlaceholderReferencesResolved(resolved.template, startParams.defaults, values, modelPolicy);
     const singletonValues = Object.fromEntries([...declaredArgs].filter((key) => !FLAT_SINGLETON_EXECUTION_KEYS.includes(key)).map((key) => [key, values[key]]));
     const declaredArtifacts = resolveArtifactPaths(startParams.artifacts, { ...(startParams.defaults || {}), ...values });
@@ -646,7 +663,7 @@ function startResolvedRun(resolvedParams, params, cwd, options, direct) {
         const includeActorRecipeContext = startParams.actor_context !== false &&
             startParams.actor_context !== "off";
         const recipeContextRecords = recipeFile && includeActorRecipeContext
-            ? RecipesReferences.buildRecipeContextRecords(recipeFile, options.skillContext).map((record, index) => index === 0 &&
+            ? RecipesReferences.buildRecipeContextRecords(recipeFile, options.skillContext, options.recipeRoot).map((record, index) => index === 0 &&
                 startParams.launch_source === "tool" &&
                 record.source_kind === "explicit_file_recipe"
                 ? {
@@ -686,6 +703,7 @@ function startResolvedRun(resolvedParams, params, cwd, options, direct) {
             template: runtimeTemplate,
             values,
             model_policy: modelPolicy,
+            ...(activeProfile ? { profile: activeProfile } : {}),
             ...(artifacts ? { artifacts } : {}),
             ...(startParams.control ? { control: startParams.control } : {}),
             ...(startParams.control_endpoint
@@ -724,6 +742,7 @@ function startResolvedRun(resolvedParams, params, cwd, options, direct) {
             run_instance_id: meta.run_instance_id,
             status: "starting",
             model_policy: modelPolicy,
+            ...(activeProfile ? { profile: activeProfile } : {}),
             active_subagents: 0,
             completed: 0,
             failures: [],

@@ -12,13 +12,19 @@
     "merge_mode:enum(consensus-first,risk-first)",
     "merger_model:string",
     "judge_model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string",
+    "merger_profile:string",
+    "judge_profile:string"
   ],
   "defaults": {
     "merge_mode": "consensus-first",
     "tools": "",
     "merger_model": "{current_model}",
-    "judge_model": "{current_model}"
+    "judge_model": "{current_model}",
+    "profile": "{subagent.defaults.profile}",
+    "merger_profile": "{merger.defaults.profile}",
+    "judge_profile": "{judge.defaults.profile}"
   },
   "template": [
     {
@@ -31,7 +37,8 @@
           "prompt": "{prompt}",
           "model": "{models[index]}",
           "tools": "{tools}",
-          "output_format": "Vote-style Markdown: Verdict, Rationale, Evidence, Confidence."
+          "output_format": "Vote-style Markdown: Verdict, Rationale, Evidence, Confidence.",
+          "profile": "{profile}"
         }
       }
     },
@@ -42,7 +49,8 @@
         "mode": "{merge_mode}",
         "model": "{merger_model}",
         "tools": "{tools}",
-        "risk_policy": "Preserve vote shape, minority severe findings, and confidence disagreements."
+        "risk_policy": "Preserve vote shape, minority severe findings, and confidence disagreements.",
+        "profile": "{merger_profile}"
       }
     },
     {
@@ -51,7 +59,8 @@
         "report": "Use merged quorum report from stdin.",
         "evidence": "Use raw quorum outputs and merged report from stdin.",
         "model": "{judge_model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{judge_profile}"
       }
     },
     {
@@ -60,7 +69,8 @@
         "input": "Use merged and judged quorum output from stdin.",
         "format": "Markdown sections: Verdict, Vote Shape, Consensus, Minority Findings, Confidence, Required Action.",
         "model": "{merger_model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{merger_profile}"
       }
     }
   ]

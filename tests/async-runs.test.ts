@@ -3401,3 +3401,96 @@ test("Flat launch refused inside a real Actor reaches only its coordinator, once
     { template: "echo {prompt}", as: "child", values: { prompt: longPrompt } });
   assert.ok(Buffer.byteLength(message) <= 16 * 1024);
 });
+
+test("Async runs resolve current_model and current_thinking only for active when branches", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-when-policy-"));
+  let settled = true;
+  t.after(async () => {
+    if (settled) await rm(root, { recursive: true, force: true });
+    else t.diagnostic(`Retained active-branch policy fixture: ${root}`);
+  });
+  const ownerId = "when-policy-owner";
+  const support = admitDirectRunSession(root, ownerId, () => true);
+  assert.ok(support);
+  const direct = { root, ownerId, sessionIsCurrent: support.frame };
+  const recipe = {
+    args: [
+      "profile:enum(pi,agy-neon-high)=pi",
+      "prompt:string",
+      "model:string",
+      "thinking:string",
+    ],
+    defaults: {
+      model: "{current_model}",
+      thinking: "{current_thinking}",
+    },
+    template: [
+      {
+        label: "pi",
+        when: "profile == pi",
+        failure: "root" as const,
+        template: `${JSON.stringify(process.execPath)} -e "console.log(process.argv[1], process.argv[2])" {model} {thinking}`,
+        profile: { kind: "builtin" as const, harness: "pi", binary: "pi" },
+      },
+      {
+        label: "agy-neon-high",
+        when: "profile == agy-neon-high",
+        failure: "root" as const,
+        timeout: 60000,
+        template: `${JSON.stringify(process.execPath)} -e "console.log('AGY_NO_CURRENT')"`,
+        profile: {
+          kind: "external_harness" as const,
+          harness: "antigravity",
+          binary: "agy",
+          model: "gemini-4-neon-high",
+          reasoning: "high",
+          auth_mode: "native" as const,
+        },
+      },
+    ],
+  };
+
+  // Without current_model/current_thinking in session, the inactive pi branch's defaults must not block agy-neon-high.
+  const meta = startDirectSessionRun(
+    {
+      ...recipe,
+      run_id: "agy-no-current",
+      values: { profile: "agy-neon-high", prompt: "check" },
+      policy_values: { profile: "agy-neon-high", prompt: "check" },
+    },
+    root,
+    direct,
+  );
+  settled = false;
+  assert.deepEqual(meta.model_policy, {
+    model: { source: "explicit", value: "gemini-4-neon-high" },
+    thinking: { source: "explicit", value: "high" },
+  });
+  assert.equal(meta.profile?.harness, "antigravity");
+  assert.equal(meta.profile?.model, "gemini-4-neon-high");
+  const pid = getRunStatus(meta.state_dir).pid as number;
+  for (let attempt = 0; attempt < 200 && readProcessLiveness(pid) !== "dead"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  settled = readProcessLiveness(pid) === "dead";
+  assert.equal(getRunStatus(meta.state_dir).status, "done");
+  const steps = JSON.parse(await readFile(join(meta.state_dir, "steps.json"), "utf8"));
+  assert.deepEqual(steps.model_policy, meta.model_policy);
+  assert.equal(steps.profile?.model, "gemini-4-neon-high");
+
+  // Launching the pi branch without current_model still fails closed as required.
+  assert.throws(
+    () =>
+      startDirectSessionRun(
+        {
+          ...recipe,
+          run_id: "pi-no-current",
+          values: { profile: "pi", prompt: "check" },
+          policy_values: { profile: "pi", prompt: "check" },
+        },
+        root,
+        direct,
+      ),
+    /Template recipe requires the current Pi model/,
+  );
+});

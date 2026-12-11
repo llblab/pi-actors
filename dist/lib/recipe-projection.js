@@ -210,6 +210,7 @@ export function projectRunRecipe(meta, diagnostics = [], redactEvidence = create
             template: meta.template,
             values: launchValues,
             model_policy: meta.model_policy,
+            profile: meta.profile,
             control: meta.control,
             artifacts: meta.artifacts,
             notification_policy: meta.notification_policy,

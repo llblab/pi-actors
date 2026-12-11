@@ -380,6 +380,7 @@ export type DirectRunSummary = Readonly<{
   finished_at?: string;
   exit_code?: number;
   recipe?: string;
+  profile?: Readonly<Record<string, unknown>>;
   trace?: NamedDirectRunTrace;
   control?: NamedDirectRunControl;
   files: Readonly<{ directory: string; draft?: Readonly<{ path: string; mutable: true }> } & Partial<Record<"recipe" | "result" | "steps" | "stdout" | "stderr", ExecutionFileMeasurement>>>;
@@ -410,7 +411,18 @@ export function readNamedDirectRunSummary(root: string, ownerId: string, run: st
     if (!admitted()) return undefined;
 
     let reference: unknown;
-    try { reference = projectRunRecipe(meta.value).identity.logical_reference; } catch { /* No Recipe projection. */ }
+    let projectedProfile: Record<string, unknown> | undefined;
+    try {
+      const projected = projectRunRecipe(meta.value);
+      reference = projected.identity.logical_reference;
+      if (
+        projected.launch.profile &&
+        typeof projected.launch.profile === "object" &&
+        !Array.isArray(projected.launch.profile)
+      ) {
+        projectedProfile = projected.launch.profile as Record<string, unknown>;
+      }
+    } catch { /* No Recipe projection. */ }
     const safe = createContextIdentityPrivacyCheck(meta.value);
     const trace = safe({ run, ownerId, run_instance_id })
       ? projectNamedDirectRunTrace(meta.value, journal, safe, undefined, INSPECT_EVENT_LIMIT) : undefined;
@@ -449,6 +461,7 @@ export function readNamedDirectRunSummary(root: string, ownerId: string, run: st
     return Object.freeze({ ownerId, status: resultCurrent && (!statusUsesTrace || traceCurrent) ? status : "unknown",
       files: Object.freeze({ directory, ...files }), trace: traceCurrent ? trace : undefined, control,
       ...(typeof reference === "string" && reference !== "unknown" ? { recipe: reference } : {}),
+      ...(projectedProfile ? { profile: Object.freeze(projectedProfile) } : {}),
       ...(typeof meta.value.createdAt === "string" ? { started_at: meta.value.createdAt } : {}),
       ...(resultCurrent && typeof result?.completedAt === "string" ? { finished_at: result.completedAt } : {}),
       ...(resultCurrent && typeof result?.code === "number" ? { exit_code: result.code } : {}),

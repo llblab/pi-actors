@@ -77,6 +77,7 @@ function summarizeRun(run: string, ports: InspectRunPorts, context: unknown): Re
     run,
     status,
     ...(selected.recipe === undefined ? {} : { recipe: selected.recipe }),
+    ...(selected.profile === undefined ? {} : { profile: selected.profile }),
     ...(started_at !== undefined ? { started_at } : {}),
     ...(finished_at !== undefined ? { finished_at } : {}),
     ...(exit_code !== undefined ? { exit_code } : {}),

@@ -630,6 +630,14 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     const agyOkSteps = await readSteps(agyOk.details.state_dir);
     assert.equal(agyOkSteps.status, "done");
     assert.equal(agyOkSteps.commands[0].attempts.at(-1).stdout.path, "step-1.stdout.txt");
+    assert.deepEqual(agyOk.details.model_policy, {
+      model: { source: "explicit", value: "gemini-4-neon-high" },
+      thinking: { source: "explicit", value: "high" },
+    });
+    assert.deepEqual(agyOkSteps.model_policy, agyOk.details.model_policy);
+    assert.equal(agyOkSteps.profile?.harness, "antigravity");
+    assert.equal(agyOkSteps.profile?.model, "gemini-4-neon-high");
+    assert.equal(agyOkSteps.profile?.reasoning, "high");
 
     // An exit-0 TIMEOUT envelope fails the Run closed while the raw JSON stays inspectable.
     const agyTimeout = await launchSubagent("stub-agy-timeout", {
@@ -658,6 +666,10 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     assert.equal(claudeOkResult.output.text_basis, "actor_response");
     assert.equal(await readFile(join(claudeOk.details.state_dir, "stdout.txt"), "utf8"),
       `CLAUDE_OK len=${Buffer.byteLength(claudePrompt)}`);
+    assert.deepEqual(claudeOk.details.model_policy, {
+      model: { source: "explicit", value: "opus" },
+      thinking: { source: "unused" },
+    });
 
     const claudeError = await launchSubagent("stub-claude-error", {
       profile: "claude-ro", prompt: "FORCE_ERROR claude envelope check", cwd: "work-claude", run_id: "stub-claude-error",
@@ -684,6 +696,10 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     const codexNoise = await readFile(join(codexOk.details.state_dir, "step-1.stdout.txt"), "utf8");
     assert.match(codexNoise, /\[codex\] progress 50%/);
     assert.doesNotMatch(codexNoise, /CODEX_FINAL/);
+    assert.deepEqual(codexOk.details.model_policy, {
+      model: { source: "explicit", value: "gpt-5" },
+      thinking: { source: "explicit", value: "high" },
+    });
 
     // The default pi profile keeps the plain stdout capture and the delivery owner env intact.
     const piOk = await launchSubagent("stub-pi-ok", {
@@ -707,6 +723,10 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     const okView = await inspect.execute("inspect-ok", { run: "stub-agy-ok" }, undefined, undefined, launch);
     assert.equal(okView.details.status, "done");
     assert.equal(okView.details.exit_code, 0);
+    assert.equal(okView.details.profile?.harness, "antigravity");
+    assert.equal(okView.details.profile?.model, "gemini-4-neon-high");
+    assert.equal(okView.details.profile?.reasoning, "high");
+    assert.equal(okView.details.profile?.isolation, "sandbox");
     assert.equal(okView.details.files.stdout?.path, join(agyOk.details.state_dir, "stdout.txt"));
     assert.equal(okView.details.files.result?.path, join(agyOk.details.state_dir, "result.json"));
     assert.equal(okView.details.files.steps?.path, join(agyOk.details.state_dir, "steps.json"));

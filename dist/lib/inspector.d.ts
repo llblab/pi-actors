@@ -209,6 +209,7 @@ export type DirectRunSummary = Readonly<{
     finished_at?: string;
     exit_code?: number;
     recipe?: string;
+    profile?: Readonly<Record<string, unknown>>;
     trace?: NamedDirectRunTrace;
     control?: NamedDirectRunControl;
     files: Readonly<{

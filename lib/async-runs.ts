@@ -23,6 +23,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Document } from "yaml";
 
 import type {
+  CommandTemplateActorProfile,
   CommandTemplateFailureScope,
   CommandTemplateValue,
 } from "./command-templates.ts";
@@ -30,7 +31,10 @@ import { acquireFileMutationLock, mutationLockPath, withFileMutationLock, writeJ
 import {
   CURRENT_MODEL_VALUE_KEY,
   CURRENT_THINKING_VALUE_KEY,
+  collectReferencedPlaceholderNames,
+  describeActiveActorProfile,
   describeCurrentPolicyProvenance,
+  pruneActiveTemplateNodes,
   type CurrentPolicyProvenance,
 } from "./model-context.ts";
 import { RUN_LAUNCH_REQUEST_BODY_MAX_BYTES, RUN_LAUNCH_REQUEST_MAX, RUN_RECORD_READ_MAX_BYTES } from "./limits.ts";
@@ -188,6 +192,7 @@ export interface AsyncRunMeta {
   model_policy?: CurrentPolicyProvenance;
   notification_policy?: "normal" | "silent";
   process_identity?: RunProcessIdentity;
+  profile?: CommandTemplateActorProfile;
   recipe_context_records?: RecipesReferences.TemplateRecipeContextRecord[];
   reused?: boolean;
   singleton?: boolean;
@@ -391,6 +396,7 @@ function collectUnresolvedCurrentPlaceholderReferences(
   values: Record<string, unknown>,
   placeholder: string,
   valueKey: string,
+  referencedNames?: Set<string>,
   path = "template",
   refs: string[] = [],
 ): string[] {
@@ -410,6 +416,7 @@ function collectUnresolvedCurrentPlaceholderReferences(
         values,
         placeholder,
         valueKey,
+        referencedNames,
         `${path}[${index}]`,
         refs,
       ),
@@ -420,10 +427,13 @@ function collectUnresolvedCurrentPlaceholderReferences(
   for (const [key, child] of Object.entries(value)) {
     if (key === "defaults" && isRecord(child)) {
       for (const [defaultKey, defaultValue] of Object.entries(child)) {
+        if (referencedNames && !referencedNames.has(defaultKey)) continue;
         if (
           typeof defaultValue === "string" &&
           stringReferencesPlaceholder(defaultValue, placeholder) &&
-          isFalsyValue(values[defaultKey]) &&
+          (isFalsyValue(values[defaultKey]) ||
+            (typeof values[defaultKey] === "string" &&
+              stringReferencesPlaceholder(values[defaultKey], placeholder))) &&
           isFalsyValue(values[valueKey])
         ) {
           refs.push(`${path}.defaults.${defaultKey}`);
@@ -431,11 +441,13 @@ function collectUnresolvedCurrentPlaceholderReferences(
       }
       continue;
     }
+    if (key === "profile") continue;
     collectUnresolvedCurrentPlaceholderReferences(
       child,
       values,
       placeholder,
       valueKey,
+      referencedNames,
       `${path}.${key}`,
       refs,
     );
@@ -449,6 +461,11 @@ function assertCurrentPlaceholderReferencesResolved(
   values: Record<string, unknown>,
   modelPolicy: CurrentPolicyProvenance,
 ): void {
+  const activeTemplate = pruneActiveTemplateNodes(template, values);
+  const referencedNames = collectReferencedPlaceholderNames(
+    activeTemplate,
+    defaults,
+  );
   const checks = [
     {
       label: "model",
@@ -463,10 +480,11 @@ function assertCurrentPlaceholderReferencesResolved(
   ];
   for (const check of checks) {
     const refs = collectUnresolvedCurrentPlaceholderReferences(
-      template,
+      activeTemplate,
       values,
       check.placeholder,
       check.valueKey,
+      referencedNames,
     );
     if (defaults) {
       collectUnresolvedCurrentPlaceholderReferences(
@@ -474,6 +492,7 @@ function assertCurrentPlaceholderReferencesResolved(
         values,
         check.placeholder,
         check.valueKey,
+        referencedNames,
         "recipe",
         refs,
       );
@@ -818,8 +837,14 @@ function startResolvedRun(resolvedParams: AsyncRunStartParams, params: AsyncRunS
       : resolved.template;
   const modelPolicy = describeCurrentPolicyProvenance({
     defaults: startParams.defaults,
+    resolvedValues: values,
     template: resolved.template,
     values: startParams.policy_values ?? startParams.values ?? {},
+  });
+  const activeProfile = describeActiveActorProfile({
+    defaults: startParams.defaults,
+    template: resolved.template,
+    values,
   });
   assertCurrentPlaceholderReferencesResolved(
     resolved.template,
@@ -913,6 +938,7 @@ function startResolvedRun(resolvedParams: AsyncRunStartParams, params: AsyncRunS
       template: runtimeTemplate,
       values,
       model_policy: modelPolicy,
+      ...(activeProfile ? { profile: activeProfile } : {}),
       ...(artifacts ? { artifacts } : {}),
       ...(startParams.control ? { control: startParams.control } : {}),
       ...(startParams.control_endpoint
@@ -950,6 +976,7 @@ function startResolvedRun(resolvedParams: AsyncRunStartParams, params: AsyncRunS
       run_instance_id: meta.run_instance_id,
       status: "starting",
       model_policy: modelPolicy,
+      ...(activeProfile ? { profile: activeProfile } : {}),
       active_subagents: 0,
       completed: 0,
       failures: [],

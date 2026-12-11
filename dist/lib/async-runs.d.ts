@@ -2,7 +2,7 @@
  * Command-template async run lifecycle facade.
  * Owns: launch, state observation, listing, and message/control facade methods while runs-* subdomains own narrower run internals.
  */
-import type { CommandTemplateFailureScope, CommandTemplateValue } from "./command-templates.ts";
+import type { CommandTemplateActorProfile, CommandTemplateFailureScope, CommandTemplateValue } from "./command-templates.ts";
 import { type CurrentPolicyProvenance } from "./model-context.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import { type RunArtifactDeclaration } from "./runs-artifacts.ts";
@@ -101,6 +101,7 @@ export interface AsyncRunMeta {
     model_policy?: CurrentPolicyProvenance;
     notification_policy?: "normal" | "silent";
     process_identity?: RunProcessIdentity;
+    profile?: CommandTemplateActorProfile;
     recipe_context_records?: RecipesReferences.TemplateRecipeContextRecord[];
     reused?: boolean;
     singleton?: boolean;

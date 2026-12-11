@@ -171,6 +171,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       run_instance_id: producer.runInstanceId,
       status,
       ...(meta.model_policy ? { model_policy: meta.model_policy } : {}),
+      ...(meta.profile ? { profile: meta.profile } : {}),
       active_subagents: activeSubagents,
       completed: totals.completed,
       failures: totals.failures,

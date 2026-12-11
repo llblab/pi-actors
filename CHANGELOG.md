@@ -2,6 +2,14 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 2.3.0: Profile Quorums and Verified Stage Handoffs
+
+- `Profile Quorums`: Give `swarm/quorum-review` or `swarm/subagent-quorum` a nonempty `profiles` list to run one vote per entry. Use `models` instead only with a runner that exposes model selection. Invalid voters and ambiguous lists fail before fanout rather than silently repeating a pinned model.
+- `Project Routing`: Select a profile for repository health, docs maintenance, release summaries and Run reports. Release readiness can choose reviewer, verifier, merger and judge profiles independently. Deterministic validation steps stay separate.
+- `Tool Schemas`: Registered compositions infer argument names and types from free placeholders. Bound model, effort and harness options no longer leak into required arguments or conflict across branches.
+- `External Stage Handoffs`: External harness Recipes carry upstream text and retained review references into stdin or a single prompt argument. Review acceptance checks the extracted answer, not the raw envelope. Raw captures remain available separately. OS argument limits still apply.
+- `Tool Policy and Preflight`: Preflight, merger, judge and normalizer default to no tools. Use an explicit allowlist to override, or `tools: "none"` to require denial. Unsupported restrictions fail closed. Preflight now requires an exact first nonblank `ACTOR_PREFLIGHT_OK` line before review fanout.
+
 ## 2.2.0: Composable Subagent DSL
 
 - `Composable Tool Imports`: `actors_tool_register` now accepts an optional `imports` map alongside `template` (mutually exclusive with `from` and `draft`), validating targets on admission and persisting `imports` verbatim in `~/.pi/agent/recipes/*.json`. Metadata-only updates preserve `imports`, while replacing `template` without `imports` clears stale entries—turning multi-profile tools such as `subagent.json` into thin declarative configurators instead of inline CLI copy-paste.

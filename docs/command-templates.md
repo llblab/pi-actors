@@ -57,7 +57,9 @@ Common object fields:
 - `defaults`: Placeholder default values by name.
 - `timeout`: Optional execution timeout in milliseconds. Omit it, or set `0`, to leave the command unbounded. Set an explicit positive timeout when a tool must fail closed instead of waiting indefinitely. Numeric control fields may be literal numbers or placeholders such as `"{timeout_ms}"`.
 - `delay`: Optional wait in milliseconds before starting this node. Default is no delay. It may be a literal number or placeholder.
-- `accept_output`: Optional fail-closed semantic output contract. `review_evidence` requires successful stdout to begin with `ACTOR_REVIEW_RESULT`; missing markers become code-65 failures while rejected stdout remains visible in branch diagnostics.
+- `accept_output`: After result extraction, require an exact first nonblank line: `ACTOR_REVIEW_RESULT` for `review_evidence`, `ACTOR_PREFLIGHT_OK` for `preflight`. A missing marker turns success into code 65. Raw step captures remain separate.
+- `tools_default: "none"`: A role with no explicit tool list requests tool denial. See [subagent policy](subagent-composition.md).
+- `pipeline_prompt`: Opt in to forwarding data after the prompt via `"stdin"` (requires `stdin: "{prompt}"`) or `"argv"` (one standalone `{prompt}`). Supplied text is appended as data after expansion, not reparsed. The argv form remains subject to OS limits.
 - `output`: Optional result selector. Default is `"stdout"`; runtime values such as `"ogg"` are valid.
 - `cwd`: Optional working directory for this command. It is placeholder-expanded; a relative value resolves against the launch cwd, and a missing or non-directory target fails closed. Use it for tools without a working-directory flag and for parallel write isolation.
 - `stdin`: Optional UTF-8 text template fed to this command's stdin, for example `"{prompt}"`. Without it, a leaf ignores stdin and sequence piping is unchanged. It bypasses argv length limits for large inputs.
@@ -189,6 +191,8 @@ Composition rules:
   "template": "render page{_(index+1)}.html --prev page{_(prev+1)}.html --next page{_(next+1)}.html --zero page{_index}.html"
 }
 ```
+
+For a parallel node with one argument-declaring child, `"repeat": {"profile":"profiles","model":"models"}` selects exactly one nonempty array of nonblank strings. Each item binds the corresponding child argument for that branch only. Declare the input arrays with empty defaults. The usual branch limit, ordering and concurrency controls apply.
 
 Reserved repeat placeholders are injected into each repeated node:
 

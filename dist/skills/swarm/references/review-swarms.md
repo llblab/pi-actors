@@ -35,7 +35,7 @@ Do not ask every reviewer to cover everything. Keep reviewers independent until 
 
 ## Quorum design
 
-A quorum keeps the target, claim, evidence standard, and output shape constant while varying independent judges. For `swarm/quorum-review`, supply the explicit `models` list. Before fanout:
+A quorum keeps the target, claim, evidence standard, and output shape constant while varying independent judges. For `swarm/quorum-review` and `swarm/subagent-quorum`, supply one nonempty list: `profiles` for enrolled voters, or `models` only for a runner that exposes model selection. Each entry is one vote; repeats are independent samples, not different models. In `quorum-review`, choose `merger_profile` and `judge_profile` separately; normalization follows the merger. Before fanout:
 
 1. define the exact decision claim;
 2. define what counts as supporting and contradicting evidence;

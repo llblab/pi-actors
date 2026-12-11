@@ -1141,6 +1141,96 @@ test("Registered tool execution fails branch fanout when every branch is unusabl
   );
 });
 
+function composedTool(file: string, root: string): RegisteredTool {
+  const skillContext = createActiveSkillRecipeContext(["actors", "swarm", "project-work"].map(name => ({
+    name, baseDir: join(__dirname, "..", "skills", name),
+  })));
+  const recipe = readResolvedRecipeConfig(join(__dirname, "..", "skills", file + ".json"), [], {
+    skillContext, recipeRoot: root, includeActorRecipeContext: true,
+  })!;
+  return { ...tool, template: recipe.template, defaults: recipe.defaults as Record<string, string>, args: recipe.args ?? [] };
+}
+
+test("Profile voting binds each member, keeps synthesis separate and rejects invalid lists before dispatch", async t => {
+  const root = mkdtempSync(join(tmpdir(), "vote-profiles-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  writeFileSync(join(root, "subagent.json"), JSON.stringify({
+    imports: { pi: "swarm/harness-pi" },
+    args: ["profile:enum(a,b)=a", "prompt:string", "tools:string=", "cwd:path=."],
+    template: ["a", "b"].map(id => ({
+      name: "pi", when: "profile == " + id, failure: "branch",
+      values: { model: "test/" + id, thinking: "high", tools: "{tools}", prompt: "{prompt}" },
+    })),
+  }));
+  for (const name of ["quorum-review", "subagent-quorum"]) {
+    const cfg = composedTool("swarm/recipes/" + name, root);
+    const calls: string[] = [];
+    const run = (values: Record<string, unknown>) => executeRegisteredTool(cfg,
+      { prompt: "vote now", current_model: "outer/model", current_thinking: "low", ...values },
+      async (_, args) => {
+        calls.push(args[args.indexOf("--model") + 1]);
+        return { code: 0, stdout: "ACTOR_REVIEW_RESULT\nok", stderr: "", killed: false };
+      }, root);
+    for (const invalid of [{}, { profiles: [] }, { profiles: ["a", "missing"] },
+      { profiles: ["a"], models: ["test/a"] }, { profiles: [null] }, { models: ["fake/a"] }])
+      await assert.rejects(run(invalid), /profile|repeat list/);
+    assert.deepEqual(calls, []);
+    await run({ profiles: ["b", "a", "b"] });
+    assert.deepEqual(calls.slice(0, 3).sort(), ["test/a", "test/b", "test/b"]);
+    assert.deepEqual(calls.slice(3), name === "quorum-review" ? ["test/a", "test/a", "test/a"] : []);
+  }
+  const legacy: string[] = [];
+  await executeRegisteredTool(composedTool("swarm/recipes/subagent-quorum", join(root, "absent")),
+    { prompt: "vote now", models: ["test/one", "test/two"], current_model: "outer/model", current_thinking: "low" },
+    async (_, args) => {
+      legacy.push(args[args.indexOf("--model") + 1]);
+      return { code: 0, stdout: "ok", stderr: "", killed: false };
+    }, root);
+  assert.deepEqual(legacy.sort(), ["test/one", "test/two"]);
+  const projects = ["repo-health", "run-ops", "docs-maintenance", "release-summary", "release-readiness"];
+  for (const name of projects) {
+    const calls: string[] = [];
+    const cfg = composedTool("project-work/recipes/" + name, root);
+    await executeRegisteredTool(cfg, { version: "1.0.0", current_model: "outer/model", current_thinking: "low",
+      ...(name === "release-readiness"
+        ? { reviewer_profile: "b", verifier_profile: "b", merger_profile: "b", judge_profile: "b" }
+        : { profile: "b" }) },
+    async (cmd, args) => {
+      if (cmd === "pi") calls.push(args[args.indexOf("--model") + 1]);
+      return { code: 0, stdout: args.join(" ").includes("Preflight check") ? "ACTOR_PREFLIGHT_OK" : "ACTOR_REVIEW_RESULT\nok",
+        stderr: "", killed: false };
+    }, root);
+    assert.ok(calls.length > 0 && calls.every(id => id === "test/b"), name + ": " + calls);
+  }
+});
+
+test("Text stages deny tools by default, support allowlists, and reject false preflight success", async t => {
+  const root = mkdtempSync(join(tmpdir(), "text-stages-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  for (const stage of ["preflight", "merge", "judge", "normalize"]) {
+    const cfg = composedTool("swarm/recipes/subagent-" + stage, root);
+    for (const tools of ["", "none", "read,grep"]) {
+      let count = 0;
+      await executeRegisteredTool(cfg, { ...cfg.defaults, tools, input: "a", inputs: "b", report: "c", current_model: "fake/test",
+        current_thinking: "low" }, async (_, args) => {
+        count++;
+        assert.equal(args.includes("--no-tools"), tools !== "read,grep", stage + ": " + args);
+        assert.equal(args.includes("--tools"), tools === "read,grep");
+        return { code: 0, stdout: stage === "preflight" ? "ACTOR_PREFLIGHT_OK" : "ACTOR_REVIEW_RESULT\nok", stderr: "", killed: false };
+      }, root);
+      assert.equal(count, 1);
+    }
+  }
+  const calls: string[] = [];
+  await assert.rejects(executeRegisteredTool(createReviewCoordinatorTool(), reviewCoordinatorValues, async (_, args) => {
+    assert.ok(args.includes("--no-tools"));
+    assert.match(args.join(" "), /Reply exactly: ACTOR_PREFLIGHT_OK/);
+    calls.push(args.join(" "));
+    return { code: 0, stdout: "ACTOR_PREFLIGHT_OK-ish", stderr: "", killed: false };
+  }, root), /missing ACTOR_PREFLIGHT_OK/);
+  assert.ok(calls.length === 4 && calls.every(text => text.includes("Preflight check")));
+});
+
 function createReviewCoordinatorTool(): RegisteredTool {
   const swarmDir = join(__dirname, "..", "skills", "swarm");
   const recipe = readResolvedRecipeConfig(

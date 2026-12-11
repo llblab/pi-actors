@@ -45,6 +45,7 @@
       "auth_mode": "native",
       "check_command": "agy usage --output-format json",
       "supports_tools_allowlist": false
-    }
+    },
+    "pipeline_prompt": "argv"
   }
 }

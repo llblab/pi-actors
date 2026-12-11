@@ -90,7 +90,7 @@ function fakePiScript(): string {
     'const task = full.split("Actor recipe context bundle follows")[0];',
     "",
     'if (task.includes("Preflight check for stage")) {',
-    '  console.log("ACTOR_PREFLIGHT_OK fake provider ready");',
+    '  console.log("ACTOR_PREFLIGHT_OK");',
     "  process.exit(0);",
     "}",
     "",

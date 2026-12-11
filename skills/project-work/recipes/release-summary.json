@@ -15,7 +15,8 @@
     "validation_command:string",
     "risk_notes:string",
     "model:string",
-    "tools:string"
+    "tools:string",
+    "profile:string"
   ],
   "defaults": {
     "scope": ".",
@@ -24,7 +25,8 @@
     "validation_command": "npm run validate",
     "risk_notes": "No extra risk notes supplied.",
     "tools": "",
-    "model": "{current_model}"
+    "model": "{current_model}",
+    "profile": "{summary.defaults.profile}"
   },
   "template": [
     {
@@ -62,7 +64,8 @@
         "prompt": "Prepare an evidence-only release summary for version {version}. Use changelog, package summary, packaged skill summary, validation output, and these risk notes: {risk_notes}. Do not propose or perform commit, PR, merge, tag, publish, or any external release side effect.",
         "output_format": "Markdown sections: Release Summary, Validation Evidence, Package And Skill Evidence, Risks, PR Body Draft, Operator-Gated Next Steps. The PR Body Draft must be suitable for copy/paste and must not claim that release side effects already happened.",
         "model": "{model}",
-        "tools": "{tools}"
+        "tools": "{tools}",
+        "profile": "{profile}"
       }
     }
   ]

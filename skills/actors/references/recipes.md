@@ -25,6 +25,10 @@ A command-template node may also declare:
 
 QA rejects unknown Recipe or node keys, so a misspelled declaration fails instead of silently doing nothing.
 
+- `pipeline_prompt` — opt into appending pipeline data to `stdin: "{prompt}"` or one literal `{prompt}` argv slot with `"stdin"` or `"argv"` respectively. Ordinary stdin replacement is unchanged.
+- `accept_output` — `review_evidence` and `preflight` check the first nonblank answer line after extraction, not the envelope.
+- A parallel node can bind one child argument per item with `repeat: { profile: "profiles", model: "models" }`. Declare both sources as arrays with empty defaults and pass exactly one nonempty list.
+
 ## Direct delegation
 
 Use direct delegation when the root remains fundamentally the same capability under a different persistent name, description, or caller default:

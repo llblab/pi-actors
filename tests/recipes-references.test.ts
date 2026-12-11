@@ -1078,7 +1078,9 @@ test("Skill Recipes do not ship concrete model-version defaults", () => {
     const config = readPackageRecipe(component.file);
     const defaults = config?.defaults ?? {};
     for (const [key, value] of Object.entries(defaults)) {
-      if (modelLikeKey.test(key)) {
+      if (key === "models" && Array.isArray(value)) {
+        assert.deepEqual(value, [], "A quorum never supplies its own voter list");
+      } else if (modelLikeKey.test(key)) {
         assert.equal(
           value,
           "{current_model}",

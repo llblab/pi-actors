@@ -227,7 +227,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       ...(sessionDir ? { session_dir: relative(stateDir, sessionDir).replaceAll("\\", "/") } : {}),
       attempts: [],
       semantic_acceptance:
-        options?.evidenceContext?.acceptOutput === "review_evidence" ||
+        options?.evidenceContext?.acceptOutput !== undefined ||
         stage === "preflight"
           ? "pending"
           : "not_required",
@@ -260,6 +260,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
     attempts,
     result,
     rawExitCode,
+    extracted,
     sessionDir,
     stage,
     occurrence,
@@ -268,7 +269,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
     const recipeContext = options?.actorRecipeContext;
     const expectedReviewMarker =
       options?.evidenceContext?.acceptOutput === "review_evidence";
-    const expectedPreflightMarker = stage === "preflight";
+    const expectedPreflightMarker = options?.evidenceContext?.acceptOutput === "preflight" || stage === "preflight";
     const semanticStdout = result.stdoutTruncated && result.stdoutFile && existsSync(result.stdoutFile)
       ? readFileSync(result.stdoutFile, "utf8")
       : result.stdout;
@@ -278,7 +279,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
     const markerAccepted = expectedReviewMarker
       ? firstNonWhitespaceLine?.trim() === "ACTOR_REVIEW_RESULT"
       : expectedPreflightMarker
-        ? result.stdout.trimStart().startsWith("ACTOR_PREFLIGHT_OK")
+        ? firstNonWhitespaceLine?.trim() === "ACTOR_PREFLIGHT_OK"
         : undefined;
     return {
       id: commandId,
@@ -306,6 +307,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
         ? { session_files: commandSessionFiles(sessionDir) }
         : {}),
       attempts,
+      ...(extracted ? { result_extract: true } : {}),
       exit_code: rawExitCode ?? result.code,
       ...(attempts.at(-1)?.native_exit_code !== undefined
         ? { native_exit_code: attempts.at(-1).native_exit_code } : {}),
@@ -378,7 +380,9 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
         promptFilePath,
       );
       const execArgs = materialized.args;
-      const commandDetail = formatCommandDetail(command, execArgs);
+      const transport = options?.pipelinePrompt;
+      const commandDetail = formatCommandDetail(command, typeof transport === "number"
+        ? execArgs.map((arg, i) => i === transport ? "<prompt>" : arg) : execArgs);
       const stage =
         options?.actorRecipeContext?.alias ||
         options?.actorRecipeContext?.name ||
@@ -386,7 +390,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       const occurrence = (stageOccurrences.get(stage) || 0) + 1;
       stageOccurrences.set(stage, occurrence);
       if (
-        materialized.promptFile &&
+        (materialized.promptFile || transport !== undefined) &&
         ["verifier", "merger", "judge", "normalizer"].includes(stage)
       ) {
         const references = evidenceRecords
@@ -395,11 +399,15 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
           )
           .map((record) => `ACTOR_EVIDENCE_REF: steps.json#${record.id}`);
         if (references.length > 0) {
-          appendFileSync(
-            materialized.promptFile,
-            `\n\nRetained actor evidence references available for citation:\n${references.join("\n")}\n`,
-          );
-          materialized.promptBytes = statSync(materialized.promptFile).size;
+          const suffix = `\n\nRetained actor evidence references available for citation:\n${references.join("\n")}\n`;
+          if (materialized.promptFile) {
+            appendFileSync(materialized.promptFile, suffix);
+            materialized.promptBytes = statSync(materialized.promptFile).size;
+          } else if (transport === "stdin") {
+            options = { ...options, stdin: options.stdin + suffix };
+          } else {
+            execArgs[transport] += suffix;
+          }
         }
       }
       activeSubagents += 1;
@@ -439,10 +447,9 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
           });
         },
       });
-      let result = await applyOutputAcceptancePolicy(
-        rawResult,
-        options?.evidenceContext?.acceptOutput,
-      );
+      let result = options?.selectResponse
+        ? await options.selectResponse(rawResult)
+        : await applyOutputAcceptancePolicy(rawResult, options?.evidenceContext?.acceptOutput);
       result = {
         ...result,
         evidenceRef: `steps.json#${commandId}`,
@@ -475,6 +482,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
         attempts,
         result,
         rawExitCode: rawResult.code,
+        extracted: Boolean(options?.selectResponse),
         sessionDir: session.sessionDir,
         stage,
         occurrence,
@@ -605,7 +613,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
     const failed = evidenceRecords.findLast(record => record.status !== "done" || record.effective_exit_code > 0 || record.exit_code > 0);
     // A command that simply failed after printing explains itself in its own files; do not copy them into the record.
     const attempt = failed?.attempts?.at(-1);
-    const selfExplained = details?.failureReason === "command_failed" &&
+    const selfExplained = !failed?.result_extract && details?.failureReason === "command_failed" &&
       Boolean(attempt?.stdout?.bytes || attempt?.stderr?.bytes);
     const message = selfExplained ? `Command exited with code ${code}.` : error instanceof Error ? error.message : String(error);
     publishRunResult(stateDir, producer, {
@@ -623,7 +631,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
         data: { error: message, ...(details?.failureReason ? { failure_reason: details.failureReason } : {}) },
       },
       prepare: () => {
-        if (failed) publishCommandStreams(failed.id);
+        if (failed && !failed.result_extract) publishCommandStreams(failed.id);
         // The runner adds its reason only when the failing command's own output does not carry it.
         if (!selfExplained) appendFileSync(stderrPath, `${message}\n`);
         dropEmptyStreams();

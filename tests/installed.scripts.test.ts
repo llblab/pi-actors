@@ -1388,7 +1388,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["runs-results", "^Final runner stdout", 1],
       ["runs-artifacts", ".*", 6, windows ? 1 : 0],
       ["runs-outcomes", ".*", 2],
-      ["async-runs", "Awaited Control facade preserves|^Synchronous stop preserves|^Flat (launch|teardown evidence|session bootstrap)|^A declaration cannot impersonate", 11, process.platform === "linux" ? 0 : 3],
+      ["async-runs", "Awaited Control facade preserves|^Synchronous stop preserves|^Flat (launch|teardown evidence|session bootstrap)|^A declaration cannot impersonate|^External review pipeline", 12, process.platform === "linux" ? 0 : 3],
       ["file-state", "Locked file mutation preserves|Atomic replacement preserves|^Pinned file mutation lock|^Atomic writes can stage a long target name", 4],
       ["tools-message", ".*", 16, process.platform === "linux" ? 0 : 2],
       ["tools-spawn", ".*", 2],

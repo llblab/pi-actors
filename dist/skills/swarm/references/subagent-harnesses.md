@@ -75,6 +75,12 @@ Fields worth pinning per external branch:
 
 A registered Recipe carries its `imports` verbatim on disk without flattening imported harness primitives inline; both Level-1 `imports` and Level-0 raw inline branches coexist inside one `subagent` tool and one `profile:enum(...)` list. Use `failure: "branch"` on profile branches so direct `subagent` calls fail closed while degraded parallel review fanouts (`min_successful_reviewers`) still respect branch-scoped failure. Immutable delivery-lineage variables are rejected in `env` and cannot be unset or overridden.
 
+## Tool policy and stage inputs
+
+`tools: "none"` disables Pi tools. An empty or omitted list keeps the harness default for direct calls; preflight, merger, judge and normalizer default to denial. An explicit allowlist overrides that default. If a harness cannot enforce a requested restriction, stop rather than broadening permissions. Preflight requires `ACTOR_PREFLIGHT_OK` alone on the first nonblank line of the selected answer; it proves a response, not actual tool access.
+
+For external pipelines, retain the primitive's `pipeline_prompt` binding. It carries previous output and review references into stdin (Claude, Codex) or a single prompt argument (agy, OpenCode). Argument size limits still apply. Use only inputs approved for that harness. Check the selected response, not just the raw JSON or process exit.
+
 ## Smoke test
 
 Before trusting a profile:

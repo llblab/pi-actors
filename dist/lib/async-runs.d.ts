@@ -55,6 +55,7 @@ export interface AsyncRunStartParams {
     output?: string;
     artifacts?: Record<string, RunArtifactDeclaration>;
     control?: string[];
+    control_inputs?: RecipesReferences.TemplateRecipeConfig["control_inputs"];
     notification_policy?: "normal" | "silent";
     retire_when?: "children_terminal";
     retry?: number | string;
@@ -96,6 +97,7 @@ export interface AsyncRunMeta {
     values: Record<string, unknown>;
     artifacts?: Record<string, RunArtifactDeclaration>;
     control?: string[];
+    control_inputs?: RecipesReferences.TemplateRecipeConfig["control_inputs"];
     control_endpoint?: AsyncRunControlEndpoint;
     delivery_owner_id?: string;
     model_policy?: CurrentPolicyProvenance;

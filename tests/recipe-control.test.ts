@@ -8,6 +8,7 @@ import * as Limits from "../lib/limits.ts";
 import {
   assertRecipeHasNoMailbox,
   normalizeRecipeControl,
+  resolveRecipeControl,
 } from "../lib/recipe-control.ts";
 import { readResolvedRecipeConfig } from "../lib/recipes-references.ts";
 
@@ -38,6 +39,20 @@ test("Recipe Control contracts reject runtime-owned Run actions", () => {
   assert.throws(() => normalizeRecipeControl(["kill"]), /runtime-reserved.*kill/);
 });
 
+test("Only explicit Recipe declarations specify interactive Control input", () => {
+  const pause = { action: " pause ", input: "none" };
+  assert.deepEqual(resolveRecipeControl(["legacy", pause, { action: "seek", input: "required" }]), {
+    control: ["legacy", "pause", "seek"], control_inputs: { pause: "none", seek: "required" },
+  });
+  assert.deepEqual(resolveRecipeControl(["legacy"]), { control: ["legacy"] });
+  assert.throws(() => normalizeRecipeControl([pause]), /non-empty strings/);
+  for (const invalid of [[pause, "pause"], [pause, pause], [{ action: "kill", input: "none" }],
+    [{ action: "seek" }], [{ ...pause, input: false }], [{ ...pause, input: "optional" }],
+    [{ ...pause, target: "other" }], [null], [[]]]) {
+    assert.throws(() => resolveRecipeControl(invalid), /recipe.control/);
+  }
+});
+
 test("Recipe mailbox receives an exact breaking-migration error", () => {
   assert.doesNotThrow(() => assertRecipeHasNoMailbox({ template: "echo ok" }));
   assert.throws(
@@ -53,7 +68,7 @@ test("Resolved root Recipes own Control while direct delegation may inherit", as
     const delegated = join(root, "delegated.json");
     const overridden = join(root, "overridden.json");
     const composed = join(root, "composed.json");
-    await writeFile(child, JSON.stringify({ control: ["pause"], template: "echo child" }));
+    await writeFile(child, JSON.stringify({ control: [{ action: "pause", input: "none" }], template: "echo child" }));
     await writeFile(delegated, JSON.stringify({ template: child }));
     await writeFile(overridden, JSON.stringify({ control: ["resume"], template: child }));
     await writeFile(
@@ -66,6 +81,11 @@ test("Resolved root Recipes own Control while direct delegation may inherit", as
     assert.deepEqual(readResolvedRecipeConfig(delegated)?.control, ["pause"]);
     assert.deepEqual(readResolvedRecipeConfig(overridden)?.control, ["resume"]);
     assert.equal(readResolvedRecipeConfig(composed)?.control, undefined);
+    assert.deepEqual(readResolvedRecipeConfig(delegated)?.control_inputs, { pause: "none" });
+    assert.equal(readResolvedRecipeConfig(overridden)?.control_inputs, undefined);
+    assert.equal(readResolvedRecipeConfig(composed)?.control_inputs, undefined);
+    await writeFile(overridden, JSON.stringify({ template: child, control_inputs: { pause: "none" } }));
+    assert.throws(() => readResolvedRecipeConfig(overridden), /derived/);
   } finally {
     await rm(root, { force: true, recursive: true });
   }

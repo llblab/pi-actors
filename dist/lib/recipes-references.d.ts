@@ -5,6 +5,7 @@
  */
 import type { CommandTemplateValue } from "./command-templates.ts";
 import * as CommandTemplates from "./command-templates.ts";
+import * as RecipeControl from "./recipe-control.ts";
 export declare const MAX_RECIPE_FILE_BYTES: number;
 export interface TemplateRecipeImportBinding {
     from?: string;
@@ -33,6 +34,7 @@ export interface TemplateRecipeDefinition {
     output?: string;
     artifacts?: Record<string, string>;
     control?: string[];
+    control_inputs?: RecipeControl.ControlInputs;
     retire_when?: "children_terminal";
     retry?: number | string;
     failure?: CommandTemplates.CommandTemplateFailureScope;

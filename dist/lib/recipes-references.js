@@ -1109,9 +1109,11 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
     const artifactSource = isRecord(substituted.artifacts)
         ? substituted.artifacts
         : delegated?.artifacts;
-    const control = RecipeControl.normalizeRecipeControl(Object.hasOwn(substituted, "control")
-        ? substituted.control
-        : delegated?.control);
+    if (Object.hasOwn(substituted, "control_inputs"))
+        throw new Error("control_inputs is derived from recipe.control");
+    const { control, control_inputs } = Object.hasOwn(substituted, "control")
+        ? RecipeControl.resolveRecipeControl(substituted.control)
+        : delegated ?? {};
     return {
         name: recipeName,
         recipe_dir: recipeDir,
@@ -1214,6 +1216,7 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
             }
             : {}),
         ...(control !== undefined ? { control } : {}),
+        ...(control_inputs ? { control_inputs } : {}),
         ...(substituted.retire_when === "children_terminal" ||
             delegated?.retire_when === "children_terminal"
             ? { retire_when: "children_terminal" }

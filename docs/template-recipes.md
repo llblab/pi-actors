@@ -86,7 +86,7 @@ Planned, not implemented: additional root Run policy fields are specified in [Ru
 | `async` | boolean | `false` | Selects detached execution when called as a registered tool. See [execution modes](#async-runs-and-singleton-services). |
 | `singleton` | boolean | `false` | Gives one async Skill Recipe a stable `run:<skill>` service slot. Valid only with `async: true`; at most one singleton Recipe may belong to a Skill. |
 | `artifacts` | map of names to paths or descriptors | `{}` | Declares intended outputs; see [Artifacts](#artifacts) for observed and protected paths. |
-| `control` | string[] | `[]` | Declares actions consumed by an actual controlled service. Actions must be unique lowercase ASCII names, non-reserved, and at most 64 characters. |
+| `control` | array | `[]` | Declare each actor-local action once as a name (unspecified input) or an object such as `{"action":"pause","input":"none"}` or `{"action":"seek","input":"required"}`. Names remain non-reserved lowercase ASCII, at most 64 characters. |
 | `retire_when` | `"children_terminal"` | none | A new execution is refused when this legacy field is set; there is no automatic stop screen. Direct Recipe delegation still inherits the field; an ordinary import does not. |
 | `actor_context` | boolean or `"off"` | enabled | Controls injection of Recipe composition context into compatible child-agent prompts. Use `false` or `"off"` only when a deliberately minimal child prompt is required. |
 

@@ -2,6 +2,10 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 3.1.0: Declarative Inspector Actions
+
+- `Control`: Recipes can distinguish actions that need input from those that take none. Runs retain the declaration alongside ordered action names. Changing this contract prevents attachment to an incompatible active singleton. Existing string declarations still work without implying that an action needs no input.
+
 ## 3.0.0: Recursive Harness — From Skills to Agent Applications
 
 - `Recursive Harness`: The registration tool itself now comes from a Recipe. The Actors Skill shows how to use optional Grow Loop compositions to shorten delegated tasks and Notify checkpoints without adding permissions or a runtime dependency.

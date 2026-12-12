@@ -144,6 +144,7 @@ export interface AsyncRunStartParams {
   output?: string;
   artifacts?: Record<string, RunArtifactDeclaration>;
   control?: string[];
+  control_inputs?: RecipesReferences.TemplateRecipeConfig["control_inputs"];
   notification_policy?: "normal" | "silent";
   retire_when?: "children_terminal";
   retry?: number | string;
@@ -188,6 +189,7 @@ export interface AsyncRunMeta {
   values: Record<string, unknown>;
   artifacts?: Record<string, RunArtifactDeclaration>;
   control?: string[];
+  control_inputs?: RecipesReferences.TemplateRecipeConfig["control_inputs"];
   control_endpoint?: AsyncRunControlEndpoint;
   delivery_owner_id?: string;
   model_policy?: CurrentPolicyProvenance;
@@ -352,6 +354,7 @@ function resolveStartParams(
   return {
     ...fileParams,
     ...params,
+    control_inputs: params.control === undefined ? fileParams.control_inputs : params.control_inputs,
     ...(singleton ? { singleton: true } : {}),
     run_id:
       singletonRun ||
@@ -767,7 +770,8 @@ function withFlatSingletonAdmission(resolved: AsyncRunStartParams, direct: Direc
             + "Control it from its owning session or stop it before starting a second service.");
         }
         if (!isDeepStrictEqual(active.singleton_values ?? {}, flatSingletonValues(resolved)) ||
-            !isDeepStrictEqual(active.control ?? [], resolved.control ?? [])) {
+            !isDeepStrictEqual(active.control ?? [], resolved.control ?? []) ||
+            !isDeepStrictEqual(active.control_inputs, resolved.control_inputs)) {
           throw new Error(`Active singleton Run ${String(active.run ?? run)} has incompatible Recipe identity, owner, startup values or Control contract. `
             + "Stop it before changing singleton configuration.");
         }
@@ -954,6 +958,7 @@ function startResolvedRun(resolvedParams: AsyncRunStartParams, params: AsyncRunS
       ...(activeProfile ? { profile: activeProfile } : {}),
       ...(artifacts ? { artifacts } : {}),
       ...(startParams.control ? { control: startParams.control } : {}),
+      ...(startParams.control_inputs ? { control_inputs: startParams.control_inputs } : {}),
       ...(startParams.control_endpoint
         ? { control_endpoint: startParams.control_endpoint }
         : {}),

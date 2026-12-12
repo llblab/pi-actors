@@ -36,6 +36,25 @@ export function normalizeRecipeControl(value) {
     }
     return actions;
 }
+export function resolveRecipeControl(value) {
+    if (!Array.isArray(value)) {
+        if (value === undefined)
+            return {};
+        throw new Error("recipe.control must be an array of action strings or declarations");
+    }
+    const inputs = {};
+    const names = value.map(item => {
+        if (!item || typeof item !== "object" || Array.isArray(item))
+            return item;
+        if (Object.keys(item).length !== 2 || !Object.hasOwn(item, "action") || !Object.hasOwn(item, "input") ||
+            typeof item.action !== "string" || (item.input !== "none" && item.input !== "required"))
+            throw new Error("recipe.control requires { action, input: none | required }");
+        inputs[item.action.trim()] = item.input;
+        return item.action;
+    });
+    const control = normalizeRecipeControl(names);
+    return { control, ...(Object.keys(inputs).length ? { control_inputs: inputs } : {}) };
+}
 export function assertRecipeHasNoMailbox(recipe) {
     if (Object.hasOwn(recipe, "mailbox")) {
         throw new Error("recipe.mailbox was removed; replace it with control: [\"action\"] for actor-local inputs and emit Trace events for outputs");

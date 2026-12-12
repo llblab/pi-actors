@@ -6,17 +6,16 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
-- **Release verification is paused:** Section 1 owns the remaining candidate checks. F1.7 and U1 require authorized loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
+- **3.1.0 — Declarative Inspector actions:** advance the [Inspector plan](#declarative-inspector-actions) in validated passes. Section 1 owns release verification. F1.8 tracks completion-scalar compatibility separately.
 - **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
 
-## 1. Release verification — on hold
+## 1. Release verification
 
 Preserve the following verification gates for the next authorized release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
 
 - [ ] **K.8 — Release verification.**
-  - [ ] Verify the Windows fixture corrections from PR #151 in all three native Windows jobs on the updated head: intentional session-directory moves (owners-a and installed replay), exact recorded artifact spelling and decoded steer references (owners-b). Keep all witnesses enabled.
   - [ ] Obtain clean CI on Linux, macOS and Windows for the exact candidate, including actual SDK reload, platform draft filename semantics, current-session inventory and exact-Run file locations. Any push requires explicit approval.
   - [ ] Verify the loaded host after an authorized reload (F1.7, U1), including two-session isolation, matching Pi's dim footer color for `▶` / `▷`, animation and clearing.
     - [ ] **Live Run root disappearance:** On the previous Pi lifetime, the configured `tmp/pi-actors` root was absent when launch and Inspect refused. An operator restart restored launch, Inspect, disposable-service Control, and accepted Telegram completion (`c8aae8dd-0874-48d6-839b-ff01d042b656`). If absence recurs, capture startup and filesystem evidence to distinguish failed initialization from later removal; do not recreate the root manually or remint a frame in the same lifetime.
@@ -45,9 +44,12 @@ Exit: Real loaded rendering is checked separately from source/headless/native pr
 - [ ] **U1.6 — Retest loaded read-only Control utility.** After separately authorized reload, verify recorded readiness/actions/queue diagnostics, status-first request rows and Enter→redacted YAML on terminal/phone. Check empty/partial history, the20-parsed-record suffix, narrow/low viewports, refresh selection and generation replacement without new Trace reads or actions. Preserve actual status/timestamps and existing Kill guards. Source/compiled/review acceptance is not already-loaded-host proof; no command submission, automatic replay or new protocol.
 - [ ] **U1.7 — Check the combined terminal indicator on a loaded host.** After separately authorized reload, verify the [Notify prefix and Run markers](docs/async-runs.md#status-and-terminal-reconciliation) together and separately, including warning/dim colors, narrow footer, cancellation, blink cadence and clearing. SDK tests with a simulated footer do not prove live rendering.
 
-### Future Inspector actions — not release work
+### Declarative Inspector actions
 
-- [ ] Consider buttons for actor-declared actions only after Recipes can declare which actions require input. Until then Status and request browsing do not submit actor-local Controls.
+- [ ] **I1 — Verify packed replay.** Run the installed Control contract suite with the I4 package checks. Verify input declarations from a registered tool and a file-backed Run agree. Keep the original generation’s captured contract independent of later Recipe edits.
+- [ ] **I2 — Share dispatch, not permissions.** Bind the original Inspector selection and live session to the same generation-checked Control path as the tool. Refuse stale selection, missing readiness, unknown actions and wrong input before effects. Preserve Kill separately. Never retry ambiguous delivery or equate queued with handled.
+- [ ] **I3 — Complete the terminal interaction.** Add discoverable actions from Status with explicit confirmation, input editing, cancellation, failure and recorded outcomes. Preserve request browsing, narrow layouts and keyboard focus. No product-specific action names in the UI.
+- [ ] **I4 — Prove portability and converge.** Replay Music Player and Resource Locker using disposable fixtures, test source and packed parity and review shared projection cost. Evaluate H3.3 without introducing aliases by default. Keep S1 and supervision gates separate. Prepare 3.1.0 notes, version and release checks.
 
 ## 3. Session-wide completion index — future
 

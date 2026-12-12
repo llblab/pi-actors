@@ -1508,6 +1508,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["tools-message", ".*", 16, process.platform === "linux" ? 0 : 2],
       ["tools-spawn", ".*", 2],
       ["tools-local", ".*", 6],
+      ["recipe-control", ".*", 6],
       ["registry", ".*", 59],
       ["registration-truth", "^Retained tool closures|^Read-only tail", 2],
       ["runtime", ".*", 17, windows || process.platform === "darwin" ? 1 : 0],

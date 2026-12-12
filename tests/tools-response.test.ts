@@ -154,6 +154,19 @@ test("Compact launch receipts preserve the registered-tool witness and hand off 
     }
   }
   assert.deepEqual(runNextActions(""), []);
+  for (const launch_kind of ["spawn", "tool"]) {
+    const base = { run: "service", status: "running", launch_kind, file_navigation: { state: "available" } };
+    for (const reused of [false, true]) {
+      const service = launchMetadata(compactAsyncRunStatus({ ...base, singleton: true, reused }));
+      assert.match(service.service, /No completion.*readiness.*actors_inspect/);
+      assert.equal(service.next, undefined);
+      assert.equal(service.launch, reused ? "existing Run reused" : undefined);
+    }
+    const quiet = launchMetadata(compactAsyncRunStatus({ ...base, notification_policy: "silent" }));
+    assert.match(quiet.delivery, /Do not wait/);
+    const ordinary = launchMetadata(compactAsyncRunStatus(base));
+    assert.deepEqual([ordinary.service, ordinary.delivery, ordinary.next], [undefined, undefined, undefined]);
+  }
 });
 
 test("Compact launch receipts carry complete literal observed file locations within their shared budget", () => {

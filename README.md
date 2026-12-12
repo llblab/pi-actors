@@ -94,6 +94,8 @@ With `run`, one summary: status, recipe, start and finish, exit code, the last e
 
 ### `actors_tool_register`
 
+Check available tools first. `actors_tool_register {}` lists registered names without modifying them. Check `registered_tools_coverage` for omissions; the list does not prove a tool is callable.
+
 Persist a maintained Recipe with `actors_tool_register name=<tool> from=<skill>/<recipe> defaults={...}`, or register a trusted command through the separate `template` mode. Definitions live under `~/.pi/agent/recipes`. Treat an exposed tool as callable in the current session only when the result reports `callable_now: true`; persistence, Recipe spawning, and registered-tool invocation are distinct states. `update=true` with `disabled=true` or `disabled=false` toggles a persisted definition without deleting it. A Recipe with an authored `description` shows that description as the tool's context snippet instead of the generic fallback.
 
 ## Recipe

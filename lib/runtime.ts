@@ -12,6 +12,7 @@ import { withFileMutationLock, writeJsonAtomic } from "./file-state.ts";
 import * as Identity from "./identity.ts";
 import type { RegisteredToolExec } from "./execution.ts";
 import * as Paths from "./paths.ts";
+import { registrationNextActions } from "./prompts.ts";
 import type { RecipeResolutionContext } from "./recipes-context.ts";
 import * as RecipesDiscovery from "./recipes-discovery.ts";
 import * as RecipesReferences from "./recipes-references.ts";
@@ -351,9 +352,7 @@ export function createAutoToolsRuntime(
         source: registeredToolSource(cfg),
         required_args: args.required,
         optional_args: args.optional,
-        next_actions: activation.callable_now
-          ? [`call tool ${name}`]
-          : [`actors_tool_register name=${name} update=true`],
+        next_actions: registrationNextActions(name, activation.callable_now),
       };
     },
     getToolNameBlocker,

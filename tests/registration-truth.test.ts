@@ -340,7 +340,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
       "transport_context",
     ]);
     assert.deepEqual(registration.details.next_actions, [
-      "call tool music_player",
+      "If execution was requested, call tool music_player.",
     ]);
     assert.equal("config" in registration.details, false);
     assert.equal("template" in registration.details, false);

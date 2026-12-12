@@ -293,6 +293,8 @@ export function compactAsyncRunStatus(value: unknown): string {
     if (kind !== "spawn") core.launch_kind = kind;
   }
   if (status.reused === true) core.launch = "existing Run reused";
+  if (status.singleton === true) core.service = "No completion. Check readiness with actors_inspect or the service status action.";
+  else if (status.notification_policy === "silent") core.delivery = "Silent Run. Do not wait for a completion.";
   const fields: Record<string, unknown> = { ...core, ...launchModelPolicy(status.model_policy ?? progress.model_policy) };
   for (const key of ["tool", "recipe", "retire_when"]) if (status[key]) fields[key] = String(status[key]);
   if (Number(status.pid) > 0) fields.pid = Number(status.pid);

@@ -148,20 +148,20 @@ export function createSpawnToolDefinition<
     name: "actors_spawn",
     label: "Spawn",
     description:
-      "Create one controllable Run from a Recipe file or inline command template.",
+      "Start one Run from a command Recipe or inline template. Finite Runs normally report back; do not poll. Singleton services need a readiness check.",
     parameters: Schema.objectSchema(
       {
         artifacts: Schema.looseObjectSchema(
           "Optional named artifact paths for the spawned Run.",
         ),
         as: Schema.stringSchema(
-          "Optional Run identity in exact run:<id> form.",
+          "Optional exact run:<id>. Omit for automatic naming; ordinary names are single-use per session.",
         ),
         recipe: Schema.stringSchema(
           "Recipe as <skill>/<recipe> or an explicit .json/.md path. Give this or template.",
         ),
         template: Schema.unionSchema([
-          Schema.stringSchema("Inline command template string"),
+          Schema.stringSchema("Executable and arguments, without a shell"),
           Schema.arraySchema(
             "Inline command-template sequence or parallel tree",
           ),

@@ -152,7 +152,7 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
     );
     assert.equal(registration.details.source, "music-player/playback");
     assert.equal(registration.details.callable_now, true);
-    assert.deepEqual(registration.details.next_actions?.[0], "call tool music_player");
+    assert.deepEqual(registration.details.next_actions?.[0], "If execution was requested, call tool music_player.");
     assert.deepEqual(
       JSON.parse(await readFile(join(fixture.recipeRoot, "music_player.json"), "utf8")),
       { defaults: { source: "~/Music/1MIX" }, template: "music-player/playback" },
@@ -170,6 +170,7 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
     assert.equal(invocation.details.launch_kind, "tool");
 
     assert.equal(runtime.getToolStatus("music_player")?.callable_now, true);
+    assert.deepEqual(runtime.getToolStatus("music_player")?.next_actions, registration.details.next_actions);
     assert.equal(await readFile(fixture.stalePath, "utf8"), staleBefore);
 
     // Journey D: inactive ownership stops at a focused public diagnostic.
@@ -281,6 +282,11 @@ test("Capability guidance separates execution mode, Recipe location and tool reg
   const actors = readFileSync("skills/actors/SKILL.md", "utf8");
   const persistent = readFileSync("skills/actors/references/persistent-tools.md", "utf8");
   assert.match(actors, /Sync\/async is an execution contract, not a usefulness or tool-exposure rule/);
+  assert.ok(actors.indexOf("## Choose the operation") < actors.indexOf("## Run workflow"));
+  assert.match(actors, /actors_tool_register \{\}.*registered_tools.*not callability/);
+  assert.match(actors, /Singleton service.*no completion.*readiness/);
+  assert.match(actors, /installation alone is not a request to invoke it/);
+  assert.match(actors, /run=tests-0.*target=run:tests-0/);
   assert.match(persistent, /Both sync and async Recipes can be tools/);
   assert.match(persistent, /async invocation returns a launch receipt and the eventual result arrives separately/);
   assert.match(persistent, /Synchronous tools execute inline; non-singleton async calls launch Run executions, while singleton attachment follows its existing compatibility contract/);

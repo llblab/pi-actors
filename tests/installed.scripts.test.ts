@@ -1023,12 +1023,15 @@ test("packed artifact first session preserves agent-native Skill and tool parity
            description: "Control local music from the maintained Music Player Recipe.",
            from: "music-player/playback",
          }, undefined, undefined, context);
+         const inventory = await register.execute("packed-list", {}, undefined, undefined, context);
          const musicPlayer = definitions.get("music_player");
          const wrapperPath = join(process.env.PI_CODING_AGENT_DIR, "recipes", "music_player.json");
          const authoredWrapper = JSON.parse(readFileSync(wrapperPath, "utf8"));
          console.log(JSON.stringify({
            commands,
            registration: registration.details,
+           inventory: inventory.content[0].text,
+           registerDescription: register.description,
            invocation: invocation.content[0].text,
            music: {
              authoredWrapper,
@@ -1100,6 +1103,11 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       },
     );
     assert.match(loaded.invocation, /packed-pong/);
+    assert.match(loaded.registerDescription, /List registered names with \{\}/);
+    const inventory = parseDocument(loaded.inventory).toJS();
+    assert.deepEqual(inventory.registered_tools, ["music_player", "packed_ping"]);
+    assert.equal(inventory.registered_tools_coverage.omitted, 0);
+    assert.equal(Object.hasOwn(inventory, "callable_now"), false);
     assert.deepEqual(
       {
         active_tool: loaded.music.registration.active_tool,
@@ -1130,7 +1138,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       "source", "loop", "volume", "player", "transport_context",
     ]);
     assert.deepEqual(loaded.music.registration.next_actions, [
-      "call tool music_player",
+      "If execution was requested, call tool music_player.",
     ]);
     assert.equal("config" in loaded.music.registration, false);
     assert.equal("template" in loaded.music.registration, false);

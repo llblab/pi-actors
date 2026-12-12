@@ -778,7 +778,7 @@ test("Template recipes derive recipe identity from filename", async () => {
 
 test("JSON and Markdown Recipes reject a declared top-level name", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-recipe-name-"));
-  const guidance = /Recipe\.name was removed in pi-actors 0\.46\..*Next: remove the name field.*actors_inspect target=recipes view=doctor/;
+  const guidance = /Recipe\.name was removed in pi-actors 0\.46\..*Next: remove the name field.*filename stem.*actors_spawn recipe=actors\/recipe-validate values=\{"target":"<file-path>"\}/;
   try {
     const json = join(root, "named.json");
     const markdown = join(root, "named.md");

@@ -89,7 +89,7 @@ export function createInspectToolDefinition() {
     return {
         name: "actors_inspect",
         label: "Inspect",
-        description: "See what one Run is doing, or list this session's Runs. Results arrive on their own; use this to diagnose or when asked.",
+        description: "Check one Run's state, actions and files, or list this session's Runs. Results arrive on their own for ordinary Runs. Use for service checks or diagnosis, not polling.",
         parameters: Schema.objectSchema({ run: Schema.stringSchema("Run name from a launch receipt. Omit to list this session's Runs.") }, []),
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
             const input = asRecord(params);

@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import { withFileMutationLock, writeJsonAtomic } from "./file-state.js";
 import * as Identity from "./identity.js";
 import * as Paths from "./paths.js";
+import { registrationNextActions } from "./prompts.js";
 import * as RecipesDiscovery from "./recipes-discovery.js";
 import * as RecipesReferences from "./recipes-references.js";
 import * as ToolsLocal from "./tools-local.js";
@@ -263,9 +264,7 @@ export function createAutoToolsRuntime(deps) {
                 source: registeredToolSource(cfg),
                 required_args: args.required,
                 optional_args: args.optional,
-                next_actions: activation.callable_now
-                    ? [`call tool ${name}`]
-                    : [`actors_tool_register name=${name} update=true`],
+                next_actions: registrationNextActions(name, activation.callable_now),
             };
         },
         getToolNameBlocker,

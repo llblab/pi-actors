@@ -439,7 +439,7 @@ test("Packaged actors skill is the decision-first operating protocol", () => {
   assert.ok(chooseAt > 0);
   assert.ok(distinctionsAt > chooseAt);
   assert.ok(persistentAt > distinctionsAt);
-  const capabilityMap = actorSkill.split("## Capability map")[1]?.split("## Delegation boundary")[0] ?? "";
+  const capabilityMap = actorSkill.split("## Capability map")[1]?.split("## Diagnosis and stop rules")[0] ?? "";
   for (const skillPath of packagedSkillPaths) {
     assert.ok(capabilityMap.includes(`\`${dirname(skillPath).split("/").at(-1)}\``));
   }

@@ -309,7 +309,7 @@ function readRecipeFile(
   if (!config) {
     throw new Error(`Template recipe must define template: ${path}`);
   }
-  if (config.notify) throw new Error("notify requires a registered tool; it cannot start a Run");
+  if (config.notify) throw new Error("notify requires a registered tool; it cannot start a Run. Use the installed self-prompt tool, or see Install Notify in the actors Skill.");
   if (config.disabled === true) {
     throw new Error(`Template recipe is disabled: ${path}`);
   }

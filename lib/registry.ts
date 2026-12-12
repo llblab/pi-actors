@@ -18,6 +18,7 @@ import {
 import * as Identity from "./identity.ts";
 import * as Limits from "./limits.ts";
 import * as Paths from "./paths.ts";
+import { registrationNextActions } from "./prompts.ts";
 import * as RecipesContext from "./recipes-context.ts";
 import * as RecipesDiscovery from "./recipes-discovery.ts";
 import * as RecipesReferences from "./recipes-references.ts";
@@ -150,10 +151,6 @@ function activationBoundary(
   if (!activation.host_registered) return "host_registration";
   if (!activation.active_tool) return "active_tool_set";
   return "callability_verification";
-}
-
-function registrationNextActions(tool: string, callableNow: boolean): string[] {
-  return callableNow ? [`call tool ${tool}`] : [`actors_tool_register name=${tool} update=true`];
 }
 
 const REGISTRY_METADATA_BUDGET = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
@@ -336,7 +333,7 @@ function draftReceiptText(result: "updated" | "registered", tool: string, callab
 function duplicateRegistrationText(value: string): string {
   const selected = registrySelected("value", value);
   const render = (): RegistryMetadata => ({ field: "name", ...selected.selected,
-    result: "Tool already registered.", instruction: "Use update=true to overwrite." });
+    result: "Tool already registered.", instruction: "Check the existing tool first. Use update=true only for intentional changes." });
   return growRegistryDocument(render, [selected]);
 }
 

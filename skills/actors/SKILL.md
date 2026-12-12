@@ -5,81 +5,39 @@ description: Use for pi-actors operation, diagnosis, or development involving Re
 
 # Actors
 
-Four tools:
-
-| Tool | Use |
-| --- | --- |
-| `actors_spawn` | Run a Recipe or an inline command template once |
-| `actors_tool_register` | Keep a capability as a tool you can call by name |
-| `actors_control_apply` | Send a declared action to a running Run, or `kill` it |
-| `actors_inspect` | Look at one Run, or list this session's Runs |
-
-Use these names for new calls. The old `register_tool`, `spawn`, `message`, and `inspect` names only dispatch saved calls.
-
-## The normal flow
-
-```text
-launch → the result arrives on its own → act on it
-```
-
-Do not poll. After a launch, finish what you can and wait: a completed Run reports back, at the next step boundary while Pi is busy or as a follow-up when idle. Open `actors_inspect` only when something failed, a Run raised attention, a Run seems overdue, or the user asks.
-
-```text
-actors_inspect run=<name>
-actors_inspect
-```
-
-The first returns one generation's summary: status, recent events, available actions and checked file paths, including the Recipe file or current editable draft when available. The second lists Runs with their state. For anything deeper, read the listed files with ordinary file tools.
-
-## Where Recipes live
-
-| Recipe | What it is |
-| --- | --- |
-| In a Skill, named `<skill>/<recipe>` | A part of that Skill, run by name |
-| A valid Recipe file directly in `~/.pi/agent/recipes/` | A persistent tool, named by its filename |
-| A file in its `drafts/` folder | A draft, not yet a tool |
-| Written on the fly | Passed straight to spawn as `template` |
-
-An inline spawn saves its template in `drafts/` and reports `draft_recipe`. An explicit `as=run:<name>` can replace `<name>.json` in `drafts/` on a new launch if that file records the same exact Run name. If a legacy file or another spelling occupies the path, keep it and choose a different name. Automatic Run names always take a free draft filename. This never updates an existing tool. To make a reviewed draft a tool, pass that path to `actors_tool_register name=<tool> draft=<draft-path>`. Registration writes a new file directly in `recipes/` and leaves the draft alone. There is no separate `tools/` directory or third class of saved Recipes. Check `callable_now` before calling the new tool.
-
 ## Choose the operation
 
+Keep short, single-step work inline. Start with the outcome, not the Recipe format.
+
+| I need to… | First step |
+| --- | --- |
+| Use an existing tool | Call it by name. If unsure, [check the registry](#persistent-capability-workflow). |
+| Run a command once | `actors_spawn recipe=<skill>/<recipe> values={...}` or `actors_spawn template="..."` |
+| Make a capability reusable | `actors_tool_register from=<skill>/<recipe> name=<tool>` |
+| Return to this session later | Use an active self-prompt tool or [install Notify](#install-notify) on request. |
+| Check a Run or find its actions | `actors_inspect run=<name>`; omit `run` for this session’s list. |
+| Control a running task | `actors_control_apply target=run:<name> action=<action>` |
+| Coordinate several independent actors or subagents | For delegation and profiles, also read the swarm Skill. |
+
+To select Recipes and inputs, read the owning capability Skill. Use the four tool names above for new calls. The old `register_tool`, `spawn`, `message` and `inspect` names only dispatch saved calls.
+
+## Run workflow
+
+For example, to check a project with an existing npm test script:
+
 ```text
-Install a one-shot self-prompt tool
-→ see “Install Notify” below; never spawn actors/notify
-
-Run a command Recipe once
-→ actors_spawn recipe=<skill>/<recipe>
-
-Run something new once
-→ actors_spawn template="..."
-
-Make a maintained capability a persistent tool
-→ actors_tool_register from=<skill>/<recipe>
-
-Keep the same capability with narrower defaults
-→ actors_tool_register from=<skill>/<recipe> defaults={...}
-
-Register a trusted command or compose named Recipe steps
-→ actors_tool_register template="..." or template=[...] imports={...}
-
-Promote a reviewed draft
-→ actors_tool_register draft=<draft-path>
-
-Write or compose a reusable capability
-→ see Recipes; for a controlled service, also see Services
-
-Coordinate several independent actors or subagents
-→ also read the swarm Skill
-
-Configure subagent profiles or enroll an external CLI harness
-→ read the swarm Skill
-
-Choose capability-specific behavior
-→ read the owning capability Skill
+actors_spawn template="npm test"
 ```
 
-Detail, only when the operation needs it: [persistent tools](./references/persistent-tools.md), [Recipes](./references/recipes.md), [services](./references/services.md), [Runs](./references/runs.md), [diagnostics](./references/diagnostics.md).
+Use a trusted executable and arguments, not shell syntax. Put placeholder inputs in `values`, not at the top level. Keep the returned `run` name. A launch is not a result. If the receipt says `launched: false`, [do not wait](#launches-from-inside-an-actor).
+
+- **Finite Run:** finish independent work, then wait. Do not poll. The coordinator normally receives the result at a step boundary or when idle. Check the outcome and required artifacts. For clipped text, continue in the first listed file at `[Read from line N]` only if needed.
+- **Silent Run:** no completion is expected. Use its recorded files or inspect when you need the outcome.
+- **Singleton service:** no completion arrives. Check the service’s readiness evidence with `actors_inspect` or the owning Skill’s status action. An existing Run may be reused. A PID alone does not prove readiness.
+- **Failure, attention, overdue result or user request:** inspect that Run. Use its status, events and checked file paths. A `steer` checkpoint asks for a decision, not a second launch.
+- **Control:** use an action the Run declares or `kill`. Queued or delivered does not mean handled. A kill attempt does not prove termination. Check the effect before considering a retry.
+
+For `run: tests-0` in a receipt, inspect with `run=tests-0` and address Control with `target=run:tests-0`. Ordinary names are session-local and single-use; omit `as` for an automatic name. Quitting, reloading or replacing the session stops its Runs. See [Runs](./references/runs.md) for lifecycle, files and retention.
 
 ## Core distinctions
 
@@ -95,21 +53,33 @@ Sync/async is an execution contract, not a usefulness or tool-exposure rule. A s
 
 ## Persistent capability workflow
 
-To make `music-player/playback` callable as `music_player` with a default source:
+Check the active tools first. If you need registry names, call `actors_tool_register {}` with no arguments. `registered_tools` lists names, not callability. Check `registered_tools_coverage` before inferring absence. A missing name does not rule out a disabled file or a host name collision.
 
-```text
-actors_tool_register
-  name=music_player
-  from=music-player/playback
-  defaults={"source":"~/Music/1MIX"}
-```
+Choose one source when installation is requested:
 
-Then:
+| Source | Registration |
+| --- | --- |
+| One maintained Recipe | Use `from` with optional caller `defaults`. Inherit the rest. |
+| Several steps | Use `template`, a description and [named imports](./references/recipes.md#named-import-composition). |
+| A new trusted command | Supply `name`, `description` and `template`. |
+| A reviewed draft | `actors_tool_register name=<tool> draft=<draft-path>` leaves the draft alone. |
 
-1. The receipt must say the tool is callable (`callable_now: true`). If not, stop at the reported boundary and fix the source; do not substitute a spawn.
-2. Call `music_player` itself. A spawn is not a tool call; a real call reports `launch_kind: "tool"`.
+Example: `actors_tool_register name=music_player from=music-player/playback defaults={"source":"~/Music/1MIX"}` installs a shortcut without starting playback.
 
-Name a tool after what owns the behavior (`audio_transcribe`, `repo_check`). Keep existing names. A name already used by another tool is refused, and `update=true` does not override it.
+Name new tools for their owner (`audio_transcribe`, `repo_check`). Keep existing names. Use `update=true` only for intentional changes, never to bypass a foreign name collision.
+
+Read the receipt. If `callable_now: true`, the tool is available; **installation alone is not a request to invoke it**. When execution is requested, call the tool itself. A Run it launches reports `launch_kind: "tool"`; inline tools return their own results. If activation failed or is unverified, [diagnose the boundary](./references/diagnostics.md#a-tool-is-not-callable) instead of spawning or overwriting.
+
+## Where Recipes live
+
+| Recipe | What it is |
+| --- | --- |
+| In a Skill, named `<skill>/<recipe>` | A part of that Skill, run by name |
+| A valid Recipe file directly in `~/.pi/agent/recipes/` | A persistent tool, named by its filename |
+| A file in its `drafts/` folder | A draft, not yet a tool |
+| Written on the fly | Passed straight to spawn as `template` |
+
+An inline spawn saves its template in `drafts/` and reports `draft_recipe`. Review the current file before promotion. See [persistent tools](./references/persistent-tools.md) for draft replacement, updates and disabling, [Recipes](./references/recipes.md) for authoring and [services](./references/services.md) for controlled workloads.
 
 ## Install Notify
 
@@ -133,23 +103,7 @@ Check `callable_now: true` before using `actors_notify`. If false, stop at the r
 
 Call the installed tool with literal `prompt` text for this coordinator. `followUp` waits for settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary.
 
-A new accepted request replaces the pending one. Input or shutdown cancels it. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
-
-## Run workflow
-
-1. Spawn with the exact Recipe name and the values you own. Only a coordinator session launches: see [launches from inside an Actor](#launches-from-inside-an-actor).
-2. Keep the returned Run name. Names are `<recipe>-<number>` unless `as` asks for an exact one, and an exact name works once per session.
-3. Wait for the result.
-4. Send `actors_control_apply target=run:<name> action=<action>` only for an action that Run declares. `action=kill` stops it. Queued or delivered does not mean handled.
-5. Prove completion from the result and the declared files, not from a launch receipt.
-
-Quitting, reloading or replacing the session stops this session's Runs. See [retention](./references/runs.md#retention) before relying on Run files long-term.
-
-The Pi starter inherits coordinator policy. For enrolled profiles use the `swarm` Skill; pinned bindings are internal, not extra tool arguments. `user/subagent` names the user Recipe, not a second tool invocation.
-
-A completion shows the Run's output; a failed Run shows its errors and `exit_code`. When the text is cut at `[Read from line N]`, continue in the first listed file, only if you need the rest.
-
-An urgent checkpoint (`attention: "steer"`) reaches you at the next safe step and asks for a decision; the Run's final result still arrives later.
+A new accepted request replaces the pending one. Observed input or shutdown cancels it. Hosts without a settled abort flag may miss a late cancellation. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
 
 ## Launches from inside an Actor
 
@@ -162,18 +116,14 @@ A Run passes on at most 8 different requests.
 
 ## Capability map
 
-Recipes stay with the Skill that owns their behavior. Load that Skill for selection and inputs.
+Use the owner’s Skill to choose inputs. Address each Recipe as `<skill>/<recipe>`.
 
-| Owner | Recipe families |
-| --- | --- |
-| `actors` | [`notify`](#install-notify) (registered tool only), `command-validate`, [`file-write`](./references/recipes.md#named-import-composition), `recipe-validate`, `jsonl-tail`, `run-summary`, `run-state-files`, `run-ops-snapshot`, [`resource-locker` and `resource-locker-snapshot`](./references/services.md#resource-locker) |
-| `swarm` | Lens and quorum reviews, research synthesis, architecture, development tasking, readiness, and supporting `subagent-*` components |
-| `project-work` | Repository health, docs maintenance, release readiness/summary, Run reports, and supporting deterministic snapshots |
-| `music-player` | The controlled `playback` singleton |
-
-## Delegation boundary
-
-You keep the user's authority and own the final result. Keep short single-step work inline when delegating adds nothing. For several participants, reasoning allocation, quorum, or integration, read `swarm`.
+- `actors`: [`notify`](#install-notify) (registered tool only), `command-validate`, `recipe-validate`, [`file-write`](./references/recipes.md#named-import-composition), `jsonl-tail`.
+- `actors` reports: `run-summary`, `run-state-files`, `run-ops-snapshot`. For one Run here, use `actors_inspect` first.
+- `actors` services: [`resource-locker` and `resource-locker-snapshot`](./references/services.md#resource-locker).
+- `swarm`: lens and quorum reviews, research synthesis, architecture, development tasking, readiness, `subagent-*` components and harness enrollment.
+- `project-work`: repository health, docs maintenance, release readiness/summary, Run reports and deterministic snapshots.
+- `music-player`: the controlled `playback` singleton.
 
 ## Diagnosis and stop rules
 
@@ -181,13 +131,10 @@ When an operation fails:
 
 1. Keep the intended Recipe or tool name.
 2. Read the error: it states the reason. For a Run, use `actors_inspect run=<name>`.
-3. Retry only after the cause is fixed.
+3. Check for prior effects. Retry only if safe and the cause is fixed.
 
 Stop if spawn and registration resolve the same Recipe differently. When tool exposure was requested, stop if registration persists but is not callable. Stop if success cannot be shown by a result or receipt.
 
 Never recover by copying maintained Recipe args, defaults, Control, artifacts, or helper commands. Never hard-code a `{skill_dir}` path. Never introduce `bash -lc`, `eval`, direct bundled-helper execution, or shell backgrounding to get around resolution. Never call `actors_spawn` and claim a tool call.
 
-## When to read another Skill
-
-- Read the owning capability Skill when choosing or operating that capability pack.
-- Read `swarm` for multi-actor or subagent methodology, or to enroll and update the `subagent` tool's profiles.
+You keep the user's authority and own the final result. For specific failures see [diagnostics](./references/diagnostics.md).

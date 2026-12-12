@@ -148,7 +148,7 @@ function findOwningSkillDir(recipeFile) {
 function assertRecipeHasNoDeclaredName(raw) {
     if (!Object.hasOwn(raw, "name"))
         return;
-    throw new Error("Recipe.name was removed in pi-actors 0.46. File-backed Recipe identity is derived from its file name. Next: remove the name field, keep the intended filename stem, then actors_inspect target=recipes view=doctor.");
+    throw new Error('Recipe.name was removed in pi-actors 0.46. The filename defines the Recipe identity. Next: remove the name field and keep the intended filename stem. To validate the file without running it, use actors_spawn recipe=actors/recipe-validate values={"target":"<file-path>"}.');
 }
 function assertRuntimeRecipeValuesNotDeclared(raw) {
     const args = Array.isArray(raw.args)

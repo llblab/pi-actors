@@ -119,9 +119,9 @@ export function createControlToolDefinition() {
     return {
         name: "actors_control_apply",
         label: "Control",
-        description: "Apply one Control action to a Run: kill, or an action the Run declares. This is not chat or peer messaging.",
+        description: "Apply one Control action to a Run: kill, or an action the Run declares. This is not chat. Queued or delivered does not prove handling; check uncertain effects before retrying.",
         parameters: Schema.objectSchema({
-            target: Schema.stringSchema("Run as run:<id>."),
+            target: Schema.stringSchema("Use run:<id> for a Run in this session. Find declared actions with actors_inspect."),
             action: Schema.stringSchema("Lowercase ASCII Control action, at most 64 characters."),
             input: Schema.unionSchema([
                 Schema.stringSchema("Optional Control input string; serialized JSON must fit 380 bytes."),

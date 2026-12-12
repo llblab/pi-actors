@@ -26,6 +26,9 @@ test("Register tool prompt copy names the actors_tool_register tool explicitly",
 
 test("Register tool parameter descriptions cover public input fields", () => {
   assert.match(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.name, /snake_case/);
+  assert.match(Prompts.REGISTER_TOOL_DESCRIPTION, /List registered names with \{\}.*not proof of callability/);
+  assert.match(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.description, /new command template.*from to inherit/);
+  assert.doesNotMatch(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.description, /Required unless deleting/);
   assert.match(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.from, /<skill>\/<recipe>/);
   assert.match(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.defaults, /caller-owned/);
   assert.match(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.template, /Trusted command/);

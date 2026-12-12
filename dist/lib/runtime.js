@@ -37,11 +37,11 @@ export function createAutoToolsRuntime(deps) {
         if (ctx.hasUI)
             ctx.ui.notify(message, type);
     }
-    function getToolNameBlocker(name) {
+    function getToolNameBlocker(name, hostTools) {
         const normalized = Identity.normalizeToolName(name);
         if ([...deps.reservedToolNames].some((reserved) => Identity.normalizeToolName(reserved) === normalized))
             return `Reserved tool name: ${name}`;
-        const foreign = deps.getAllTools?.().find((tool) => Identity.normalizeToolName(tool.name) === normalized &&
+        const foreign = (hostTools ?? deps.getAllTools?.())?.find((tool) => Identity.normalizeToolName(tool.name) === normalized &&
             !(tool.name === name && runtimeToolSources.has(name) &&
                 tool.sourceInfo?.path === runtimeToolSources.get(name)));
         return foreign ? `Host tool name collision: ${name} conflicts with ${foreign.name}` : undefined;
@@ -71,8 +71,8 @@ export function createAutoToolsRuntime(deps) {
         }
         return "template";
     }
-    function deactivateMissingRuntimeTools(activeNames) {
-        const stale = [...bindings.keys()].filter((name) => !activeNames.has(name));
+    function deactivateMissingRuntimeTools() {
+        const stale = [...bindings.keys()].filter((name) => !tools.has(name));
         if (stale.length === 0)
             return;
         const hostTools = deps.getAllTools?.();
@@ -84,8 +84,8 @@ export function createAutoToolsRuntime(deps) {
         const staleSet = new Set(staleOwned);
         deps.setActiveTools(deps.getActiveTools().filter((name) => !staleSet.has(name)));
     }
-    function activationFor(name) {
-        const hostRegistered = deps.getAllTools?.().some((tool) => tool.name === name) ?? false;
+    function activationFor(name, hostTools = deps.getAllTools?.()) {
+        const hostRegistered = hostTools?.some((tool) => tool.name === name) ?? false;
         const activeTool = deps.getActiveTools?.().includes(name) ?? false;
         return {
             active_tool: activeTool,
@@ -94,10 +94,11 @@ export function createAutoToolsRuntime(deps) {
             host_registered: hostRegistered,
         };
     }
-    function registerRuntimeTool(cfg, reuse = false) {
-        const blocker = getToolNameBlocker(cfg.name);
-        if (blocker)
-            throw new Error(blocker);
+    function ownedActivation(name) {
+        const hostTools = deps.getAllTools?.();
+        return getToolNameBlocker(name, hostTools) ? undefined : activationFor(name, hostTools);
+    }
+    function bindTool(cfg, reuse) {
         const fingerprint = getToolFingerprint(cfg);
         const name = cfg.name;
         // Only an uninterrupted discovery pass can reuse a declaration. Explicit
@@ -108,8 +109,8 @@ export function createAutoToolsRuntime(deps) {
                 const current = () => bindings.get(name) === binding && tools.has(name);
                 if (!current())
                     throw new Error("Stale Recipe tool binding.");
-                const activation = activationFor(name);
-                if ((deps.getAllTools && !activation.host_registered) || (deps.getActiveTools && !activation.active_tool) || getToolNameBlocker(name))
+                const activation = ownedActivation(name);
+                if (!activation || (deps.getAllTools && !activation.host_registered) || (deps.getActiveTools && !activation.active_tool))
                     throw new Error("Recipe tool is inactive or stale; check the current session's tools.");
                 // Compare, never substitute: the original schema and executor are inseparable.
                 // Reuse the invocation's Skill snapshot and the already-read wrapper, not ambient discovery.
@@ -130,7 +131,6 @@ export function createAutoToolsRuntime(deps) {
                 ...new Set([...deps.getActiveTools(), cfg.name]),
             ]);
         }
-        return activationFor(cfg.name);
     }
     function isStartupActionableRegistryWarning(warning) {
         if (warning.includes(" shadows "))
@@ -240,7 +240,7 @@ export function createAutoToolsRuntime(deps) {
                 warnings.push(`Recipe ${entry.id} could not be exposed as a tool: ${error instanceof Error ? error.message : String(error)}`);
             }
         }
-        deactivateMissingRuntimeTools(new Set(tools.keys()));
+        deactivateMissingRuntimeTools();
         for (const cfg of tools.values()) {
             const blocker = getToolNameBlocker(cfg.name);
             if (blocker) {
@@ -249,7 +249,7 @@ export function createAutoToolsRuntime(deps) {
                 bindings.delete(cfg.name);
                 continue;
             }
-            registerRuntimeTool(cfg, previous.has(cfg.name));
+            bindTool(cfg, previous.has(cfg.name));
         }
         status.active_tool_count = tools.size;
         status.last_scan_at = new Date().toISOString();
@@ -278,9 +278,9 @@ export function createAutoToolsRuntime(deps) {
         }),
         getToolStatus: (name) => {
             const cfg = tools.get(name);
-            if (!cfg || getToolNameBlocker(name))
+            const activation = cfg && ownedActivation(name);
+            if (!cfg || !activation)
                 return undefined;
-            const activation = activationFor(name);
             const args = RecipesDiscovery.summarizeRegisteredToolArgs(cfg);
             return {
                 ...activation,
@@ -301,7 +301,13 @@ export function createAutoToolsRuntime(deps) {
         getTools: () => tools,
         loadTools,
         notify,
-        registerRuntimeTool,
+        registerRuntimeTool(cfg) {
+            const blocker = getToolNameBlocker(cfg.name);
+            if (blocker)
+                throw new Error(blocker);
+            bindTool(cfg, false);
+            return activationFor(cfg.name);
+        },
         setWatchStatus: (watchStatus) => {
             status.watch_status = watchStatus;
         },

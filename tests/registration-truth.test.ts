@@ -168,10 +168,10 @@ test("Retained tool closures refuse stale bindings before command, launch or Not
   const component = join(source, "recipes", "check.json");
   const host = new Map<string, any>();
   const calls: string[] = [];
-  let active: string[] = [];
+  let active: string[] = [], snapshots = 0;
   const runtime = createAutoToolsRuntime({
     configPath: join(root, "config.json"), recipeRoot, reservedToolNames: new Set(),
-    getAllTools: () => [...host.values()], getActiveTools: () => active,
+    getAllTools: () => { snapshots++; return [...host.values()]; }, getActiveTools: () => active,
     setActiveTools: names => { active = names; },
     registerTool: definition => host.set(definition.name, { ...definition, sourceInfo: { path: "actors" } }),
     exec: async command => { calls.push(command); return { stdout: "ok", stderr: "", code: 0, killed: false }; },
@@ -187,9 +187,16 @@ test("Retained tool closures refuse stale bindings before command, launch or Not
   await writeFile(path, saved);
   load();
   const first = host.get("check");
+  snapshots = 0;
   load();
+  const scanReads = snapshots;
+  snapshots = 0;
   assert.equal(first, host.get("check"), "a stable scan must not re-register");
   await invoke(first);
+  const callReads = snapshots;
+  snapshots = 0;
+  assert.equal(runtime.getToolStatus("check")?.callable_now, true);
+  assert.deepEqual([scanReads, callReads, snapshots], [1, 1, 1], "one host inventory per stable scan, call and status");
   await writeFile(path, JSON.stringify({ template: "publisher/check", disabled: true }));
   await assert.rejects(invoke(first), /disabled|inactive|changed/i, "before the watcher scan");
   await writeFile(path, saved);

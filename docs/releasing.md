@@ -31,6 +31,8 @@ Compare like-for-like host versions. The fixture reports UTF-8 bytes and SHA-256
 
 Run the installed suite’s `^self-prompt: .* SDK` cases on both locked Pi 1.0.0 and an isolated checkout with matching Pi SDK/TUI ≥1.1.0 peers. The baseline must discard follow-ups without an abort flag; the newer host must wake once after threshold compaction. Both must suppress stale requests across retry and cancellation inside `agent_before_settle`. These scripted-provider tests do not observe private transport queues.
 
+Candidate recheck against the same `1e7ceee` archive (Pi 1.0.0, Node 24.21.0, Linux): the normalized default prompt stayed at 6,142 bytes with the same hash. Tool declarations grew by 38 bytes to 10,841 for the Notify settlement requirement. Inspect-only and no-Skills prompt and tool hashes stayed unchanged. Six alternating-order pairs gave median process times of 872.5 vs 863.5 ms (836–910 vs 830–934); no startup speedup inferred. The registry fixture separately counts host inventories for one unchanged tool: scan, invocation and status each read once, previously three, two and two times. An imported read-only query needs one Recipe and no runtime edits; see [specialization](tool-registry.md#specializing-a-read-only-query).
+
 Reference comparison: `1e7ceee` vs `36bcc6e`, archived builds with identical dependencies, Linux, Node 24.21.0, Pi SDK 1.0.0. All three profiles matched by normalized prompt and declaration hash across revisions and reload. The default profile measured 6,142 normalized prompt bytes and 10,803 tool bytes. Six interleaved pairs gave medians of 883 and 899.5 ms respectively (ranges 860–931 and 860–969 ms). This small sample does not establish a performance change.
 
 ## One-time npm Trusted Publisher setup

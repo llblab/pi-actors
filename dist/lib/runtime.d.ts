@@ -28,17 +28,18 @@ export interface RuntimeToolActivation {
     callable_now: boolean;
     host_registered: boolean;
 }
+type HostTools = Array<{
+    name: string;
+    sourceInfo?: {
+        path: string;
+    };
+}>;
 export interface ToolRegistryRuntimeDeps {
     configPath: string;
     exec: RegisteredToolExec;
     recipeRoot?: string;
     getActiveTools?: () => string[];
-    getAllTools?: () => Array<{
-        name: string;
-        sourceInfo?: {
-            path: string;
-        };
-    }>;
+    getAllTools?: () => HostTools;
     registerTool: (definition: ReturnType<typeof ToolsLocal.createRuntimeToolDefinition>) => void;
     reservedToolNames: Set<string>;
     setActiveTools?: (toolNames: string[]) => void;
@@ -82,3 +83,4 @@ export interface RecipeToolReloadWatcherDeps {
     watchPath?: typeof watch;
 }
 export declare function createRecipeToolReloadWatcher(runtime: Pick<ToolRegistryRuntime, "loadTools"> & Partial<Pick<ToolRegistryRuntime, "setWatchStatus">>, deps?: RecipeToolReloadWatcherDeps): RecipeToolReloadWatcher;
+export {};

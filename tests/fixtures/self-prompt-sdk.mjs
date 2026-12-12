@@ -120,9 +120,9 @@ try {
     if (failure) throw failure;
     assert.deepEqual([starts, settlements, step], [2, 2, 6]);
     assert.equal(session.getLastAssistantText(), "resumed answer");
-    assert.ok(statuses.includes("dim:[warning:∞1/1dim:]"), JSON.stringify(statuses));
-    assert.ok(statuses.some(s => s?.startsWith("dim:[dim:!")), JSON.stringify(statuses));
-    assert.ok(statuses.includes("dim:[dim:∞1/1dim:]"), JSON.stringify(statuses));
+    assert.ok(statuses.includes("dim:│warning:∞1/1dim:│"), JSON.stringify(statuses));
+    assert.ok(statuses.some(s => s?.startsWith("dim:│dim:!")), JSON.stringify(statuses));
+    assert.ok(statuses.includes("dim:│dim:∞1/1dim:│"), JSON.stringify(statuses));
     assert.equal(statuses.at(-1), undefined);
     assert.equal(observations[1].length, 1);
     assert.equal(observations[2].length, 1);
@@ -132,12 +132,12 @@ try {
   } else {
     await delay(3300);
     assert.deepEqual([starts, settlements, step], [1, 1, 5]);
-    assert.ok(!statuses.some(s => s?.startsWith("dim:[dim:!")));
+    assert.ok(!statuses.some(s => s?.startsWith("dim:│dim:!")));
   }
   assert.equal(abortFlags[0], supported ? false : undefined);
   const resumed = Number(supported);
   await session.prompt("Request a cancellable follow-up.");
-  if (supported) assert.ok(statuses.includes("dim:[warning:∞1/2dim:]"));
+  if (supported) assert.ok(statuses.includes("dim:│warning:∞1/2dim:│"));
   const interrupted = afterSettlement(3 + resumed);
   sendOperatorInput("Stop: do not continue");
   await interrupted;
@@ -146,7 +146,7 @@ try {
   assert.deepEqual([starts, settlements, step], [3 + resumed, 3 + resumed, 8 + resumed]);
   assert.equal(session.getLastAssistantText(), "operator wins");
   assert.equal(statuses.at(-1), undefined);
-  assert.ok(!statuses.includes("dim:[dim:∞1/2dim:]"));
+  assert.ok(!statuses.includes("dim:│dim:∞1/2dim:│"));
   assert.equal(observations.at(-1).length, 1 + resumed);
   assert.deepEqual(inventory(), initial);
   await session.prompt("Request a message before reload.");

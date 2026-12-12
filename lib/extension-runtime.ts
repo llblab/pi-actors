@@ -121,7 +121,6 @@ export function createActorExtensionRuntime(
     onVacantTurn: selfPrompt.onVacantTurn,
     pi,
   });
-  const actorToolDefinitions = new Map<string, Tools.ActorToolDefinition>();
   const withCurrentThinkingContext = <T extends Tools.ActorToolDefinition>(
     definition: T,
   ): T => {
@@ -178,16 +177,16 @@ export function createActorExtensionRuntime(
       },
     } as T;
   };
+  // Bind both lifetimes to the same host context. The registry tracks ownership;
+  // the extension must not keep another copy of a removed user tool.
+  const registerTools = (definitions: Tools.ActorToolDefinition[]) =>
+    Pi.registerToolDefinitions(pi, definitions.map(withCurrentThinkingContext));
   const runtime = Runtime.createAutoToolsRuntime({
     configPath: Paths.EXTENSION_RUNTIME_PATHS.configPath,
     exec: CommandTemplates.execCommandTemplate,
     getActiveTools: () => pi.getActiveTools(),
     getAllTools: () => pi.getAllTools(),
-    registerTool: (definition) => {
-      const wrapped = withCurrentThinkingContext(definition);
-      actorToolDefinitions.set(wrapped.name, wrapped);
-      pi.registerTool(wrapped);
-    },
+    registerTool: definition => registerTools([definition]),
     reservedToolNames: Tools.RESERVED_TOOL_NAMES,
     setActiveTools: (toolNames) => pi.setActiveTools(toolNames),
   });
@@ -341,7 +340,7 @@ export function createActorExtensionRuntime(
           setActiveTools: (toolNames) => pi.setActiveTools(toolNames),
         });
       const legacy = Tools.createLegacyActorToolDefinitions(definitions);
-      Pi.registerToolDefinitions(pi, [...definitions, ...legacy].map(withCurrentThinkingContext));
+      registerTools([...definitions, ...legacy]);
     },
   };
 }

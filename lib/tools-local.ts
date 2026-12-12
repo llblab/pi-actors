@@ -12,6 +12,7 @@ import type { RegisteredTool } from "./config.ts";
 import * as Execution from "./execution.ts";
 import * as Prompts from "./prompts.ts";
 import * as RecipesContext from "./recipes-context.ts";
+import { summarizeRegisteredToolArgs } from "./recipes-discovery.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import * as ToolsResponse from "./tools-response.ts";
@@ -161,34 +162,11 @@ export function createRuntimeToolDefinition(
   const isSingletonRecipe = cfg.recipe?.singleton === true;
   const recipeTemplate =
     cfg.recipe?.template ?? RecipesReferences.getRecipeTemplate(cfg.template);
-  const requiredTemplate = recipeTemplate ?? cfg.template!;
-  const requiredTemplateConfig: CommandTemplates.CommandTemplateConfig =
-    typeof requiredTemplate === "object" && !Array.isArray(requiredTemplate)
-      ? {
-          ...requiredTemplate,
-          args: cfg.args,
-          defaults: { ...(requiredTemplate.defaults ?? {}), ...cfg.defaults },
-        }
-      : {
-          args: cfg.args,
-          defaults: cfg.defaults,
-          template: requiredTemplate,
-        };
-  const recipeInlineDefaults = Schema.getExplicitToolArgDefaults(
-    cfg.recipe?.args,
-  );
-  const requiredArgs =
-    isRecipe && cfg.storedArgs !== undefined
-      ? new Set(
-          cfg.args.filter(
-            (arg) =>
-              !Object.hasOwn(cfg.defaults, arg) &&
-              !Object.hasOwn(recipeInlineDefaults, arg),
-          ),
-        )
-      : !cfg.recipe && RecipesReferences.isRecipeReference(cfg.template) && !recipeTemplate
-        ? new Set(cfg.args.filter((arg) => !Object.hasOwn(cfg.defaults, arg)))
-        : Schema.getRequiredToolArgNames(requiredTemplateConfig);
+  const requiredArgs = isRecipe && (cfg.storedArgs !== undefined || cfg.inferredOptionalArgs !== undefined)
+    ? new Set(summarizeRegisteredToolArgs(cfg).required)
+    : !cfg.recipe && isRecipe && !recipeTemplate
+      ? new Set(cfg.args.filter(arg => !Object.hasOwn(cfg.defaults, arg)))
+      : Schema.getRequiredToolArgNames(Schema.toolArgumentTemplate(recipeTemplate ?? cfg.template, cfg.args, cfg.defaults));
   for (const arg of cfg.args) {
     if (RecipesReferences.isRuntimeOwnedRecipeInput(arg)) continue;
     paramSchema[arg] = typedArgSchema(arg, cfg.argTypes?.[arg]);
@@ -210,7 +188,6 @@ export function createRuntimeToolDefinition(
       description += ` followUp: fixed ${delay} idle milliseconds.`;
       paramSchema.delivery.description = `followUp after settlement and ${delay} idle milliseconds, or steer at an active boundary.`;
     }
-    required.splice(0, required.length, "prompt");
   }
   if (isAsyncRecipe && !isSingletonRecipe)
     paramSchema.run_id = Schema.stringSchema(

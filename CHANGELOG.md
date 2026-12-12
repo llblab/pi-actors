@@ -4,6 +4,7 @@
 
 ## 2.4.0: One-Shot Self-Prompts
 
+- `Registration`: Receipts and tool status now match the host schema for inferred optional inputs. A placeholder fallback stays local to the step that declared it. Core and user tools share one host adapter without changing their activation rules.
 - `SDK compatibility`: Source and installed builds now check the tool declarations and prompt received by a scripted provider before and after reload, including restricted sessions and operation without Skills.
 - `Native Recipes`: Four protected package definitions supply the core tools before user discovery. Their public names, schemas and executors stay unchanged. `template.native` selects a standalone operation; the earlier Notify spelling still works. User definitions cannot remap core operations or embed native effects in command graphs.
 - `Agent experience`: Start with the task in the Actors Skill. Discover registered names with `actors_tool_register {}`, reuse active tools and choose one source for installation. Registration guidance separates activation problems from intentional changes. Compact launch receipts flag silent Runs and singleton services so callers know when not to wait for a completion.

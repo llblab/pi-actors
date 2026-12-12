@@ -68,7 +68,7 @@ Before the first Skill snapshot, the extension reads four [native definitions](t
 | `control.json` | `actors_control_apply` |
 | `inspect.json` | `actors_inspect` |
 
-The resolver checks the selector against the expected operation and projects the protected name and authored description. The corresponding typed factory still owns its schema, executor, host hints and runtime checks. Bootstrap constructs the whole set before publishing any tools. A missing or mismatched package definition fails construction: repair the package, not the user registry. These definitions are not copied into user storage, do not appear in the user tool list and cannot be captured by a same-named Skill. Pi still controls exposure.
+The resolver checks the selector against the expected operation and projects the protected name and authored description. Core and user tools share one session-bound host adapter, but protected schemas stay with their operation and are not inferred from command placeholders. The corresponding typed factory still owns its schema, executor, host hints and runtime checks. Bootstrap constructs the whole set before publishing any tools. A missing or mismatched package definition fails construction: repair the package, not the user registry. These definitions are not copied into user storage, do not appear in the user tool list and cannot be captured by a same-named Skill. Pi still controls exposure.
 
 ## Bundled Skill bootstrap
 
@@ -94,6 +94,8 @@ Separate the reusable interface from the operation it invokes. A default is just
 - **Subagent and Notify:** the former composes command Recipes; the latter delegates a coordinator-only effect. Both share installation, specialization and activation. Only command graphs support imports, Run execution and Control. A self-prompt must not become an unattended side effect of a command graph.
 
 ### Registration receipts
+
+When the Recipe omits `args`, registration and host exposure use the same inferred requirements. In `echo {file} {lang=ru}`, only `file` is required. If a second step also reads `{lang}` without a fallback, `lang` is required. The registry does not promote a step-local fallback to a global default or rewrite the saved Recipe.
 
 Ordinary tool registration resolves the effective delegated contract before persistence, then reports logical `source`, effective `required_args` / `optional_args`, and distinct `persisted`, `registry_active`, `host_registered`, `active_tool`, and `callable_now` states. A callable result identifies the tool to use if execution was requested. An uncallable result names its `activation_boundary` and does not suggest spawn as a substitute. Treat the tool as callable in the current session only when `callable_now` is true; persistence alone is not activation proof. Ordinary tool-registration results omit raw persisted paths and executable template/config payloads; retained receipts deliberately return the reusable file path, never an executable body.
 

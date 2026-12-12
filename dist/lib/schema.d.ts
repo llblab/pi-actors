@@ -55,6 +55,8 @@ export declare function assertCompatibleToolArgTypes(...sources: Array<Record<st
 export declare function getTemplateArgTypes(config: CommandTemplates.CommandTemplateConfig): Record<string, ToolArgType>;
 export declare function getExplicitToolArgNames(args: string[] | undefined): string[];
 export declare function getExplicitToolArgDefaults(args: string[] | string | undefined): Record<string, string>;
+/** Overlay caller declarations without losing a command node's own defaults. */
+export declare function toolArgumentTemplate(template: CommandTemplates.CommandTemplateValue | undefined, args: string[] | undefined, defaults?: Record<string, unknown>): CommandTemplates.CommandTemplateObjectConfig;
 export declare function getToolArgNames(config: CommandTemplates.CommandTemplateConfig): string[];
 export declare function getRequiredToolArgNames(config: CommandTemplates.CommandTemplateConfig): Set<string>;
 export declare function normalizeRuntimeValues(values: Record<string, unknown>, argTypes: Record<string, ToolArgType> | undefined): Record<string, unknown>;

@@ -1034,7 +1034,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
          const registration = await register.execute("packed-register", {
            name: "packed_ping",
            description: "Return a packed integration marker.",
-           template: "printf packed-pong",
+           template: "printf {marker=packed-pong}",
          }, undefined, undefined, context);
          const packedPing = definitions.get("packed_ping");
          const invocation = await packedPing.execute(
@@ -1130,6 +1130,10 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       },
     );
     assert.match(loaded.invocation, /packed-pong/);
+    const ping = loaded.tools.find((tool: any) => tool.name === "packed_ping");
+    assert.deepEqual(ping.required, []);
+    assert.deepEqual(loaded.registration.required_args, ping.required);
+    assert.deepEqual(loaded.registration.optional_args, ["marker"]);
     assert.match(loaded.registerDescription, /List registered names with \{\}/);
     const inventory = parseDocument(loaded.inventory).toJS();
     assert.deepEqual(inventory.registered_tools, ["actors_notify", "music_player", "packed_ping"]);
@@ -1209,7 +1213,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       ["action", "input", "target", "verbose"],
       ["run"],
       ["delay", "delivery", "prompt"],
-      [],
+      ["marker"],
       ["loop", "player", "source", "transport_context", "volume"],
     ]);
     const expectedDescriptions: Record<string, string> = {

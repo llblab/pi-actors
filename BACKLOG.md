@@ -207,7 +207,6 @@ Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship usef
 
 Exit: the protected core and user tools reuse every compatible contract and projection step without coupling recovery to a healthy user registry.
 
-- [ ] **H2.2 — Review the remaining split.** Core definitions now supply protected names and descriptions to typed factories; user tools still have a distinct projection path. Audit schema generation and host binding for real duplication. Prove an improvement with preserved validation, activation, saved-call dispatch and result shapes or keep the two lifetimes separate. No extra registry or new authority.
 - [ ] **H2.3 — Exercise recovery across host lifetimes.** Replay invalid user state, missing or replaced package resources, inactive and shadowed Skills, reload and restricted tool lists on supported source and installed SDKs. Verify no partial or duplicate core registration, no stale callable wrapper, and no authority gained by alternate names. Include registry rollback, nested forwarding, generation-fenced Control and self-prompt cancellation.
 
 ### H3 — Earn composition through applications

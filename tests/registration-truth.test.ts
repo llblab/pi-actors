@@ -158,6 +158,52 @@ test("Retained host declarations allow Recipe restoration after discovery loss b
   }
 });
 
+test("Registration, status and host schema agree on free inputs with inferred, explicit and mixed defaults", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-inputs-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = join(root, "config.json"), recipeRoot = join(root, "recipes");
+  const ctx = { cwd: root, hasUI: false, ui: { notify() {} },
+    recipeResolutionContext: createRecipeResolutionContext("free-args", root, createActiveSkillRecipeContext([])) };
+  let active: string[] = [];
+  const host = new Map<string, any>();
+  const calls: string[][] = [];
+  const ports = { configPath, recipeRoot, reservedToolNames: new Set<string>(),
+    getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; } };
+  const runtime = createAutoToolsRuntime({
+    ...ports, getAllTools: () => [...host.values()],
+    registerTool: definition => host.set(definition.name, definition),
+    exec: async (_command, args) => {
+      calls.push(args);
+      return { stdout: "ok", stderr: "", code: 0, killed: false };
+    },
+  });
+  const deps = { ...ports, getTools: runtime.getTools, registerRuntimeTool: runtime.registerRuntimeTool,
+    getToolNameBlocker: runtime.getToolNameBlocker, notify: runtime.notify };
+  for (const [name, source, required, optional] of [
+    ["inline", { template: "echo {file} {lang=ru}" }, ["file"], ["lang"]],
+    ["explicit", { template: "echo {file} {lang}", args: "file,lang=ru" }, ["file"], ["lang"]],
+    ["mixed", { template: ["echo {lang=ru}", "echo {lang} {file}"] }, ["lang", "file"], []],
+    ["detached", { async: true, template: "echo {file} {lang=ru}" }, ["file"], ["lang", "run_id", "transport_context"]],
+  ] as const) {
+    const registered = await executeRegisterTool({ name, description: "Input projection", ...source }, ctx, deps);
+    assert.equal(registered.details.callable_now, true);
+    for (const receipt of [registered.details, runtime.getToolStatus(name)]) {
+      assert.deepEqual(receipt?.required_args, required, name);
+      assert.deepEqual(receipt?.optional_args, optional, name);
+    }
+    const schema = host.get(name).parameters;
+    assert.deepEqual(schema.required, required, name);
+    assert.deepEqual(Object.keys(schema.properties).filter(key => !schema.required.includes(key)), optional, name);
+  }
+  runtime.loadTools(ctx, ctx.recipeResolutionContext);
+  assert.deepEqual(runtime.getToolStatus("inline")?.optional_args, ["lang"]);
+  await host.get("inline").execute("no-lang", { file: "doc" }, undefined, undefined, ctx);
+  await host.get("inline").execute("override", { file: "doc", lang: "fr" }, undefined, undefined, ctx);
+  assert.deepEqual(calls, [["doc", "ru"], ["doc", "fr"]]);
+  assert.deepEqual(JSON.parse(await readFile(join(recipeRoot, "inline.json"), "utf8")),
+    { description: "Input projection", template: "echo {file} {lang=ru}" });
+});
+
 test("Published role and project wrappers expose no internal bindings or placeholder types", async t => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-role-schema-"));
   t.after(() => rm(root, { recursive: true, force: true }));

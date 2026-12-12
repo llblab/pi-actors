@@ -124,6 +124,20 @@ These parameters are not Recipe-authored args. Singleton tools do not expose `ru
 
 Use `actors_tool_register name=<tool> from=<skill>/<recipe> defaults={...}` for one maintained capability under a persistent name or narrower defaults. Pi supplies one authoritative active-session Skill snapshot across global, project, package, settings, CLI, and extension-contributed locations. Registration resolves the source from that snapshot, stores only the logical direct-delegation reference plus caller specialization, and activates the tool from the already-resolved effective contract without ambient re-resolution. It does not copy async, args/types, Control, artifacts, helpers, or runtime-owned `{recipe_dir}`/`{skill_dir}`; symlinks and absolute helper paths are not substitutes. Named imports remain for multi-node Recipe composition, not one-source specialization. Skill Recipes remain components and are never exposed merely because their Skill is active. Install only specific capabilities.
 
+### Specializing a read-only query
+
+For `actors/jsonl-tail`, setting `file` through wrapper `defaults` or Recipe `values` makes it optional, not private. A caller can still choose another file. To expose only a line count on a registered command tool, keep the file inside the imported step:
+
+```json
+{
+  "args": ["lines:int"],
+  "imports": { "log": { "from": "actors/jsonl-tail", "values": { "file": "events.jsonl" } } },
+  "template": [{ "name": "log" }]
+}
+```
+
+The tool requires `lines` and rejects a caller-supplied `file` before dispatch, including on direct handler calls. The path is relative to the execution directory. This narrows one tool's inputs, not access to other tools, direct Recipe execution or the filesystem. It introduces no immutable-value syntax and grants no Control rights.
+
 ## Safety
 
 - Built-in/core names cannot be shadowed.

@@ -205,8 +205,7 @@ Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship usef
 
 ### H3 — Earn composition through applications
 
-- [ ] **H3.2 — Specialization inquiry.** Compare existing `args`, `defaults`, `values` and import binding on a real recurring read-only query. Prove public free inputs equal accepted inputs including direct calls. Do not change global precedence. Reject or defer fixed binding if it cannot be enforced without a new contract.
-- [ ] **H3.3 — Control specialization gate.** Only after H3.2 and a concrete service need, review a fixed action against target substitution, generation replacement, host exclusion and partial effects. No action alias, new graph effect or authority expansion without explicit adoption and negative SDK evidence.
+- [ ] **H3.3 — Control specialization gate.** Only after a concrete service need, review a fixed action against target substitution, generation replacement, host exclusion and partial effects. No action alias, new graph effect or authority expansion without explicit adoption and negative SDK evidence.
 - [ ] **H3.4 — Installation policy.** Compare the existing starter list with ordinary distribution-owned wrapper files only if an independent consumer needs them. Preserve user ownership, filtered Skills and one registry. Reject a second discovery/fallback mechanism.
 
 ### H4 — Convergence and version decision

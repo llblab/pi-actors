@@ -200,6 +200,14 @@ export function createRuntimeToolDefinition(cfg, exec, assertCurrent) {
                     const details = ctx.requestSelfPrompt({ prompt: input.prompt, delivery, delay: ms });
                     return { content: [{ type: "text", text: ToolsResponse.compactYamlDocument(details) }], details };
                 }
+                // A direct handler call need not pass through Pi's JSON Schema validator.
+                // Never let extra caller keys enter an imported step's private bindings.
+                if (!params || typeof params !== "object" || Array.isArray(params) ||
+                    Object.keys(params).some(key => !Object.hasOwn(paramSchema, key)))
+                    throw new Error("Unexpected tool input; use only the declared arguments.");
+                const missing = cfg.sourcePath && required.find(key => !Object.hasOwn(params, key));
+                if (missing)
+                    throw new Error("Missing tool argument value: " + missing);
                 if (isAsyncRecipe) {
                     const input = params;
                     const { run_id, transport_context, ...values } = input;

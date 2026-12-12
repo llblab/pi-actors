@@ -495,15 +495,16 @@ export function summarizeRegisteredToolArgs(tool: RegisteredTool): {
     (arg) => !RecipesReferences.isRuntimeOwnedRecipeInput(arg),
   );
   const inlineDefaults = Schema.getExplicitToolArgDefaults(tool.recipe?.args);
+  const recipe = tool.recipe;
   const required = publicArgs.filter(
     (arg) =>
       !Object.hasOwn(tool.defaults, arg) &&
+      !Object.hasOwn(recipe?.values ?? {}, arg) &&
       !Object.hasOwn(inlineDefaults, arg) &&
       !tool.inferredOptionalArgs?.has(arg),
   );
   const requiredSet = new Set(required);
   const optional = publicArgs.filter((arg) => !requiredSet.has(arg));
-  const recipe = tool.recipe;
   if (recipe?.native?.operation === "notify") return { required: ["prompt"], optional: publicArgs.filter(arg => arg !== "prompt") };
   if (recipe?.async === true) {
     if (recipe.singleton !== true) optional.push("run_id");

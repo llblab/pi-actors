@@ -181,7 +181,7 @@ test("Retained tool closures refuse stale bindings before command, launch or Not
   const ctx = { cwd: root, hasUI: false, ui: { notify() {} }, recipeResolutionContext: context(),
     requestSelfPrompt() { calls.push("notify"); }, launchRun() { calls.push("launch"); } };
   const load = () => runtime.loadTools(ctx, ctx.recipeResolutionContext);
-  const invoke = (tool: any) => tool.execute("retained", { prompt: "probe" }, undefined, undefined, ctx);
+  const invoke = (tool: any) => tool.execute("retained", Object.hasOwn(tool.parameters.properties, "prompt") ? { prompt: "probe" } : {}, undefined, undefined, ctx);
   const saved = JSON.stringify({ template: "publisher/check" });
   await writeFile(component, JSON.stringify({ template: "first" }));
   await writeFile(path, saved);
@@ -281,6 +281,55 @@ test("Registration, status and host schema agree on free inputs with inferred, e
   assert.deepEqual(calls, [["doc", "ru"], ["doc", "fr"]]);
   assert.deepEqual(JSON.parse(await readFile(join(recipeRoot, "inline.json"), "utf8")),
     { description: "Input projection", template: "echo {file} {lang=ru}" });
+});
+
+test("Read-only tail bindings distinguish caller fallbacks from private import inputs", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-tail-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skills = createActiveSkillRecipeContext([{ name: "actors", baseDir: join(process.cwd(), "skills/actors") }]);
+  const ctx = { cwd: root, recipeResolutionContext: createRecipeResolutionContext("tail", root, skills) };
+  const query = "actors/jsonl-tail", file = "events.jsonl";
+  for (const [name, recipe, free] of [
+    ["fallback", { template: query, defaults: { file } }, true],
+    ["value", { template: query, values: { file } }, true],
+    ["imported", { args: ["lines:int"], imports: { log: { from: query, values: { file } } },
+      template: [{ name: "log" }] }, false],
+  ] as const) {
+    const path = join(root, name + ".json");
+    await writeFile(path, JSON.stringify(recipe));
+    const { tool, diagnostics } = admitUserRecipe(path, ctx.recipeResolutionContext);
+    assert.ok(tool, diagnostics.join("; "));
+    const calls: string[][] = [];
+    const definition = createRuntimeToolDefinition(tool, async (command, args) => {
+      calls.push([command, ...args]);
+      return { stdout: "ok", stderr: "", code: 0, killed: false };
+    });
+    const invoke = (input: object) => definition.execute(name, input, undefined, undefined, ctx);
+    assert.deepEqual(Object.keys(definition.parameters.properties), free ? ["file", "lines"] : ["lines"]);
+    assert.deepEqual(definition.parameters.required, free ? [] : ["lines"]);
+    assert.equal(definition.parameters.additionalProperties, false);
+    await invoke({ lines: 3 });
+    assert.deepEqual(calls, [["tail", "-n", "3", file]]);
+    const override = { lines: 3, file: "other.jsonl" };
+    if (free) {
+      await invoke(override);
+      assert.deepEqual(calls[1], ["tail", "-n", "3", override.file]);
+    } else {
+      await assert.rejects(invoke(override), /Unexpected tool input/);
+      await assert.rejects(invoke({}), /Missing/);
+    }
+    await assert.rejects(invoke({ lines: 3, extra: "unused" }), /Unexpected tool input/);
+    assert.equal(calls.length, free ? 2 : 1);
+    if (!free) {
+      let launches = 0;
+      const detached = createRuntimeToolDefinition({ ...tool, recipe: { ...tool.recipe!, async: true } },
+        async () => { throw new Error("unexpected inline execution"); });
+      assert.deepEqual(Object.keys(detached.parameters.properties), ["lines", "run_id", "transport_context"]);
+      await assert.rejects(detached.execute(name, override, undefined, undefined, { ...ctx,
+        launchRun() { launches++; throw new Error("unexpected launch"); } }), /Unexpected tool input/);
+      assert.equal(launches, 0);
+    }
+  }
 });
 
 test("Published role and project wrappers expose no internal bindings or placeholder types", async t => {

@@ -6,8 +6,8 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
-- **Self-hosting first:** [section 8](#8-self-hosting-and-portable-agent-applications) is the active development plan. Release is paused. F1.7 and U1 supply loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
-- **Delivery acceptance:** [N1 — `notify` and context inversion](#7-context-inversion-via-notify) still needs host and transport evidence before relying on late cancellation or private-queue priority.
+- **Release verification is paused:** Section 1 owns the remaining candidate checks. F1.7 and U1 require authorized loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
+- **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
 
@@ -207,11 +207,6 @@ Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship usef
 
 - [ ] **H3.3 — Control specialization gate.** Only after a concrete service need, review a fixed action against target substitution, generation replacement, host exclusion and partial effects. No action alias, new graph effect or authority expansion without explicit adoption and negative SDK evidence.
 - [ ] **H3.4 — Installation policy.** Compare the existing starter list with ordinary distribution-owned wrapper files only if an independent consumer needs them. Preserve user ownership, filtered Skills and one registry. Reject a second discovery/fallback mechanism.
-
-### H4 — Convergence and version decision
-
-- [ ] **H4.1 — Remove superseded paths.** Compare [the SDK surface baseline](docs/releasing.md#first-request-and-reload) before and after; retain rollback and legacy witnesses. Measure context, startup work and the implementation cost of a new specialization. Check graph ownership, package inclusion, `npm run validate` and dependency audit.
-- [ ] **H4.2 — Decide the release line.** Evaluate **3.0.0** against the public compatibility diff, including host and Recipe behavior. Document migration and rollback for any break; retain a compatible minor option otherwise. Do not bump solely for an internal refactor. Section 1 owns release checks and separate approval.
 
 ## Evidence and scope notes
 

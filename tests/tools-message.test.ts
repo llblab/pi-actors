@@ -622,6 +622,26 @@ test("Isolated flat actor-local Control sends one generation-fenced request to t
     try { return { stateDir, status: getRunStatus(stateDir) }; } catch { return undefined; }
   } };
   const tool = createControlToolDefinition<any>();
+  const meta = { run: "slot-a", state_dir: mine, ownerId: owner, run_instance_id: "slot-a-generation",
+    pid, process_identity: identity, control: ["pause", "seek"], control_inputs: { pause: "none", seek: "required" } };
+  writeJsonAtomic(join(mine, "run.json"), meta);
+  for (const [action, input, reason] of [["pause", 0, /takes no input/], ["seek", undefined, /requires input/],
+    ["seek", null, /requires input/]] as const) {
+    await assert.rejects(tool.execute("invalid", { target: "run:slot-a", action, input }, undefined, undefined, ctx), reason);
+  }
+  const { sendRunControl } = await import("../lib/async-runs.ts");
+  const request = { action: "pause", run_instance_id: meta.run_instance_id };
+  const declared = { run: meta.run, inputMode: "none" as const, selectionCurrent: () => true };
+  await assert.rejects(sendRunControl(mine, request, { ownerId: owner, declared }), /readiness unavailable/);
+  await assert.rejects(sendRunControl(mine, request, { ownerId: owner, declared: { ...declared, inputMode: "required" } }), /declaration changed/);
+  await assert.rejects(sendRunControl(mine, { ...request, input: false }, { ownerId: owner, declared }), /takes no input/);
+  const { openedRunControlEndpointRecord } = await import("../lib/runs-control-delivery.ts");
+  writeJsonAtomic(join(mine, "endpoint.json"), openedRunControlEndpointRecord(
+    { type: "named-pipe", path: "CONTROLLED_PRIVATE_ENDPOINT" }, meta.run_instance_id));
+  await assert.rejects(sendRunControl(mine, request, { ownerId: owner,
+    declared: { ...declared, selectionCurrent: () => false } }), /selection or readiness/);
+  assert.equal(connections, 0);
+  assert.deepEqual(readControlRecords(mine), []);
   const entered = new Promise<void>(resolve => {
     socket = Object.assign(new EventEmitter(), { end(payload: string) { wire = JSON.parse(payload); resolve(); }, destroy() {} });
   });

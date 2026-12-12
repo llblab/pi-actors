@@ -6,6 +6,7 @@
 import { projectRunControl } from "./control-projection.ts";
 import { type ExecutionFileMeasurement, type ExecutionRunnerStream, type ExecutionTextReading } from "./execution-files.ts";
 import { type RecordedAgentTurnReading } from "./execution-sessions.ts";
+import { type ControlInputMode, type ControlInputs } from "./recipe-control.ts";
 import { type RunRecipeView } from "./recipe-projection.ts";
 import { computeRunControlCapacity } from "./run-evidence-policy.ts";
 import type { DirectRunStopTarget } from "./runs-control.ts";
@@ -45,7 +46,27 @@ type InspectorServiceReadiness = Readonly<{
 }> | Readonly<{
     state: "not_applicable" | "unconfirmed" | "unavailable";
 }>;
+export type InspectorActionResult = "rejected" | "delivered" | "unconfirmed";
+export type InspectorActionTicket = Readonly<{
+    action: string;
+    inputMode: ControlInputMode;
+    confirm(input?: unknown): Promise<InspectorActionResult>;
+}>;
+export type InspectorControlPort = (stateDir: string, request: {
+    action: string;
+    input?: unknown;
+    run_instance_id: string;
+}, options: {
+    ownerId: string;
+    declared: {
+        run: string;
+        inputMode: ControlInputMode;
+        selectionCurrent(): boolean;
+    };
+}) => Promise<Record<string, unknown>>;
 type DirectActorInspectorControl = Readonly<{
+    interactive?: Readonly<ControlInputs>;
+    prepareAction?(action: string): InspectorActionTicket | undefined;
     actions: readonly string[];
     readiness: InspectorServiceReadiness;
     endpoint: Readonly<{
@@ -196,7 +217,7 @@ export type NamedDirectRunTrace = Readonly<{
     items: readonly Readonly<TraceItem>[];
     omitted_private_rows: number;
 })>;
-export type NamedDirectRunControl = Readonly<Omit<DirectActorInspectorControl, "requests" | "stalePending" | "readiness"> & {
+export type NamedDirectRunControl = Readonly<Omit<DirectActorInspectorControl, "interactive" | "prepareAction" | "requests" | "stalePending" | "readiness"> & {
     scope: "recorded_control";
     capacity_basis: "parsed_journal";
     requests: readonly Readonly<ReturnType<typeof projectRunControl>>[];
@@ -223,7 +244,7 @@ export type DirectRunSummary = Readonly<{
 /** The one-Run tool's observations all start from the same exact slot; no fallback or selection by display name. */
 export declare function readNamedDirectRunSummary(root: string, ownerId: string, run: string, current: () => boolean): DirectRunSummary | undefined;
 /** Kernel-only selection scoped to the original list and caller lifetime; no legacy path or default stop port. */
-export declare function observeDirectActorInspectorList(root: string, ownerId: string, sessionIsCurrent: () => boolean, stop?: DirectActorInspectorKillPort): DirectActorInspectorList;
+export declare function observeDirectActorInspectorList(root: string, ownerId: string, sessionIsCurrent: () => boolean, stop?: DirectActorInspectorKillPort, send?: InspectorControlPort): DirectActorInspectorList;
 export interface ActorInspectorKillResult {
     ok: boolean;
     message: string;

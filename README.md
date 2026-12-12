@@ -235,7 +235,7 @@ Open the owner-filtered TUI:
 /actor-inspector
 ```
 
-It presents actor instances through Recipe, Trace, and Status tabs, with source filtering, detail navigation, refresh, and generation-fenced Run Kill.
+Browse Recipe, Trace, and Status for the selected Run. On [Status](docs/actor-inspector.md#status), press `a` when Actions is available to review a service command and its input. Press `y` to send once or Esc to cancel. Enter on Status opens request history: delivery alone does not confirm handling. Run Kill remains a separate, generation-checked action.
 
 ## Skill Recipes
 

@@ -4,8 +4,9 @@
  * Owns manual kernel navigation; evidence parsing and lifecycle mutation stay in ports.
  */
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { matchesKey, Markdown, sliceByColumn, truncateToWidth, visibleWidth, } from "@earendil-works/pi-tui";
+import { matchesKey, Input, Markdown, sliceByColumn, truncateToWidth, visibleWidth, } from "@earendil-works/pi-tui";
 import * as ActorInspector from "./inspector.js";
+import { normalizeControlInput } from "./control.js";
 import { formatSelectedYamlMetadata } from "./tools-response.js";
 import * as TraceProjection from "./trace-projection.js";
 const malformedSelectedText = Object.freeze({ value_state: "unavailable", reason: "malformed_selected_text" });
@@ -38,6 +39,8 @@ export class ActorInspectorOverlay {
     feedbackPageRows = 1;
     inspectorFrame;
     focus = "runs";
+    actionDialog;
+    shownActions;
     killConfirmation;
     killDialogChoice = "cancel";
     killDialogScroll = 0;
@@ -69,6 +72,7 @@ export class ActorInspectorOverlay {
         this.refreshTimer.unref?.();
     }
     dispose() {
+        this.actionDialog = undefined;
         clearInterval(this.refreshTimer);
     }
     invalidate() {
@@ -81,6 +85,16 @@ export class ActorInspectorOverlay {
     handleInput(data) {
         if (matchesKey(data, "ctrl+c")) {
             this.done();
+            return;
+        }
+        if (this.actionDialog) {
+            if (!this.direct.isCurrent()) {
+                this.actionDialog = undefined;
+                this.tui.requestRender();
+                return;
+            }
+            this.handleActionInput(data, this.actionDialog);
+            this.tui.requestRender();
             return;
         }
         if (this.killConfirmation) {
@@ -107,6 +121,15 @@ export class ActorInspectorOverlay {
         }
         const runs = this.runs();
         this.runIndex = Math.min(this.runIndex, Math.max(0, runs.length - 1));
+        if (data.toLowerCase() === "a" && this.tab === "status" && (this.focus === "tabs" || this.focus === "document")) {
+            const selection = this.renderedDirectRun, view = this.shownActions, run = runs[this.runIndex];
+            if (selection && view?.interactive && run && this.stillSelected(selection, run)) {
+                this.actionDialog = { selection, view, actions: Object.keys(view.interactive), index: 0,
+                    phase: "choose", editor: new Input(), scroll: 0, reviewed: false };
+            }
+            this.tui.requestRender();
+            return;
+        }
         if (data.toLowerCase() === "k") {
             this.requestKill(runs[this.runIndex]);
             this.tui.requestRender();
@@ -256,12 +279,16 @@ export class ActorInspectorOverlay {
     }
     render(width) {
         const safeWidth = Math.max(24, width);
-        const modal = !!(this.killConfirmation || this.feedback);
+        if (this.actionDialog && !this.direct.isCurrent())
+            this.actionDialog = undefined;
+        const modal = !!(this.killConfirmation || this.feedback || this.actionDialog);
         if (!modal || !this.inspectorFrame || !this.direct.isCurrent()) {
             this.inspectorFrame = { width: safeWidth, lines: this.renderInspector(safeWidth) };
         }
         const lines = this.modalUnderlay(safeWidth);
-        if (this.killConfirmation)
+        if (this.actionDialog)
+            this.compositePopup(lines, this.renderActionDialog(this.actionDialog, safeWidth, lines.length), safeWidth);
+        else if (this.killConfirmation)
             this.compositePopup(lines, this.renderKillDialog(safeWidth - 2, lines.length), safeWidth);
         else if (this.feedback)
             this.compositePopup(lines, this.renderFeedbackPopup(safeWidth, lines.length), safeWidth);
@@ -272,6 +299,7 @@ export class ActorInspectorOverlay {
         const runs = this.runs();
         this.runIndex = Math.min(this.runIndex, Math.max(0, runs.length - 1));
         const run = runs[this.runIndex];
+        this.shownActions = undefined;
         this.renderedDirectRun = run && this.directSelection(run);
         const lines = [this.border("╭", " Actor Inspector ", "╮", innerWidth)];
         lines.push(this.row(this.renderRunControl(run, runs.length - this.runIndex - 1, innerWidth), innerWidth));
@@ -425,6 +453,128 @@ export class ActorInspectorOverlay {
         this.killConfirmation = confirmation;
         this.killDialogChoice = "cancel";
         this.killDialogScroll = 0;
+    }
+    handleActionInput(data, dialog) {
+        if (dialog.phase === "sending")
+            return;
+        if (matchesKey(data, "escape")) {
+            this.actionDialog = undefined;
+            return;
+        }
+        const enter = matchesKey(data, "return");
+        if (dialog.phase === "choose") {
+            if (matchesKey(data, "up"))
+                dialog.index = Math.max(0, dialog.index - 1);
+            if (matchesKey(data, "down"))
+                dialog.index = Math.min(dialog.actions.length - 1, dialog.index + 1);
+            if (!enter)
+                return;
+            const ticket = dialog.view.prepareAction?.(dialog.actions[dialog.index]);
+            if (!ticket) {
+                this.finishAction(dialog, "rejected");
+                return;
+            }
+            dialog.ticket = ticket;
+            dialog.phase = ticket.inputMode === "required" ? "edit" : "confirm";
+            return;
+        }
+        if (dialog.phase === "edit") {
+            if (!enter) {
+                dialog.editor.handleInput(data);
+                dialog.error = undefined;
+                // Never echo terminal control sequences or invisible direction overrides from a paste.
+                if (/[\p{Cc}\p{Bidi_Control}]/u.test(dialog.editor.getValue())) {
+                    dialog.editor.setValue("");
+                    dialog.error = "Use escaped JSON text.";
+                }
+                return;
+            }
+            try {
+                dialog.input = normalizeControlInput(JSON.parse(dialog.editor.getValue()));
+                if (dialog.input === null)
+                    throw new Error();
+                dialog.phase = "confirm";
+            }
+            catch {
+                dialog.error = "Use non-null JSON within the Control byte limit.";
+            }
+            return;
+        }
+        const up = matchesKey(data, "up");
+        if (up || matchesKey(data, "down")) {
+            dialog.scroll = Math.max(0, dialog.scroll + (up ? -1 : 1));
+            dialog.reviewed = false;
+            return;
+        }
+        if (enter || data === "n") {
+            this.actionDialog = undefined;
+            return;
+        }
+        if (data !== "y" || !dialog.reviewed)
+            return;
+        dialog.phase = "sending";
+        const run = this.runs()[this.runIndex];
+        if (!run || !this.stillSelected(dialog.selection, run)) {
+            this.finishAction(dialog, "rejected");
+            return;
+        }
+        void dialog.ticket.confirm(dialog.input).then(result => this.finishAction(dialog, result), () => this.finishAction(dialog, "unconfirmed"));
+    }
+    finishAction(dialog, result) {
+        if (this.actionDialog !== dialog)
+            return;
+        this.actionDialog = undefined;
+        if (!this.direct.isCurrent())
+            return;
+        this.invalidate();
+        this.feedbackScroll = 0;
+        this.feedbackFromAction = false;
+        this.feedback = { ok: result === "delivered", message: result === "delivered"
+                ? "Delivered. Check request history for handling."
+                : result === "rejected" ? "Not sent. Refresh Status and check the selection."
+                    : "Delivery unconfirmed. Check request history; do not retry automatically." };
+        this.tui.requestRender();
+    }
+    renderActionDialog(dialog, width, height) {
+        const inner = Math.min(68, width - 2), size = inner - 3, limit = height - 2;
+        const rows = [];
+        let hint = "esc cancel";
+        if (dialog.phase === "choose") {
+            const start = Math.max(0, dialog.index - limit + 1);
+            dialog.actions.slice(start, start + limit).forEach((name, i) => {
+                const selected = start + i === dialog.index;
+                rows.push(this.theme.fg(selected ? "accent" : "text", (selected ? "> " : "  ") + truncateToWidth(name, size - 2)));
+            });
+            hint = "↑↓ pick  ↵ open";
+        }
+        else if (dialog.phase === "edit") {
+            rows.push(truncateToWidth(dialog.ticket.action, size), "Input (JSON)", ...dialog.editor.render(size));
+            if (dialog.error)
+                rows.push(...this.wrapDocument([{ text: dialog.error }], size).map(line => this.theme.fg("warning", line.text)));
+            hint = "↵ review  esc back";
+        }
+        else if (dialog.phase === "confirm") {
+            const fields = ["Run: " + dialog.selection.run.run, "Action: " + dialog.ticket.action,
+                ...(dialog.input === undefined ? [] : ["Input: " + JSON.stringify(dialog.input).replace(/\p{Bidi_Control}/gu, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"))])];
+            const details = this.wrapDocument(fields.map(text => ({ text })), size);
+            const end = Math.max(0, details.length - limit);
+            // Only a rendered page advances review. Buffered arrows cannot skip
+            // unseen lines, and a resize changes the line-to-input mapping.
+            const prior = dialog.preview;
+            const through = prior?.width === width && prior.limit === limit ? prior.shownThrough : 0;
+            dialog.scroll = Math.min(dialog.scroll, end, through);
+            dialog.preview = { width, limit, shownThrough: Math.max(through, dialog.scroll + limit) };
+            dialog.reviewed = dialog.scroll === end;
+            rows.push(...details.slice(dialog.scroll, dialog.scroll + limit).map(line => line.text));
+            hint = dialog.reviewed ? "y send  esc cancel" : "↓ review  esc back";
+        }
+        else {
+            rows.push("Sending…");
+            hint = "Awaiting receipt";
+        }
+        return [this.border("╭", dialog.phase === "confirm" ? " Confirm action " : " Actions ", "╮", inner),
+            ...rows.slice(0, limit).map(line => this.row("  " + line, inner)),
+            this.footerBorder(this.theme.fg("accent", hint), inner)];
     }
     handleKillInput(data) {
         const key = data.toLowerCase();
@@ -908,6 +1058,7 @@ export class ActorInspectorOverlay {
     }
     statusOverview(run) {
         const observation = this.controlObservation(run);
+        this.shownActions = observation.view;
         const selection = this.directSelection(run);
         if (selection && !Object.hasOwn(observation, "progress"))
             observation.progress = selection.list.readProgress(selection.run);
@@ -920,7 +1071,7 @@ export class ActorInspectorOverlay {
     directControlObservation(run, selected) {
         const reading = selected?.list.readControl(selected.run);
         const rows = reading?.requests.map(row => ({ ...row, id: row.value.id })) ?? [];
-        return { run: run.run, generation: run.runInstanceId, rows, document: {
+        return { run: run.run, generation: run.runInstanceId, rows, view: reading, document: {
                 status: run.status,
                 data_state: !reading ? "unavailable" : reading.journal.partial ? "partial" : "available",
                 ...(reading ? { actor_actions: reading.actions, endpoint: reading.endpoint, journal: reading.journal,
@@ -1084,8 +1235,13 @@ export class ActorInspectorOverlay {
         const divider = this.theme.fg("borderAccent", " ─ ");
         return items.map(([keys, description]) => hint(keys, description)).join(divider);
     }
-    statusKillHint() {
-        return this.canShowStatusKill(this.renderedDirectRun?.run) ? [["k", "Kill"]] : [];
+    statusActionHints() {
+        const hints = [];
+        if (this.shownActions?.interactive)
+            hints.push(["a", "Actions"]);
+        if (this.canShowStatusKill(this.renderedDirectRun?.run))
+            hints.push(["k", "Kill"]);
+        return hints;
     }
     renderKeyHints(killConfirmation = false) {
         if (killConfirmation) {
@@ -1098,13 +1254,13 @@ export class ActorInspectorOverlay {
             return this.keyHints(["↑↓/pgup/pgdn", "scroll"], ["←/esc", "back"]);
         }
         if (this.tab === "status" && this.focus === "document") {
-            return this.keyHints(...this.statusKillHint(), ["↑↓/pgup/pgdn", "scroll"], ["enter", "requests"], ["←/esc", "tabs"]);
+            return this.keyHints(...this.statusActionHints(), ["↑↓/pgup/pgdn", "scroll"], ["enter", "requests"], ["←/esc", "tabs"]);
         }
         if (this.tab === "status" && this.focus === "list") {
             return this.keyHints(["↑↓/pgup/pgdn", "row"], ["→/enter", "YAML"], ["←/esc", "tabs"]);
         }
         if (this.tab === "status" && this.focus === "tabs") {
-            return this.keyHints(...this.statusKillHint(), ["←→", "tabs"], ["↓", "overview"], ["enter", "requests"], ["esc", "close"]);
+            return this.keyHints(...this.statusActionHints(), ["←→", "tabs"], ["↓", "overview"], ["enter", "requests"], ["esc", "close"]);
         }
         if (this.focus === "document") {
             return this.keyHints(["↑↓/pgup/pgdn", "scroll"], ["↑ at top", "tabs"], ["←/esc", "tabs"]);

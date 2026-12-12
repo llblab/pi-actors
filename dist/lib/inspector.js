@@ -9,7 +9,8 @@ import { projectRunControl } from "./control-projection.js";
 import { observeExecutionFileMeasurement, observeExecutionRunnerStream } from "./execution-files.js";
 import { EXECUTION_CHRONOLOGY, observeRecordedExecutionAgents } from "./execution-sessions.js";
 import { DEFAULT_INSPECT_LINES, RUN_RECORD_READ_MAX_BYTES } from "./limits.js";
-import { normalizeRecipeControl } from "./recipe-control.js";
+import { normalizeControlInput } from "./control.js";
+import { controlInputMismatch, normalizeRecipeControl, readControlInputs } from "./recipe-control.js";
 import { createContextIdentityPrivacyCheck, createRunRecipeBodyRedactor, createRunRecipeTextRedactor, projectRunRecipe } from "./recipe-projection.js";
 import { computeRunControlCapacity, runControlStatusTimestamp } from "./run-evidence-policy.js";
 import { describeRunArtifactReferences, isRunStepFile, observeCheckedRunArtifactReference, shadowsCanonicalRunFile } from "./runs-artifacts.js";
@@ -229,6 +230,7 @@ function readBoundDirectControlEvidence(entry, ownerId, current, item) {
         descriptor: endpoint.state === "observed" ? { state: "recorded", value: Object.freeze(endpoint.endpoint) } : { state: endpoint.state },
         coverage: { state: observed.state, bytes: observed.state === "observed" ? observed.bytes : null,
             retained: journal.records.length, partial: projected.diagnostics.length > 0 || journal.records.length > 20 },
+        selectionCurrent: () => unchanged() && endpoint.unchanged(),
         unchanged: () => unchanged() && endpoint.unchanged() && observed.unchanged() };
 }
 /** Exact recorded evidence only. An endpoint record does not imply readiness, and no Run status is inferred. */
@@ -498,7 +500,7 @@ function readBoundInspectorProgress(entry, ownerId, current, item) {
         ...(natural?.terminal_status === "failed" ? { failure_exit_code: natural.code } : {}) });
 }
 /** Kernel-only selection scoped to the original list and caller lifetime; no legacy path or default stop port. */
-export function observeDirectActorInspectorList(root, ownerId, sessionIsCurrent, stop) {
+export function observeDirectActorInspectorList(root, ownerId, sessionIsCurrent, stop, send) {
     let revoked = false;
     const admitted = () => {
         if (!revoked) {
@@ -737,12 +739,30 @@ export function observeDirectActorInspectorList(root, ownerId, sessionIsCurrent,
                             : item.status !== "running" || !openedAt ? { state: "unconfirmed" }
                                 : createContextIdentityPrivacyCheck(meta.value)({ ready_at: openedAt })
                                     ? { state: "listener_open_recorded", at: openedAt } : { state: "unavailable" };
+                let interactive;
+                if (send && readiness.state === "listener_open_recorded") {
+                    try {
+                        interactive = readControlInputs(actions, meta.value.control_inputs);
+                    }
+                    catch {
+                        projected.diagnostics.push({ reason: "invalid_control_inputs" });
+                    }
+                }
                 if (!evidence.unchanged())
                     return undefined;
-                return Object.freeze({ actions: Object.freeze(actions), endpoint: Object.freeze(descriptor), journal: Object.freeze(coverage),
+                const view = { actions: Object.freeze(actions), endpoint: Object.freeze(descriptor), journal: Object.freeze(coverage),
                     readiness: Object.freeze(readiness),
                     requests: Object.freeze(projected.rows.map(({ value, age, reason }) => ({ value, age, reason }))),
-                    diagnostics: Object.freeze(projected.diagnostics), capacity: projected.capacity, stalePending: projected.stalePending });
+                    diagnostics: Object.freeze(projected.diagnostics), capacity: projected.capacity, stalePending: projected.stalePending };
+                if (send && interactive && Object.keys(interactive).length) {
+                    const modes = interactive;
+                    // Neither the capability nor its closure belongs in a serialized observation.
+                    Object.defineProperties(view, {
+                        interactive: { value: modes },
+                        prepareAction: { value: (action) => prepareInspectorAction(entry.row, ownerId, modes, action, evidence.selectionCurrent, send) },
+                    });
+                }
+                return Object.freeze(view);
             }
             catch {
                 entry.unchanged();
@@ -785,6 +805,41 @@ export function observeDirectActorInspectorList(root, ownerId, sessionIsCurrent,
     });
 }
 const FEEDBACK_LIMIT = 180;
+function prepareInspectorAction(row, ownerId, modes, action, current, send) {
+    const { run, state_dir, run_instance_id } = row;
+    const inputMode = modes[action];
+    if (!inputMode || !current())
+        return undefined;
+    let consumed = false;
+    return Object.freeze({ action, inputMode, async confirm(input) {
+            if (consumed)
+                return "rejected";
+            consumed = true;
+            let normalized;
+            try {
+                if (input !== undefined)
+                    normalized = normalizeControlInput(input);
+                if (controlInputMismatch(inputMode, normalized) || !current())
+                    return "rejected";
+            }
+            catch {
+                return "rejected";
+            }
+            let dispatching = true;
+            try {
+                const receipt = await send(state_dir, { action, run_instance_id,
+                    ...(normalized !== undefined ? { input: normalized } : {}) }, { ownerId, declared: { run, inputMode, selectionCurrent: () => dispatching && current() } });
+                return current() && receipt.delivery === "delivered" && receipt.run === run &&
+                    receipt.run_instance_id === run_instance_id && receipt.action === action ? "delivered" : "unconfirmed";
+            }
+            catch {
+                return "unconfirmed";
+            }
+            finally {
+                dispatching = false;
+            }
+        } });
+}
 /** Pure presentation of an already selected value; legacy metadata grants no source/privacy authority. */
 export function formatActorInspectorKillFeedback(result, selected, legacy) {
     const key = result === "unavailable" ? "state" : "diagnostic";

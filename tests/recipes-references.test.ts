@@ -1147,7 +1147,9 @@ test("Packaged review coordinator preflights stage models before reviewer fanout
 });
 
 test("Packaged controlled services declare only actor-local actions", () => {
-  assert.deepEqual(readPackageRecipe(join(packageRoot, "skills", "actors", "recipes", "resource-locker.json"))?.control, [
+  const locker = readPackageRecipe(join(packageRoot, "skills", "actors", "recipes", "resource-locker.json"));
+  assert.deepEqual(locker?.control_inputs, { claim: "required", acquire: "required", renew: "required", release: "required", stop: "none" });
+  assert.deepEqual(locker?.control, [
     "enqueue", "claim", "complete", "fail", "acquire", "renew", "release", "stop",
   ]);
   const playback = readPackageRecipe(
@@ -1156,6 +1158,8 @@ test("Packaged controlled services declare only actor-local actions", () => {
   assert.equal(playback?.singleton, true);
   assert.equal(playback?.singleton_run_id, "music-player");
   assert.equal(playback?.singleton_recipe_id, "music-player/playback");
+  assert.deepEqual(playback?.control_inputs, { play: "none", pause: "none", resume: "none", toggle: "none",
+    next: "none", previous: "none", seek: "required", volume: "required", stop: "none", status: "none" });
   assert.deepEqual(playback?.control, [
     "play", "pause", "resume", "toggle", "next", "previous", "seek", "volume", "stop", "status",
   ]);

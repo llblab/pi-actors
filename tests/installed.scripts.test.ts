@@ -1208,7 +1208,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
     assert.equal("template" in loaded.music.registration, false);
     assert.deepEqual(JSON.parse(await readFile(join(packageDir, "dist", "skills", "music-player", "recipes", "playback.json"), "utf8")).control, [
       "play", "pause", "resume", "toggle", "next", "previous", "seek", "volume", "stop", "status",
-    ]);
+    ].map(action => ({ action, input: ["volume", "seek"].includes(action) ? "required" : "none" })));
     assert.deepEqual(loaded.music.authoredWrapper, {
       description: "Control local music from the maintained Music Player Recipe.",
       defaults: { loop: false, player: "ffplay", source: sourceDir },
@@ -1508,6 +1508,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["tools-message", ".*", 16, process.platform === "linux" ? 0 : 2],
       ["tools-spawn", ".*", 2],
       ["tools-local", ".*", 6],
+      ["recipe-control", ".*", 6],
       ["registry", ".*", 59],
       ["registration-truth", "^Retained tool closures|^Read-only tail", 2],
       ["runtime", ".*", 17, windows || process.platform === "darwin" ? 1 : 0],
@@ -1521,11 +1522,11 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["pi", ".*", 4],
       ["runs-controls", "^Run Control (journal distinguishes empty regular files from zero-sized nonregular descriptors|admission fails closed for malformed, stale, and oversized journals)$", 2],
       ["inspector-command", ".*", 1],
-      ["inspector-overlay", ".*", 53],
+      ["inspector-overlay", ".*", 54],
       ["trace-projection", ".*", 12],
       ["session-evidence", ".*", 7],
       ["execution-sessions", ".*", 4],
-      ["inspector", ".*", 45, windows ? 1 : 0],
+      ["inspector", ".*", 46, windows ? 1 : 0],
       ["agent-journeys", "^Recipe authoring example |^Unified subagent tool journeys ", 2],
       ["review-swarm-dogfood", ".*", 2, windows ? 2 : 0],
     ] as const) {

@@ -6,6 +6,7 @@
 
 import * as AsyncRuns from "./async-runs.ts";
 import * as Control from "./control.ts";
+import { controlInputMismatch, readControlInputs } from "./recipe-control.ts";
 import { readCoreToolRecipe } from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import * as ToolsAccess from "./tools-access.ts";
@@ -71,7 +72,7 @@ function controlNextPart(action: string): ControlPart {
 function controlGuardText(
   request: Control.ControlRequest,
   result: "unsupported runtime Control action" | "runtime Control is unavailable" | "Run generation unavailable" | "undeclared Run Control action"
-    | "Control actuation unavailable in isolated flat mode",
+    | "Control action takes no input" | "Control action requires input" | "Control actuation unavailable in isolated flat mode",
   options?: { key: "supported_actions" | "available_actions"; values: readonly string[] },
 ): string {
   const key = request.target === "runtime" ? "target" : "run";
@@ -200,6 +201,9 @@ export function createControlToolDefinition<TContext = unknown>(): any {
               key: "available_actions", values: declared,
             }));
           }
+          const inputMode = readControlInputs(declared, status.control_inputs)[request.action];
+          const mismatch = controlInputMismatch(inputMode, request.input);
+          if (mismatch) throw new Error(controlGuardText(request, mismatch));
           try {
             result = await AsyncRuns.sendRunControl(
               runAddress,
@@ -209,6 +213,7 @@ export function createControlToolDefinition<TContext = unknown>(): any {
                 run_instance_id: runInstanceId,
               },
               {
+                declared: { run, inputMode },
                 ...(typeof status.ownerId === "string"
                   ? { ownerId: status.ownerId }
                   : {}),

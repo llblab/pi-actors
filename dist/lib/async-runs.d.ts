@@ -4,6 +4,7 @@
  */
 import { type CommandTemplateActorProfile, type CommandTemplateFailureScope, type CommandTemplateValue } from "./command-templates.ts";
 import { type CurrentPolicyProvenance } from "./model-context.ts";
+import { type ControlInputMode } from "./recipe-control.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import { type RunArtifactDeclaration } from "./runs-artifacts.ts";
 import { RUN_OUTCOME_PROTOCOL } from "./runs-outcomes.ts";
@@ -55,6 +56,7 @@ export interface AsyncRunStartParams {
     output?: string;
     artifacts?: Record<string, RunArtifactDeclaration>;
     control?: string[];
+    control_inputs?: RecipesReferences.TemplateRecipeConfig["control_inputs"];
     notification_policy?: "normal" | "silent";
     retire_when?: "children_terminal";
     retry?: number | string;
@@ -96,6 +98,7 @@ export interface AsyncRunMeta {
     values: Record<string, unknown>;
     artifacts?: Record<string, RunArtifactDeclaration>;
     control?: string[];
+    control_inputs?: RecipesReferences.TemplateRecipeConfig["control_inputs"];
     control_endpoint?: AsyncRunControlEndpoint;
     delivery_owner_id?: string;
     model_policy?: CurrentPolicyProvenance;
@@ -162,6 +165,11 @@ export declare function teardownDirectSessionRuns(root: string, ownerId: string,
 export type { DeliverRunControlOptions, DeliverRunControlRequest, } from "./runs-control-delivery.ts";
 export interface SendRunControlOptions extends DeliverRunControlOptions {
     ownerId?: string;
+    declared?: {
+        run: string;
+        inputMode?: ControlInputMode;
+        selectionCurrent?: () => boolean;
+    };
 }
 export declare function sendRunControl(stateDir: string, request: DeliverRunControlRequest, options?: SendRunControlOptions): Promise<Record<string, unknown>>;
 export { getRunProcessSignalPlan } from "./runs-control.ts";

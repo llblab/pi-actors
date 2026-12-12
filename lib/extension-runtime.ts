@@ -22,7 +22,7 @@ import * as Temp from "./temp.ts";
 import { readDirectRunDisplayInventory, readDirectRunInventory, type DirectRunInventory, type DirectRunInventoryFilter } from "./runs-index.ts";
 import * as Tools from "./tools.ts";
 import * as ToolsResponse from "./tools-response.ts";
-import { admitDirectRunSession, getRunStatus, killDirectRun, startDirectSessionRun, teardownDirectSessionRuns, type AsyncRunMeta, type AsyncRunStartOptions, type AsyncRunStartParams } from "./async-runs.ts";
+import { admitDirectRunSession, getRunStatus, killDirectRun, sendRunControl, startDirectSessionRun, teardownDirectSessionRuns, type AsyncRunMeta, type AsyncRunStartOptions, type AsyncRunStartParams } from "./async-runs.ts";
 
 export interface ActorExtensionRuntime {
   beforeAgentStart(
@@ -245,7 +245,7 @@ export function createActorExtensionRuntime(
           return !revoked;
         };
         return Object.freeze({ isCurrent,
-          observeList: () => observeDirectActorInspectorList(binding.root, binding.ownerId, isCurrent, killDirectRun) });
+          observeList: () => observeDirectActorInspectorList(binding.root, binding.ownerId, isCurrent, killDirectRun, sendRunControl) });
     },
     onInput(ctx) {
       if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.cancel();

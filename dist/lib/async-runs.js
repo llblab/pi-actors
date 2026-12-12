@@ -16,6 +16,7 @@ import { RUN_LAUNCH_REQUEST_BODY_MAX_BYTES, RUN_LAUNCH_REQUEST_MAX, RUN_RECORD_R
 import * as Paths from "./paths.js";
 import { encodeEmptyRunDeliveryJournal, observeDirectOrdinaryRunDeliveryJournal } from "./run-delivery.js";
 import * as RunDeliveryLineage from "./run-delivery-lineage.js";
+import { normalizeRecipeControl, readControlInputs, controlInputMismatch } from "./recipe-control.js";
 import * as RecipesReferences from "./recipes-references.js";
 import * as Schema from "./schema.js";
 import { isRunLaunchRequestFile, resolveArtifactPaths, runLaunchRequestFileName, shadowsCanonicalRunFile, } from "./runs-artifacts.js";
@@ -29,7 +30,7 @@ import * as RunsStart from "./runs-start.js";
 import { appendGuardedRunKillTrace, appendGuardedRunTeardownTrace, appendRunTraceEvent, LAUNCH_REQUEST_EVENT_KIND, recordGuardedRunSteerPresentation } from "./runs-trace.js";
 import * as RunsIndex from "./runs-index.js";
 import * as RunsParentTeardown from "./runs-parent-teardown.js";
-import { deliverRunControl, } from "./runs-control-delivery.js";
+import { deliverRunControl, observeRunControlEndpoint, } from "./runs-control-delivery.js";
 import { buildRunStatus } from "./runs-status.js";
 import { observeOptionalStateJson, readJsonFileResilient } from "./state-readers.js";
 function normalizeRunTransportContext(value) {
@@ -168,6 +169,7 @@ function resolveStartParams(params, cwd, options) {
     return {
         ...fileParams,
         ...params,
+        control_inputs: params.control === undefined ? fileParams.control_inputs : params.control_inputs,
         ...(singleton ? { singleton: true } : {}),
         run_id: singletonRun ||
             params.run_id ||
@@ -552,7 +554,8 @@ function withFlatSingletonAdmission(resolved, direct, launch) {
                         + "Control it from its owning session or stop it before starting a second service.");
                 }
                 if (!isDeepStrictEqual(active.singleton_values ?? {}, flatSingletonValues(resolved)) ||
-                    !isDeepStrictEqual(active.control ?? [], resolved.control ?? [])) {
+                    !isDeepStrictEqual(active.control ?? [], resolved.control ?? []) ||
+                    !isDeepStrictEqual(active.control_inputs, resolved.control_inputs)) {
                     throw new Error(`Active singleton Run ${String(active.run ?? run)} has incompatible Recipe identity, owner, startup values or Control contract. `
                         + "Stop it before changing singleton configuration.");
                 }
@@ -711,6 +714,7 @@ function startResolvedRun(resolvedParams, params, cwd, options, direct) {
             ...(activeProfile ? { profile: activeProfile } : {}),
             ...(artifacts ? { artifacts } : {}),
             ...(startParams.control ? { control: startParams.control } : {}),
+            ...(startParams.control_inputs ? { control_inputs: startParams.control_inputs } : {}),
             ...(startParams.control_endpoint
                 ? { control_endpoint: startParams.control_endpoint }
                 : {}),
@@ -890,6 +894,24 @@ export async function sendRunControl(stateDir, request, options = {}) {
         const identity = verifyRunProcessIdentity(pid, status.process_identity);
         if (!identity.valid) {
             throw Object.assign(new Error(`Run process identity ${identity.status}: ${run}`), { reason: `process_identity_${identity.status}` });
+        }
+        // Public callers select a declaration before locking. Recheck it against
+        // this generation; an Inspector ticket additionally binds the visible row.
+        const expected = options.declared;
+        if (expected) {
+            const actions = normalizeRecipeControl(status.control) ?? [];
+            const mode = readControlInputs(actions, status.control_inputs)[request.action];
+            if (run !== expected.run || !actions.includes(request.action) || mode !== expected.inputMode)
+                throw new Error("Control declaration changed");
+            const mismatch = controlInputMismatch(mode, request.input);
+            if (mismatch)
+                throw new Error(mismatch);
+            if (expected.selectionCurrent) {
+                const endpoint = observeRunControlEndpoint(stateDir, request.run_instance_id);
+                if (!mode || endpoint.state !== "observed" || !endpoint.openedAt ||
+                    !expected.selectionCurrent() || !endpoint.unchanged())
+                    throw new Error("Control selection or readiness unavailable");
+            }
         }
         return await deliverRunControl(run, stateDir, request, options);
     }

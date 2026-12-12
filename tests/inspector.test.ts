@@ -1329,6 +1329,63 @@ async function withFlatKillFixture(runCase: (fixture: { root: string; owner: str
   } finally { await rm(root, { recursive: true, force: true }); }
 }
 
+test("Flat Inspector action tickets bind the original endpoint, input and generation once", async () => {
+  await withFlatKillFixture(async ({ root, owner, run, dir, meta }) => {
+    const record = { run, ownerId: owner, state_dir: dir, run_instance_id: "original",
+      control: ["pause", "seek", "legacy"], control_inputs: { pause: "none", seek: "required" } };
+    await writeFile(meta, JSON.stringify(record));
+    const endpoint = join(dir, "endpoint.json");
+    const opened = openedRunControlEndpointRecord({ type: "fifo", path: join(root, "never-open") }, "original");
+    let active = true, calls = 0, retained: (() => boolean) | undefined, fail = false, revoke = false;
+    const sent: unknown[] = [];
+    const view = observeDirectActorInspectorList(root, owner, () => active, undefined, async (path, request, options) => {
+      calls++;
+      retained = options.declared.selectionCurrent;
+      sent.push([path, request, options.ownerId, options.declared.run, options.declared.inputMode, retained()]);
+      if (fail) throw new Error("private cause");
+      if (revoke) active = false;
+      return { run, action: request.action, run_instance_id: "original", delivery: "delivered" };
+    });
+    const row = view.items[0]!;
+    const read = () => view.readControl(row);
+    assert.equal(read()?.prepareAction, undefined);
+    await writeFile(endpoint, JSON.stringify(opened));
+    const control = read()!;
+    assert.ok(control.prepareAction);
+    assert.equal(control.prepareAction("legacy"), undefined);
+    assert.equal(control.prepareAction("kill"), undefined);
+    assert.equal(control.prepareAction("constructor"), undefined);
+    assert.ok(!JSON.stringify(control).includes("interactive"));
+    assert.equal(await control.prepareAction("seek")!.confirm(), "rejected");
+    assert.equal(await control.prepareAction("pause")!.confirm(false), "rejected");
+    assert.equal(await control.prepareAction("seek")!.confirm("x".repeat(400)), "rejected");
+    const ticket = control.prepareAction("seek")!;
+    const pending = ticket.confirm(0);
+    assert.equal(await ticket.confirm(1), "rejected");
+    assert.equal(await pending, "delivered");
+    assert.equal(retained?.(), false);
+    assert.deepEqual(sent, [[dir, { action: "seek", input: 0, run_instance_id: "original" }, owner, run, "required", true]]);
+    const stale = control.prepareAction("pause")!;
+    await writeFile(endpoint, JSON.stringify({ ...opened, path: "replacement" }));
+    assert.equal(await stale.confirm(), "rejected");
+    assert.equal(calls, 1);
+    fail = true;
+    const uncertain = read()!.prepareAction!("pause")!;
+    assert.equal(await uncertain.confirm(), "unconfirmed");
+    assert.equal(await uncertain.confirm(), "rejected");
+    fail = false;
+    revoke = true;
+    assert.equal(await read()!.prepareAction!("pause")!.confirm(), "unconfirmed");
+    active = true;
+    assert.equal(read(), undefined);
+    const fresh = observeDirectActorInspectorList(root, owner, () => true, undefined, async () => { calls++; return {}; });
+    const replaced = fresh.readControl(fresh.items[0]!)!.prepareAction!("pause")!;
+    await writeFile(meta, JSON.stringify({ ...record, run_instance_id: "new" }));
+    assert.equal(await replaced.confirm(), "rejected");
+    assert.equal(calls, 3);
+  });
+});
+
 test("Flat Inspector Kill presents one exact original confirmation to an explicitly supplied stop port", async () => {
   await withFlatKillFixture(async ({ root, owner, run, dir }) => {
     const readOnly = observeDirectActorInspectorList(root, owner, () => true);

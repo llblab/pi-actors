@@ -1226,6 +1226,10 @@ test("Flat singleton admits one service across sessions, attaches compatibly and
     const sibling = startDirectSessionRun({ file: recipe }, process.cwd(), scope("flat-a"));
     assert.equal(sibling.reused, true);
     assert.equal(sibling.run_instance_id, first.run_instance_id);
+    const original = await readFile(recipe, "utf8");
+    await writeFile(recipe, JSON.stringify({ ...JSON.parse(original), control: [{ action: "stop", input: "none" }] }));
+    assert.throws(() => startDirectSessionRun({ file: recipe }, process.cwd(), scope("flat-a")), /incompatible/u);
+    await writeFile(recipe, original);
     assert.equal(births.length, 1, "Attachment never starts another process");
     assert.throws(() => startDirectSessionRun({ file: recipe, values: { source: "changed" } }, process.cwd(), scope("flat-a")), /incompatible/u);
     assert.deepEqual(fs.readdirSync(directRunSessionPaths(flatRoot, "flat-a")!.directory).filter(name => !name.startsWith(".")), [first.run]);
@@ -2172,7 +2176,7 @@ test("Async runs can start from recipe files with overrides", async () => {
       file,
       JSON.stringify(
         {
-          control: ["continue"],
+          control: [{ action: "continue", input: "required" }],
           template: `${JSON.stringify(process.execPath)} -e "console.log(process.argv[1] + ' ' + process.argv[2])" {greeting} {name}`,
           values: { greeting: "hello", name: "file" },
         },
@@ -2188,6 +2192,8 @@ test("Async runs can start from recipe files with overrides", async () => {
     assert.equal(meta.recipe, "say");
     assert.equal(meta.values.greeting, "hello");
     assert.deepEqual(meta.control, ["continue"]);
+    assert.deepEqual(meta.control_inputs, { continue: "required" });
+    assert.deepEqual(JSON.parse(await readFile(join(meta.state_dir, "run.json"), "utf8")).control_inputs, meta.control_inputs);
     assert.equal(meta.values.name, "override");
     assert.equal(meta.values.run_id, "override-run");
     assert.equal(meta.values.state_dir, stateDir);

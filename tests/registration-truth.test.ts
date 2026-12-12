@@ -373,7 +373,7 @@ const playerRecipe = {
     "state_dir:path",
   ],
   defaults: { command: "play", loop: "true", volume: "70" },
-  control: ["play", "pause", "status"],
+  control: ["play", { action: "pause", input: "none" }, "status"],
   template: `${JSON.stringify(process.execPath)} -e "console.log(process.argv.slice(1).join(' '))" {skill_dir} {command} {source} {loop} {volume} {state_dir}`,
 };
 
@@ -549,7 +549,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
     const effective = readResolvedRecipeConfig(wrapperPath, [], { skillContext });
     assert.equal(effective?.async, true);
     assert.deepEqual(effective?.args, playerRecipe.args);
-    assert.deepEqual(effective?.control, playerRecipe.control);
+    assert.deepEqual(effective?.control, ["play", "pause", "status"]);
 
     const discovered = discoverRecipeSources([
       {
@@ -566,7 +566,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
     assert.deepEqual(discoveredTool.args, registration.details.args);
     assert.deepEqual(discoveredTool.argTypes, registered[0].argTypes);
     assert.equal(discoveredTool.recipe?.async, true);
-    assert.deepEqual(discoveredTool.recipe?.control, playerRecipe.control);
+    assert.deepEqual(discoveredTool.recipe?.control, effective?.control);
     const toolDefinition = createRuntimeToolDefinition(
       discoveredTool,
       async () => ({ code: 0, killed: false, stderr: "", stdout: "" }),
@@ -615,6 +615,11 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
     assert.equal(new Set(joins.map(({ birth }) => birth)).size, 3);
     assert.equal(wrapperSpawn.details.launch_kind, "spawn");
     assert.equal(toolInvocation.details.launch_kind, "tool");
+    for (const dir of launchDirs) {
+      const captured = JSON.parse(await readFile(join(dir, "run.json"), "utf8"));
+      assert.deepEqual(captured.control, ["play", "pause", "status"]);
+      assert.deepEqual(captured.control_inputs, { pause: "none" });
+    }
     await assert.rejects(
       executeRegisterTool(
         {

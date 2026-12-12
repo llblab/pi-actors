@@ -320,10 +320,11 @@ export function summarizeRegisteredToolArgs(tool) {
         !Object.hasOwn(inlineDefaults, arg));
     const requiredSet = new Set(required);
     const optional = publicArgs.filter((arg) => !requiredSet.has(arg));
-    if (tool.recipe?.notify)
+    const recipe = tool.recipe;
+    if (recipe?.notify)
         return { required: ["prompt"], optional: publicArgs.filter(arg => arg !== "prompt") };
-    if (tool.recipe?.async === true) {
-        if (tool.recipe.singleton !== true)
+    if (recipe?.async === true) {
+        if (recipe.singleton !== true)
             optional.push("run_id");
         optional.push("transport_context");
     }

@@ -642,6 +642,22 @@ test("source and packed default SDK advertise canonical tools and preserve expli
   }
 });
 
+for (const layout of ["source", "packed"] as const) {
+  test(`self-prompt: ${layout} SDK delivers once across settlement and respects operator input and reload`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-actors-self-prompt-sdk-"));
+    try {
+      const packageDir = layout === "source" ? process.cwd() : await preparePackedPackage(root);
+      const agentDir = join(root, "agent");
+      await mkdir(agentDir);
+      const { stdout } = await execFileAsync(process.execPath, [
+        "--import", pathToFileURL(join(process.cwd(), "tests/test-environment.mjs")).href,
+        "--experimental-strip-types", join(process.cwd(), "tests/fixtures/self-prompt-sdk.mjs"), packageDir, agentDir, layout,
+      ], { timeout: 35000 });
+      assert.deepEqual(JSON.parse(stdout.trim()), { layout, starts: 5, settlements: 5, step: 11 });
+    } finally { await rm(root, { recursive: true, force: true }); } // Scripted SDK only, no Run launched.
+  });
+}
+
 test("package metadata exposes only Pi-supported compiled resources", async () => {
   const pkg = JSON.parse(await readFile(join(process.cwd(), "package.json"), "utf8"));
   assert.deepEqual(pkg.pi.extensions, ["./dist/pi-actors/index.js"]);
@@ -1373,7 +1389,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["trace-tail.ts", "control-records.ts", "runner-completion.ts", "delivery-journal.ts", "run-directory.ts", "flat-launch.ts"]);
     const windows = process.platform === "win32";
     for (const [owner, pattern, total, skips = 0] of [
-      ["run-ui-runtime", ".*", 59, windows ? 4 : 0],
+      ["run-ui-runtime", ".*", 60, windows ? 4 : 0],
       ["observability", ".*", 37],
       ["runs-start", "^Run restart preparation leaves pre-Trace event bytes untouched", 1],
       ["runs-status", "^Accepted natural results derive done/failed status without writes$", 1],

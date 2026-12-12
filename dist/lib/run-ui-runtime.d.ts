@@ -30,6 +30,7 @@ export interface RunUiRuntimeDeps {
     getActiveContext(): Pi.ExtensionContext | undefined;
     notificationDelayMs?: number;
     onCallbackError?: (error: unknown) => void;
+    onVacantTurn?: (event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext) => Pi.TurnEndEventResult | undefined;
     pi: Pi.ExtensionAPI;
 }
 /** Transcript-only view of the exact delivered content; never re-read a Run or infer body labels. */

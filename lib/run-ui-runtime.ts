@@ -55,6 +55,7 @@ export interface RunUiRuntimeDeps {
   getActiveContext(): Pi.ExtensionContext | undefined;
   notificationDelayMs?: number;
   onCallbackError?: (error: unknown) => void;
+  onVacantTurn?: (event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext) => Pi.TurnEndEventResult | undefined;
   pi: Pi.ExtensionAPI;
 }
 
@@ -402,15 +403,14 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
   /** Null means an existing delivery or uncertain proof blocks new work; undefined means no ready batch. */
   const selectDirectCompletion = (ctx: Pi.ExtensionContext, ownerId: string): JournalObservation | null | undefined => {
     const scope = directSession, read = directJournal(ownerId);
-    if (!scope || !read) return undefined;
-    if (!isCurrentOwner(ctx) || read.journal.steers.length) return null;
+    if (!scope || !read || !isCurrentOwner(ctx) || read.journal.steers.length) return null;
     const batch = read.journal.completion_batch;
     if (!batch) {
       const selection = Observability.readDirectRunDeliverySnapshot(deliveryObservation, scope.root, ownerId, read.unchanged);
-      if (!selection) return undefined;
+      if (!selection) return null;
       const captured = captureDirectCompletion(ctx, ownerId, read, selection);
       Observability.pruneRunUiObservationState(deliveryObservation, selection.snapshot);
-      if (!captured) return undefined;
+      if (!captured) return Observability.hasRunCompletionBatchMembers(selection.snapshot.transitions) ? null : undefined;
       const next = directJournal(ownerId), selected = next?.journal.completion_batch;
       return next && !next.journal.steers.length && selected?.phase === "pending" && sameDeliveryCapture(captured, selected) ? next : null;
     }
@@ -654,6 +654,8 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       observeDirectAttention(ctx, ownerId, "steer");
       if (ticket !== sessionTicket || !isCurrentOwner(ctx) || flushDirectSteers(ctx, ownerId) || ticket !== sessionTicket) return undefined;
       const read = selectDirectCompletion(ctx, ownerId), batch = read?.journal.completion_batch;
+      // An absent proposal can also mean urgent delivery or uncertain acceptance.
+      if (read === undefined && isCurrentOwner(ctx) && ticket === sessionTicket) return deps.onVacantTurn?.(event, ctx);
       if (!read || !batch) return undefined;
       const projected = RunDelivery.projectRunCompletionBatchPresentation(batch);
       const entry = Pi.createRunCompletionBatchEntry(batch.batch_id, projected.content, projected.presentation);

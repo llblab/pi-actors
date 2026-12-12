@@ -78,6 +78,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
     runUiRuntime = RunUiRuntime.createRunUiRuntime({
         getActiveContext: () => activeRunContext,
         onCallbackError: closeActiveSessionRuntimes,
+        onVacantTurn: selfPrompt.onVacantTurn,
         pi,
     });
     const actorToolDefinitions = new Map();
@@ -98,10 +99,14 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
                         recipeResolutionContext: getRecipeResolutionContext(original),
                         getThinkingLevel: () => pi.getThinkingLevel(),
                         requestSelfPrompt: (request) => {
-                            if (!direct || getProcessDeliveryOwnerId() || original.isIdle() || original.signal?.aborted ||
-                                original.hasPendingMessages() || !runUiRuntime.isCurrentSessionContext(original)) {
-                                throw new Error("Self-prompts require an active coordinator turn without pending input");
-                            }
+                            if (!direct || !runUiRuntime.isCurrentSessionContext(original))
+                                throw new Error("Self-prompt session unavailable");
+                            if (getProcessDeliveryOwnerId())
+                                throw new Error("Self-prompts require the coordinator");
+                            if (original.isIdle() || original.signal?.aborted)
+                                throw new Error("Self-prompts require active work");
+                            if (original.hasPendingMessages())
+                                throw new Error("Pending input takes precedence over self-prompts");
                             return selfPrompt.accept(request, direct.sessionIsCurrent);
                         },
                         // Route choice is made by the kernel, never by copied context data or a tool argument.
@@ -222,11 +227,9 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             selfPrompt.onSettled(ctx, blocked || aborted === true);
         },
         onTurnEnd(event, ctx) {
-            const result = runUiRuntime.onTurnEnd(event, ctx);
-            if (!runUiRuntime.isCurrentSessionContext(ctx))
-                return result;
-            const steer = selfPrompt.onTurnEnd(event, ctx, !!result);
-            return result ?? steer;
+            if (runUiRuntime.isCurrentSessionContext(ctx))
+                selfPrompt.observeTurn(event, ctx);
+            return runUiRuntime.onTurnEnd(event, ctx);
         },
         onContext(messages, ctx) {
             return runUiRuntime.projectContext(messages, ctx);

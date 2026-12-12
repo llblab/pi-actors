@@ -25,7 +25,8 @@ export declare function createSelfPromptDelivery(send: (message: ReturnType<type
     accept: (request: SelfPrompt, current: () => boolean) => SelfPromptReceipt;
     cancel: () => void;
     onBusy: () => void;
-    onTurnEnd: (event: TurnEndEvent, ctx: ExtensionContext, higherPriority: boolean) => TurnEndEventResult | undefined;
+    observeTurn: (event: TurnEndEvent, ctx: ExtensionContext) => void;
+    onVacantTurn: (event: TurnEndEvent, ctx: ExtensionContext) => TurnEndEventResult | undefined;
     onSettled: (ctx: ExtensionContext, blocked: boolean) => void;
 };
 export {};

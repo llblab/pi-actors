@@ -220,7 +220,7 @@ The root template `{"notify":true}` declares a registered-tool effect instead of
 
 - The tool takes literal nonblank `prompt` text. It appends a visible custom message labeled as agent-originated context, never a user command, new permission or external notification.
 - `delivery` and `after_seconds` may have Recipe defaults. `followUp` waits for full settlement and 3–3600 idle seconds (default 3). A new busy phase resets the delay. `steer` uses the next eligible completed active turn boundary and does not accept a delay or wake an idle session.
-- Accept only during active coordinator work without pending input. One in-memory slot per session; a valid later request replaces it. Input, abort, scope loss, shutdown or reload discards pending work. Give ready Run results precedence. An `accepted` receipt proves only that the slot was set, not presentation or eventual delivery. Do not retry an uncertain send.
+- Accept only during active coordinator work without pending input. One in-memory slot per session; a valid later request replaces it. Observed input, abort, scope loss, shutdown or reload discards pending work. Older hosts may not signal a late abort during settlement. Ready Run results and unresolved urgent delivery take precedence. An `accepted` receipt proves only that the slot was set, not presentation or eventual delivery. Do not retry an uncertain send.
 - Native idle and pending checks cannot see a transport's private queue. Do not assume precedence over queued Telegram work or replace an existing scheduler on this evidence alone.
 
 ## Async Runs and Singleton Services

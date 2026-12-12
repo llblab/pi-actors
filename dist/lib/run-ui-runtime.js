@@ -433,19 +433,17 @@ export function createRunUiRuntime(deps) {
     /** Null means an existing delivery or uncertain proof blocks new work; undefined means no ready batch. */
     const selectDirectCompletion = (ctx, ownerId) => {
         const scope = directSession, read = directJournal(ownerId);
-        if (!scope || !read)
-            return undefined;
-        if (!isCurrentOwner(ctx) || read.journal.steers.length)
+        if (!scope || !read || !isCurrentOwner(ctx) || read.journal.steers.length)
             return null;
         const batch = read.journal.completion_batch;
         if (!batch) {
             const selection = Observability.readDirectRunDeliverySnapshot(deliveryObservation, scope.root, ownerId, read.unchanged);
             if (!selection)
-                return undefined;
+                return null;
             const captured = captureDirectCompletion(ctx, ownerId, read, selection);
             Observability.pruneRunUiObservationState(deliveryObservation, selection.snapshot);
             if (!captured)
-                return undefined;
+                return Observability.hasRunCompletionBatchMembers(selection.snapshot.transitions) ? null : undefined;
             const next = directJournal(ownerId), selected = next?.journal.completion_batch;
             return next && !next.journal.steers.length && selected?.phase === "pending" && sameDeliveryCapture(captured, selected) ? next : null;
         }
@@ -754,6 +752,9 @@ export function createRunUiRuntime(deps) {
             if (ticket !== sessionTicket || !isCurrentOwner(ctx) || flushDirectSteers(ctx, ownerId) || ticket !== sessionTicket)
                 return undefined;
             const read = selectDirectCompletion(ctx, ownerId), batch = read?.journal.completion_batch;
+            // An absent proposal can also mean urgent delivery or uncertain acceptance.
+            if (read === undefined && isCurrentOwner(ctx) && ticket === sessionTicket)
+                return deps.onVacantTurn?.(event, ctx);
             if (!read || !batch)
                 return undefined;
             const projected = RunDelivery.projectRunCompletionBatchPresentation(batch);

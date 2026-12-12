@@ -41,14 +41,14 @@ export function createSelfPromptDelivery(
     pending = { request: { prompt, delivery, after_seconds }, current };
     return { accepted: true, delivery, replaced, ...(delivery === "followUp" ? { after_seconds: after_seconds ?? 3 } : {}) };
   }
-  function onTurnEnd(event: TurnEndEvent, ctx: ExtensionContext, higherPriority: boolean): TurnEndEventResult | undefined {
+  function observeTurn(event: TurnEndEvent, ctx: ExtensionContext) {
+    if (pending && (event.outcome !== "completed" || ctx.signal?.aborted || ctx.hasPendingMessages() ||
+        event.context.pendingMessages.length || !pending.current())) cancel();
+  }
+  function onVacantTurn(event: TurnEndEvent, ctx: ExtensionContext): TurnEndEventResult | undefined {
     const slot = pending;
-    if (!slot) return;
-    if (event.outcome !== "completed" || ctx.signal?.aborted || ctx.hasPendingMessages() || event.context.pendingMessages.length || !slot.current()) {
-      cancel();
-      return;
-    }
-    if (slot.request.delivery !== "steer" || higherPriority || ctx.isIdle()) return;
+    if (!slot || slot.request.delivery !== "steer" || !slot.current() || ctx.signal?.aborted ||
+        ctx.isIdle() || ctx.hasPendingMessages() || pending !== slot) return;
     cancel();
     return { entries: [...event.entries, entry(slot.request.prompt)], continue: true };
   }
@@ -81,5 +81,5 @@ export function createSelfPromptDelivery(
       pending.timer = undefined;
     }
   }
-  return { accept, cancel, onBusy, onTurnEnd, onSettled };
+  return { accept, cancel, onBusy, observeTurn, onVacantTurn, onSettled };
 }

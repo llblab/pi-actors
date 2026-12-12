@@ -137,6 +137,7 @@ function runtimeHarness(options: {
   sendFailures?: number;
   sendError?: Error;
   onSend?: () => void;
+  onVacantTurn?: () => undefined;
   teardownFailed?: boolean;
 } = {}) {
   let activeContext: any;
@@ -176,6 +177,7 @@ function runtimeHarness(options: {
       };
     }) as any,
     deliveryDebounceMs: options.deliveryDebounceMs ?? 5,
+    onVacantTurn: options.onVacantTurn,
     getActiveContext: () => activeContext,
     notificationDelayMs: options.notificationDelayMs ?? 5,
     onCallbackError: (error) => {
@@ -541,6 +543,31 @@ test("Flat ordinary attention primes retained Trace and fences separate visible 
     retiredLoop.reconcile();
     assert.equal(next.notifications().length, 0);
     assert.deepEqual(harness.callbackFailures(), []);
+  } finally { harness.runtime.close(); }
+});
+
+test("self-prompt: only a proven vacant turn admits lower-priority delivery", async () => {
+  const ownerId = "notify-priority", flat = await flatSession(ownerId), active = staleContext(ownerId);
+  active.context.isIdle = () => false;
+  let vacancies = 0;
+  const harness = runtimeHarness({ onVacantTurn: () => { vacancies++; return undefined; } });
+  flat.start(harness, active.context);
+  const boundary = () => harness.runtime.onTurnEnd(completedBoundary(), active.context);
+  try {
+    assert.equal(boundary(), undefined);
+    assert.equal(vacancies, 1);
+    const dir = await flat.terminal("pending", "notify-priority-generation");
+    appendRunTraceEvent(dir, { kind: "checkpoint", attention: "steer", summary: "first" });
+    assert.equal(boundary(), undefined);
+    assert.equal(harness.sentMessages()[0]?.options.deliverAs, "steer");
+    assert.equal(vacancies, 1);
+    harness.runtime.projectContext([harness.sentMessages()[0].message], active.context);
+    const completion = boundary()!.entries![0] as any;
+    assert.equal(completion.customType, "pi-actors-run-batch");
+    assert.equal(vacancies, 1);
+    active.setSessionBranch([{ ...completion, id: "disputed", parentId: null, content: "conflict" }]);
+    assert.equal(boundary(), undefined);
+    assert.equal(vacancies, 1);
   } finally { harness.runtime.close(); }
 });
 

@@ -43,7 +43,7 @@ test("self-prompt: stale scope, abort, higher priority delivery, input or cancel
     const ctx = { isIdle: () => true, hasPendingMessages: () => changed && action === "input" } as never;
     const slot = createSelfPromptDelivery(() => assert.fail(action), () => action === "completion");
     slot.accept(next, () => !changed || action !== "stale");
-    if (action === "abort") slot.onTurnEnd({ ...boundary, outcome: "aborted" } as never, ctx, false);
+    if (action === "abort") slot.observeTurn({ ...boundary, outcome: "aborted" } as never, ctx);
     slot.onSettled(ctx, action === "settled-busy");
     changed = true;
     if (action === "cancel") slot.cancel();
@@ -132,6 +132,38 @@ for (const variant of ["source", "compiled"]) {
       assert.equal(sent[0].message.display, true);
       assert.match(sent[0].message.content, /one wake$/);
       assert.deepEqual(inventory(), before);
+      await assert.rejects(call(name, { prompt: "idle" }), /active work/);
+      for (const outcome of ["aborted", "error"]) {
+        idle = false;
+        await call(name, { prompt: outcome });
+        fire("turn_end", { ...boundary, outcome });
+        idle = true;
+        await fire("agent_settled");
+        t.mock.timers.tick(3001);
+        assert.equal(sent.length, 1, outcome);
+      }
+      idle = false;
+      await call(name, { prompt: "cancel at settlement" });
+      idle = true;
+      await fire("agent_settled", { aborted: true });
+      t.mock.timers.tick(3001);
+      assert.equal(sent.length, 1);
+      idle = false;
+      await call(name, { prompt: "belongs to old session" });
+      idle = true;
+      await fire("agent_settled");
+      const replacement = { ...ctx, sessionManager: { getSessionId: () => `new-${variant}` } };
+      await handlers.get("session_start")!({ reason: "new" }, replacement);
+      try {
+        t.mock.timers.tick(3001);
+        assert.equal(sent.length, 1);
+        idle = false;
+        await tools.get(name).execute("new-request", { prompt: "pending at quit" }, undefined, undefined, replacement);
+        idle = true;
+        await handlers.get("agent_settled")!({}, replacement);
+      } finally { await handlers.get("session_shutdown")!({ reason: "quit" }, replacement); }
+      t.mock.timers.tick(3001);
+      assert.equal(sent.length, 1);
     } finally { await fire("session_shutdown", { reason: "quit" }); }
   });
 }

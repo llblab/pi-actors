@@ -30,15 +30,15 @@ export function createSelfPromptDelivery(send, flushHigherPriority) {
         pending = { request: { prompt, delivery, after_seconds }, current };
         return { accepted: true, delivery, replaced, ...(delivery === "followUp" ? { after_seconds: after_seconds ?? 3 } : {}) };
     }
-    function onTurnEnd(event, ctx, higherPriority) {
-        const slot = pending;
-        if (!slot)
-            return;
-        if (event.outcome !== "completed" || ctx.signal?.aborted || ctx.hasPendingMessages() || event.context.pendingMessages.length || !slot.current()) {
+    function observeTurn(event, ctx) {
+        if (pending && (event.outcome !== "completed" || ctx.signal?.aborted || ctx.hasPendingMessages() ||
+            event.context.pendingMessages.length || !pending.current()))
             cancel();
-            return;
-        }
-        if (slot.request.delivery !== "steer" || higherPriority || ctx.isIdle())
+    }
+    function onVacantTurn(event, ctx) {
+        const slot = pending;
+        if (!slot || slot.request.delivery !== "steer" || !slot.current() || ctx.signal?.aborted ||
+            ctx.isIdle() || ctx.hasPendingMessages() || pending !== slot)
             return;
         cancel();
         return { entries: [...event.entries, entry(slot.request.prompt)], continue: true };
@@ -80,5 +80,5 @@ export function createSelfPromptDelivery(send, flushHigherPriority) {
             pending.timer = undefined;
         }
     }
-    return { accept, cancel, onBusy, onTurnEnd, onSettled };
+    return { accept, cancel, onBusy, observeTurn, onVacantTurn, onSettled };
 }

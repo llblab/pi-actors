@@ -4,6 +4,7 @@
 
 ## 3.1.0: Declarative Inspector Actions
 
+- `Inspector`: Press `a` on Status to choose an explicitly declared action, edit required JSON and review before sending. Confirmation stays bound to the displayed Run and endpoint. Delivery is not handling; check request history instead of automatically retrying an uncertain send.
 - `Control`: Recipes can distinguish actions that need input from those that take none. Runs retain the declaration alongside ordered action names. Changing this contract prevents attachment to an incompatible active singleton. Existing string declarations still work without implying that an action needs no input.
 
 ## 3.0.0: Recursive Harness — From Skills to Agent Applications

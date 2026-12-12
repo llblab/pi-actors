@@ -1522,7 +1522,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["pi", ".*", 4],
       ["runs-controls", "^Run Control (journal distinguishes empty regular files from zero-sized nonregular descriptors|admission fails closed for malformed, stale, and oversized journals)$", 2],
       ["inspector-command", ".*", 1],
-      ["inspector-overlay", ".*", 53],
+      ["inspector-overlay", ".*", 54],
       ["trace-projection", ".*", 12],
       ["session-evidence", ".*", 7],
       ["execution-sessions", ".*", 4],

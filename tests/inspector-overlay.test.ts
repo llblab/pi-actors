@@ -293,6 +293,57 @@ test("Flat overlay never gives an old visible row or dialog the replacement Run'
   assert.equal(dispatched, 1, "A newly rendered row gets its own one-shot ticket");
 });
 
+test("Status Actions require a reviewed one-shot choice and preserve original ownership", async t => {
+  const { root, stateDir } = await fixture("running");
+  const path = join(stateDir, "run.json");
+  const meta = { ...JSON.parse(await readFile(path, "utf8")), control: ["pause", "seek", "legacy"],
+    control_inputs: { pause: "none", seek: "required" } };
+  await writeFile(path, JSON.stringify(meta));
+  await writeFile(join(stateDir, "endpoint.json"), JSON.stringify({ run_instance_id: "generation-a", type: "fifo",
+    path: "/fake", readiness: "listener_open_v1", ready_at: "2026-01-01T00:00:03.000Z" }));
+  const sent: unknown[] = [];
+  const instance = new ActorInspectorOverlay({ done() {}, theme,
+    tui: { requestRender() {}, terminal: { rows: 11 } } as unknown as TUI,
+    direct: { isCurrent: () => true, observeList: () => Inspector.observeDirectActorInspectorList(root, "owner", () => true,
+      undefined, async (_dir, request) => {
+        sent.push(request);
+        return { ...request, run: "demo", delivery: "delivered" };
+      }) } });
+  t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
+  const key = (...keys: string[]) => keys.forEach(data => instance.handleInput(data));
+  const frame = (width = 60) => instance.render(width).map(stripTerminalSequences).join("\n");
+  const down = "\x1b[B", right = "\x1b[C", esc = "\x1b", enter = "\r";
+  key(down, right, right);
+  assert.match(frame(24), /a Actions/);
+  key("a");
+  assert.match(frame(), /> pause/);
+  key(enter, "y");
+  assert.match(frame(), /Confirm action/);
+  key(enter);
+  assert.equal(sent.length, 0);
+  frame(); key("a", down, enter, "k", enter);
+  assert.match(frame(), /non-null JSON/);
+  key(esc); frame(); key("a", down, enter, "\x1b[200~\x1b[31mred\x1b[201~");
+  assert.match(frame(), /escaped JSON/);
+  key(esc); frame(); key("a", down, enter, '\x1b[200~"' + "x".repeat(240) + '"\x1b[201~', enter);
+  assert.match(frame(24), /review/);
+  key("y");
+  assert.equal(sent.length, 0, "A clipped preview cannot authorize dispatch");
+  key(esc); frame(); key("a", down, enter, "0", enter);
+  assert.match(frame(24), /Input: 0/);
+  key("y", "y");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, [{ action: "seek", input: 0, run_instance_id: "generation-a" }]);
+  assert.match(frame(), /Delivered/);
+  key(esc); frame(); key("a", enter);
+  assert.match(frame(), /Action: pause/);
+  await writeFile(path, JSON.stringify({ ...meta, run_instance_id: "replacement" }));
+  instance.invalidate();
+  key("y");
+  assert.equal(sent.length, 1);
+  assert.match(frame(), /Not sent/);
+});
+
 test("Status overview exposes the existing fenced Kill without granting Control request actuation", async t => {
   const { root, stateDir } = await fixture("running");
   const original = JSON.parse(await readFile(join(stateDir, "run.json"), "utf8"));

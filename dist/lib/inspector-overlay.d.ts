@@ -33,6 +33,8 @@ export declare class ActorInspectorOverlay {
     private feedbackPageRows;
     private inspectorFrame?;
     private focus;
+    private actionDialog?;
+    private shownActions?;
     private killConfirmation?;
     private killDialogChoice;
     private killDialogScroll;
@@ -70,6 +72,9 @@ export declare class ActorInspectorOverlay {
     private openSourceSelector;
     private cycleTraceSource;
     private requestKill;
+    private handleActionInput;
+    private finishAction;
+    private renderActionDialog;
     private handleKillInput;
     private confirmKill;
     private renderKillDialog;
@@ -105,7 +110,7 @@ export declare class ActorInspectorOverlay {
     private documentProjection;
     private wrapDocument;
     private keyHints;
-    private statusKillHint;
+    private statusActionHints;
     private renderKeyHints;
     private statusColor;
     private footerBorder;

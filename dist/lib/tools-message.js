@@ -5,6 +5,7 @@
  */
 import * as AsyncRuns from "./async-runs.js";
 import * as Control from "./control.js";
+import { controlInputMismatch, readControlInputs } from "./recipe-control.js";
 import { readCoreToolRecipe } from "./recipes-references.js";
 import * as Schema from "./schema.js";
 import * as ToolsAccess from "./tools-access.js";
@@ -172,12 +173,17 @@ export function createControlToolDefinition() {
                             key: "available_actions", values: declared,
                         }));
                     }
+                    const inputMode = readControlInputs(declared, status.control_inputs)[request.action];
+                    const mismatch = controlInputMismatch(inputMode, request.input);
+                    if (mismatch)
+                        throw new Error(controlGuardText(request, mismatch));
                     try {
                         result = await AsyncRuns.sendRunControl(runAddress, {
                             action: request.action,
                             ...(request.input !== undefined ? { input: request.input } : {}),
                             run_instance_id: runInstanceId,
                         }, {
+                            declared: { run, inputMode },
                             ...(typeof status.ownerId === "string"
                                 ? { ownerId: status.ownerId }
                                 : {}),

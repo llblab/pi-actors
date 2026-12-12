@@ -12,4 +12,7 @@ export declare function resolveRecipeControl(value: unknown): {
     control?: string[];
     control_inputs?: ControlInputs;
 };
+/** Persisted names remain authoritative. Input metadata can only narrow them. */
+export declare function readControlInputs(actions: readonly string[], raw: unknown): Readonly<ControlInputs>;
+export declare function controlInputMismatch(mode: ControlInputMode | undefined, input: unknown): "Control action requires input" | "Control action takes no input" | undefined;
 export declare function assertRecipeHasNoMailbox(recipe: Record<string, unknown>): void;

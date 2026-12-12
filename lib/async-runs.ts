@@ -42,6 +42,7 @@ import { RUN_LAUNCH_REQUEST_BODY_MAX_BYTES, RUN_LAUNCH_REQUEST_MAX, RUN_RECORD_R
 import * as Paths from "./paths.ts";
 import { encodeEmptyRunDeliveryJournal, observeDirectOrdinaryRunDeliveryJournal } from "./run-delivery.ts";
 import * as RunDeliveryLineage from "./run-delivery-lineage.ts";
+import { normalizeRecipeControl, readControlInputs, controlInputMismatch, type ControlInputMode } from "./recipe-control.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import {
@@ -69,6 +70,7 @@ import * as RunsIndex from "./runs-index.ts";
 import * as RunsParentTeardown from "./runs-parent-teardown.ts";
 import {
   deliverRunControl,
+  observeRunControlEndpoint,
   type DeliverRunControlOptions,
   type DeliverRunControlRequest,
 } from "./runs-control-delivery.ts";
@@ -1128,6 +1130,7 @@ export type {
 
 export interface SendRunControlOptions extends DeliverRunControlOptions {
   ownerId?: string;
+  declared?: { run: string; inputMode?: ControlInputMode; selectionCurrent?: () => boolean };
 }
 
 export async function sendRunControl(
@@ -1165,6 +1168,23 @@ export async function sendRunControl(
         new Error(`Run process identity ${identity.status}: ${run}`),
         { reason: `process_identity_${identity.status}` },
       );
+    }
+    // Public callers select a declaration before locking. Recheck it against
+    // this generation; an Inspector ticket additionally binds the visible row.
+    const expected = options.declared;
+    if (expected) {
+      const actions = normalizeRecipeControl(status.control) ?? [];
+      const mode = readControlInputs(actions, status.control_inputs)[request.action];
+      if (run !== expected.run || !actions.includes(request.action) || mode !== expected.inputMode)
+        throw new Error("Control declaration changed");
+      const mismatch = controlInputMismatch(mode, request.input);
+      if (mismatch) throw new Error(mismatch);
+      if (expected.selectionCurrent) {
+        const endpoint = observeRunControlEndpoint(stateDir, request.run_instance_id);
+        if (!mode || endpoint.state !== "observed" || !endpoint.openedAt ||
+            !expected.selectionCurrent() || !endpoint.unchanged())
+          throw new Error("Control selection or readiness unavailable");
+      }
     }
     return await deliverRunControl(run, stateDir, request, options);
   } catch (error) {

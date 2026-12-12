@@ -4,6 +4,7 @@
  */
 import { type CommandTemplateActorProfile, type CommandTemplateFailureScope, type CommandTemplateValue } from "./command-templates.ts";
 import { type CurrentPolicyProvenance } from "./model-context.ts";
+import { type ControlInputMode } from "./recipe-control.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import { type RunArtifactDeclaration } from "./runs-artifacts.ts";
 import { RUN_OUTCOME_PROTOCOL } from "./runs-outcomes.ts";
@@ -164,6 +165,11 @@ export declare function teardownDirectSessionRuns(root: string, ownerId: string,
 export type { DeliverRunControlOptions, DeliverRunControlRequest, } from "./runs-control-delivery.ts";
 export interface SendRunControlOptions extends DeliverRunControlOptions {
     ownerId?: string;
+    declared?: {
+        run: string;
+        inputMode?: ControlInputMode;
+        selectionCurrent?: () => boolean;
+    };
 }
 export declare function sendRunControl(stateDir: string, request: DeliverRunControlRequest, options?: SendRunControlOptions): Promise<Record<string, unknown>>;
 export { getRunProcessSignalPlan } from "./runs-control.ts";

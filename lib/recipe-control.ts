@@ -66,6 +66,26 @@ export function resolveRecipeControl(value: unknown): { control?: string[]; cont
   return { control, ...(Object.keys(inputs).length ? { control_inputs: inputs } : {}) };
 }
 
+/** Persisted names remain authoritative. Input metadata can only narrow them. */
+export function readControlInputs(actions: readonly string[], raw: unknown): Readonly<ControlInputs> {
+  const inputs: ControlInputs = Object.create(null);
+  if (raw !== undefined) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid Control input declarations");
+    for (const [action, mode] of Object.entries(raw)) {
+      if (!actions.includes(action) || (mode !== "none" && mode !== "required"))
+        throw new Error("Invalid Control input declarations");
+      inputs[action] = mode;
+    }
+  }
+  return Object.freeze(inputs);
+}
+
+export function controlInputMismatch(mode: ControlInputMode | undefined, input: unknown) {
+  if (mode === "none" && input !== undefined) return "Control action takes no input";
+  if (mode === "required" && (input === undefined || input === null)) return "Control action requires input";
+  return undefined;
+}
+
 export function assertRecipeHasNoMailbox(recipe: Record<string, unknown>): void {
   if (Object.hasOwn(recipe, "mailbox")) {
     throw new Error(

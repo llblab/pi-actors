@@ -8,13 +8,13 @@
   },
   "control": [
     "enqueue",
-    "claim",
+    { "action": "claim", "input": "required" },
     "complete",
     "fail",
-    "acquire",
-    "renew",
-    "release",
-    "stop"
+    { "action": "acquire", "input": "required" },
+    { "action": "renew", "input": "required" },
+    { "action": "release", "input": "required" },
+    { "action": "stop", "input": "none" }
   ],
   "artifacts": {
     "queue": "{state_dir}/queue.json",

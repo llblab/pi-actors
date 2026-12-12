@@ -9,6 +9,9 @@ import test, { type TestContext } from "node:test";
 
 import { observeDirectActorInspectorList, readNamedDirectRunEvidence } from "../lib/inspector.ts";
 import { directRunSessionPaths } from "../lib/paths.ts";
+import { sendRunControl } from "../lib/async-runs.ts";
+import { readProcessIdentity } from "../lib/runs-process.ts";
+import { readResolvedRecipeConfig } from "../lib/recipes-references.ts";
 import { deliverRunControl } from "../lib/runs-control-delivery.ts";
 import { claimRunStateDirectory } from "./fixtures/run-directory.ts";
 import { observeFixtureBirth, requireFreshFixtureAbsence, throwFixtureErrors, type FixtureBirth } from "./fixtures/runner-completion.ts";
@@ -174,8 +177,18 @@ test("resource-locker consumes exact Controls and emits Trace", {
     const endpoint = JSON.parse(await readFile(endpointPath, "utf8"));
     assert.equal(endpoint.run_instance_id, "generation-a");
     assert.equal(endpoint.type, "fifo");
-    const list = observeDirectActorInspectorList(root, ownerId, () => true);
-    assert.deepEqual(list.readControl(list.items[0]!)?.readiness, { state: "listener_open_recorded", at: endpoint.ready_at });
+    // The fixture owns the foreground service. Capture its identity only after
+    // listener readiness, and use the exact packaged Recipe for the ticket.
+    const recipe = readResolvedRecipeConfig(join(script, "../../recipes/resource-locker.json"));
+    assert.deepEqual(recipe?.control, control);
+    const process_identity = readProcessIdentity(child.pid!);
+    assert.ok(process_identity);
+    await writeFile(join(stateDir, "run.json"), JSON.stringify({ run, state_dir: stateDir,
+      run_instance_id: "generation-a", ownerId, delivery_owner_id: ownerId, control,
+      control_inputs: recipe?.control_inputs, pid: child.pid, process_identity }));
+    const list = observeDirectActorInspectorList(root, ownerId, () => true, undefined, sendRunControl);
+    const view = list.readControl(list.items[0]!)!;
+    assert.deepEqual(view?.readiness, { state: "listener_open_recorded", at: endpoint.ready_at });
     await deliverRunControl("resource-locker", stateDir, {
       action: "enqueue",
       input: {
@@ -186,11 +199,11 @@ test("resource-locker consumes exact Controls and emits Trace", {
       },
       run_instance_id: "generation-a",
     });
-    await deliverRunControl("resource-locker", stateDir, {
-      action: "claim",
-      input: { owner: "worker-a" },
-      run_instance_id: "generation-a",
-    });
+    assert.equal(view.prepareAction?.("complete"), undefined);
+    const claim = view.prepareAction?.("claim");
+    assert.ok(claim);
+    assert.equal(await claim.confirm({ owner: "worker-a" }), "delivered");
+    assert.equal(await claim.confirm({ owner: "worker-a" }), "rejected");
     await waitForTrace(stateDir, "lock.assigned");
     await deliverRunControl("resource-locker", stateDir, {
       action: "renew",

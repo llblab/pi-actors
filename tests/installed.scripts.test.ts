@@ -1208,7 +1208,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
     assert.equal("template" in loaded.music.registration, false);
     assert.deepEqual(JSON.parse(await readFile(join(packageDir, "dist", "skills", "music-player", "recipes", "playback.json"), "utf8")).control, [
       "play", "pause", "resume", "toggle", "next", "previous", "seek", "volume", "stop", "status",
-    ]);
+    ].map(action => ({ action, input: ["volume", "seek"].includes(action) ? "required" : "none" })));
     assert.deepEqual(loaded.music.authoredWrapper, {
       description: "Control local music from the maintained Music Player Recipe.",
       defaults: { loop: false, player: "ffplay", source: sourceDir },

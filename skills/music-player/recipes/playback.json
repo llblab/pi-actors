@@ -14,16 +14,16 @@
     "player": "auto"
   },
   "control": [
-    "play",
-    "pause",
-    "resume",
-    "toggle",
-    "next",
-    "previous",
-    "seek",
-    "volume",
-    "stop",
-    "status"
+    { "action": "play", "input": "none" },
+    { "action": "pause", "input": "none" },
+    { "action": "resume", "input": "none" },
+    { "action": "toggle", "input": "none" },
+    { "action": "next", "input": "none" },
+    { "action": "previous", "input": "none" },
+    { "action": "seek", "input": "required" },
+    { "action": "volume", "input": "required" },
+    { "action": "stop", "input": "none" },
+    { "action": "status", "input": "none" }
   ],
   "template": "{skill_dir}/scripts/playback.mjs play {source} {loop} {volume} {player} {state_dir}"
 }

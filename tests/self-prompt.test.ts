@@ -270,10 +270,10 @@ for (const variant of ["source", "compiled"]) {
       assert.equal(statuses.at(-1), undefined);
       idle = false;
       await call(name, { prompt: "cancel me" });
-      assert.equal(statuses.at(-1), "warning:∞1/1");
+      assert.equal(statuses.at(-1), "dim:[warning:∞1/1dim:]");
       idle = true;
       await fire("agent_settled", { aborted: false });
-      assert.equal(statuses.at(-1), "dim:!3.0s");
+      assert.equal(statuses.at(-1), "dim:[dim:!3.0sdim:]");
       fire("input", { source: "extension", text: "stop" });
       assert.equal(statuses.at(-1), undefined);
       t.mock.timers.tick(3001);
@@ -283,7 +283,7 @@ for (const variant of ["source", "compiled"]) {
       await assert.rejects(call(name, { prompt: "invalid", delay: 60 }), /milliseconds/);
       idle = true;
       await fire("agent_settled", { aborted: false });
-      assert.equal(statuses.at(-1), "dim:!60.0s");
+      assert.equal(statuses.at(-1), "dim:[dim:!60.0sdim:]");
       t.mock.timers.tick(59999);
       assert.equal(sent.length, 0);
       t.mock.timers.tick(1);
@@ -291,11 +291,11 @@ for (const variant of ["source", "compiled"]) {
       assert.deepEqual(sent[0].options, { deliverAs: "followUp", triggerTurn: true });
       assert.equal(sent[0].message.display, true);
       assert.match(sent[0].message.content, /one wake$/);
-      assert.equal(statuses.at(-1), "warning:∞1/1");
+      assert.equal(statuses.at(-1), "dim:[warning:∞1/1dim:]");
       idle = false;
       fire("agent_start");
       fire("message_start", { message: { role: "custom", ...sent[0].message } });
-      assert.equal(statuses.at(-1), "dim:∞1/1");
+      assert.equal(statuses.at(-1), "dim:[dim:∞1/1dim:]");
       idle = true;
       await fire("agent_settled", { aborted: false });
       assert.equal(statuses.at(-1), undefined);
@@ -312,7 +312,7 @@ for (const variant of ["source", "compiled"]) {
       }
       idle = false;
       await call(name, { prompt: "cancel at settlement" });
-      assert.equal(statuses.at(-1), "warning:∞1/2");
+      assert.equal(statuses.at(-1), "dim:[warning:∞1/2dim:]");
       idle = true;
       await fire("agent_settled", { aborted: true });
       t.mock.timers.tick(3001);
@@ -337,7 +337,7 @@ for (const variant of ["source", "compiled"]) {
         const reloaded = await tools.get(alias).execute("reload", { prompt: "still specialized" }, undefined, undefined, replacement);
         assert.equal(reloaded.details.delay_ms, 60000);
         await tools.get(name).execute("new-request", { prompt: "pending at quit" }, undefined, undefined, replacement);
-        assert.equal(statuses.at(-1), "warning:∞1/1");
+        assert.equal(statuses.at(-1), "dim:[warning:∞1/1dim:]");
         idle = true;
         await handlers.get("agent_settled")!({ aborted: false }, replacement);
       } finally { await handlers.get("session_shutdown")!({ reason: "quit" }, replacement); }

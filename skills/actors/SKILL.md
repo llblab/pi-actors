@@ -97,7 +97,13 @@ Existing recipes win. To keep a default off, use [disable](./references/persiste
 
 Only the coordinator can request a self-prompt during active work. Call the installed tool with literal `prompt` text. `followUp` requires Pi ≥1.1.0; on older hosts leave a checkpoint without claiming continuation. It waits for confirmed non-aborted settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary.
 
-A new accepted request replaces the pending one. Observed input or shutdown cancels it. Hosts without a settled abort flag may miss a late cancellation. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
+A new accepted request replaces the pending one. Observed input or shutdown cancels it. Without an explicit non-aborted settlement, the host cannot trigger a follow-up. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
+
+### Compact handoffs
+
+When the recipient has the relevant pi-grow-loop Skills, prefer their vocabulary for change requests, delegation and Notify checkpoints. For one pass: `while true grow + drying — simplify the importer and support CSV; preserve JSON; run importer tests; report and stop.` For an authorized coordinator loop: `Resume drying loop on the importer. CSV passed; check duplicate parsing next. Stop on no gain. No push.`
+
+Keep the target, verified progress, next check and limits explicit. Without those Skills, describe the work directly. A prompt grants no new authority; only the coordinator may request a successor.
 
 ## Launches from inside an Actor
 

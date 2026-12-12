@@ -158,9 +158,10 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
         const markers = Array.from({ length: shown }, (_, index) => index === display.frame ? "▶" : "▷").join(" ");
         parts.push(ui.theme.fg("dim", markers + (display.count > shown ? ` +${display.count - shown}` : "")));
       }
+      const status = parts.length ? ui.theme.fg("dim", "[") + parts.join("  ") + ui.theme.fg("dim", "]") : undefined;
       if (activityDisplay !== display) return;
       if (!current()) { clearActivity(display); return; }
-      ui.setStatus("zz-pi-actors-runs", parts.join("  "));
+      ui.setStatus("zz-pi-actors-runs", status);
     } catch { clearActivity(display); } // Rendering cannot stop delivery or teardown.
   };
   const showActivity = (ctx: Pi.ExtensionContext, count: number, current: () => boolean, prompt?: SelfPromptActivity): void => {

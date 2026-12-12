@@ -6,7 +6,7 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
-- **3.1.0 — Declarative Inspector actions:** advance the [Inspector plan](#declarative-inspector-actions) in validated passes. Section 1 owns release verification. F1.8 tracks completion-scalar compatibility separately.
+- **3.1.0 — Declarative Inspector actions:** U1.8 owns the live Status Actions check; section 1 owns release verification. Keep aliases (H3.3), S1 and supervision separate.
 - **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
@@ -44,11 +44,6 @@ Exit: Real loaded rendering is checked separately from source/headless/native pr
 - [ ] **U1.6 — Retest loaded read-only Control utility.** After separately authorized reload, verify recorded readiness/actions/queue diagnostics, status-first request rows and Enter→redacted YAML on terminal/phone. Check empty/partial history, the20-parsed-record suffix, narrow/low viewports, refresh selection and generation replacement without new Trace reads or actions. Preserve actual status/timestamps and existing Kill guards. Source/compiled/review acceptance is not already-loaded-host proof; no command submission, automatic replay or new protocol.
 - [ ] **U1.8 — Observe Status Actions on a loaded candidate.** Verify narrow and wide input review, cancellation and recorded outcomes with a disposable service. Confirm the request browser stays read-only and Kill stays separate. Requires operator authorization.
 - [ ] **U1.7 — Check the combined terminal indicator on a loaded host.** After separately authorized reload, verify the [Notify prefix and Run markers](docs/async-runs.md#status-and-terminal-reconciliation) together and separately, including warning/dim colors, narrow footer, cancellation, blink cadence and clearing. SDK tests with a simulated footer do not prove live rendering.
-
-### Declarative Inspector actions
-
-- [ ] **I1 — Verify packed replay.** Run the installed Control contract suite with the I4 package checks.
-- [ ] **I4 — Prove portability and converge.** Validate the final 3.1.0 candidate and reconcile release notes. Keep aliases (H3.3), S1 and supervision outside this release.
 
 ## 3. Session-wide completion index — future
 

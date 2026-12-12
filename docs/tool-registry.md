@@ -103,6 +103,8 @@ Ordinary tool registration resolves the effective delegated contract before pers
 
 User Recipes are the only file-discovered tool source. Invalid or disabled user entries fail closed. Active Skill Recipes remain exact components outside tool discovery. Spawn, registration, registry admission, schema derivation, and live inspection resolve against one immutable session context containing the current working directory and active Skills. Runtime reload watches the user Recipe root using that current context and converges after atomic changes; stale watcher generations cannot replace current registration state.
 
+A host declaration can outlive its binding. Before dispatch, a registered tool checks that its binding is current and active, then compares the effective Recipe under the invocation’s Skill snapshot with the registered contract. A changed or disabled definition is refused, not silently substituted. Re-registration and session replacement invalidate saved handlers even when the same definition returns. This check covers command execution, Run requests (including forwarding) and Notify; it does not cancel work already admitted or lock files against subsequent edits.
+
 Skill component resolution is fail-soft: an exact valid identity resolves even when an unrelated component is invalid, and a failing resolution states why.
 
 The registration receipt reports whether the tool is callable and at which boundary it stopped, and a failing call states its reason. There is no separate registry inspection tool.

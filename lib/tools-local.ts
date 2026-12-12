@@ -151,6 +151,7 @@ function formatRuntimeToolArgumentError(
 export function createRuntimeToolDefinition(
   cfg: RegisteredTool,
   exec: Execution.RegisteredToolExec,
+  assertCurrent?: (context: RecipesContext.RecipeResolutionContext | undefined, source?: Record<string, unknown>) => void,
 ): any {
   let description = cfg.description;
   const paramSchema: Record<string, JsonSchema> = {};
@@ -232,8 +233,11 @@ export function createRuntimeToolDefinition(
               `Recipe launch rejected because its source is missing or invalid: ${cfg.sourcePath}. Reload recipe tools after correcting the source.`,
             );
           }
+          if (source.disabled === true) throw new Error("Recipe tool is disabled.");
+          return source;
         };
-        if (!isAsyncRecipe) requireReadableSource();
+        if (assertCurrent) assertCurrent(ctx.recipeResolutionContext, requireReadableSource());
+        else if (!isAsyncRecipe) requireReadableSource();
         if (cfg.recipe?.native?.operation === "notify") {
           if (signal?.aborted || !ctx.requestSelfPrompt) throw new Error("Self-prompt delivery unavailable");
           const input = params as Record<string, unknown>;
@@ -286,7 +290,7 @@ export function createRuntimeToolDefinition(
           dispatchEntered = true;
           const forwarded = forwardToolRunRequest(startParams, ctx, values);
           if (forwarded) return ToolsResponse.nestedLaunchResult(forwarded);
-          requireReadableSource();
+          if (!assertCurrent) requireReadableSource();
           const meta = launchToolRun(startParams, ctx);
           const details = { ...meta, file_navigation: readRunFileNavigationForContext(meta, ctx) };
           return {

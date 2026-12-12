@@ -57,6 +57,7 @@ export interface RecipeRegistryStatus {
     watched_root: string;
 }
 export interface ToolRegistryRuntime {
+    revokeUserTools(): void;
     ensureDefaultSkillTools(resolutionContext?: RecipeResolutionContext): void;
     getStatus(): RecipeRegistryStatus;
     getToolStatus(name: string): Record<string, unknown> | undefined;

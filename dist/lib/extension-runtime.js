@@ -64,6 +64,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
     let runUiRuntime;
     const selfPrompt = createSelfPromptDelivery(({ customType, content, display, details }) => pi.sendMessage({ customType, content, display, details }, { deliverAs: "followUp", triggerTurn: true }), ctx => runUiRuntime.flushCompletionBatch(ctx), activity => runUiRuntime.setSelfPromptActivity(activity));
     const closeActiveSessionRuntimes = () => {
+        runtime.revokeUserTools();
         selfPrompt.reset();
         const ownerId = activeRunOwnerId;
         activeRunContext = undefined;
@@ -267,6 +268,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             }
         },
         async onSessionStart(ctx, event) {
+            runtime.revokeUserTools();
             selfPrompt.reset();
             const ticket = {};
             sessionStartTicket = ticket;

@@ -2,7 +2,7 @@
 // not just what the extension registers. Never export prompt text or user paths.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readdirSync, realpathSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createAgentSessionServices, createAgentSessionFromServices, createAgentSessionRuntime,
@@ -89,7 +89,20 @@ try {
   const { session } = runtime;
   await session.bindExtensions({ onError: error => errors.push(error.error) });
   for (const phase of ["first", "reload"]) {
-    if (phase === "reload") await session.reload();
+    if (phase === "reload") {
+      // Supply invalid user state only after the clean first request. Neither
+      // protected names nor disguised core operations may add a new tool.
+      const root = join(agentDir, "recipes");
+      mkdirSync(root, { recursive: true });
+      const invalid = {
+        "actors_inspect.json": "{broken",
+        "actors_shadow.json": JSON.stringify({ template: "actors/inspect" }),
+        "actors_inactive.json": JSON.stringify({ template: "unavailable/query" }),
+      };
+      for (const [file, bytes] of Object.entries(invalid)) writeFileSync(join(root, file), bytes, { flag: "wx" });
+      await session.reload();
+      for (const [file, bytes] of Object.entries(invalid)) assert.equal(readFileSync(join(root, file), "utf8"), bytes);
+    }
     await session.prompt("List this session's Runs.");
     if (failure) throw failure;
     assert.equal(session.getLastAssistantText(), "Inspection confirmed");

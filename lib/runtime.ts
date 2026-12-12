@@ -63,6 +63,7 @@ export interface RecipeRegistryStatus {
 }
 
 export interface ToolRegistryRuntime {
+  revokeUserTools(): void;
   ensureDefaultSkillTools(resolutionContext?: RecipeResolutionContext): void;
   getStatus(): RecipeRegistryStatus;
   getToolStatus(name: string): Record<string, unknown> | undefined;
@@ -90,8 +91,9 @@ export function createAutoToolsRuntime(
   deps: ToolRegistryRuntimeDeps,
 ): ToolRegistryRuntime {
   const tools = new Map<string, Config.RegisteredTool>();
-  const runtimeToolFingerprints = new Map<string, string>();
-  const runtimeTools = new Set<string>();
+  // A fresh object fences A → B → A. Revoked names remain until discovery
+  // can deactivate only the declarations that the host still attributes to us.
+  const bindings = new Map<string, { fingerprint: string } | undefined>();
   // Host declarations survive deactivation; retain their observed provenance separately.
   const runtimeToolSources = new Map<string, string | undefined>();
   const recipeRoot = deps.recipeRoot ?? Paths.getRecipeRoot();
@@ -149,15 +151,12 @@ export function createAutoToolsRuntime(
     return "template";
   }
   function deactivateMissingRuntimeTools(activeNames: Set<string>): void {
-    const stale = [...runtimeTools].filter((name) => !activeNames.has(name));
+    const stale = [...bindings.keys()].filter((name) => !activeNames.has(name));
     if (stale.length === 0) return;
     const hostTools = deps.getAllTools?.();
     const staleOwned = stale.filter((name) => !hostTools || hostTools.some((tool) =>
       tool.name === name && tool.sourceInfo?.path === runtimeToolSources.get(name)));
-    for (const name of stale) {
-      runtimeTools.delete(name);
-      runtimeToolFingerprints.delete(name);
-    }
+    for (const name of stale) bindings.delete(name);
     if (!deps.getActiveTools || !deps.setActiveTools) return;
     const staleSet = new Set(staleOwned);
     deps.setActiveTools(
@@ -175,15 +174,33 @@ export function createAutoToolsRuntime(
       host_registered: hostRegistered,
     };
   }
-  function registerRuntimeTool(cfg: Config.RegisteredTool): RuntimeToolActivation {
+  function registerRuntimeTool(cfg: Config.RegisteredTool, reuse = false): RuntimeToolActivation {
     const blocker = getToolNameBlocker(cfg.name);
     if (blocker) throw new Error(blocker);
     const fingerprint = getToolFingerprint(cfg);
-    if (runtimeToolFingerprints.get(cfg.name) !== fingerprint) {
-      deps.registerTool(ToolsLocal.createRuntimeToolDefinition(cfg, deps.exec));
-      runtimeTools.add(cfg.name);
-      runtimeToolSources.set(cfg.name, deps.getAllTools?.().find((tool) => tool.name === cfg.name)?.sourceInfo?.path);
-      runtimeToolFingerprints.set(cfg.name, fingerprint);
+    const name = cfg.name;
+    // Only an uninterrupted discovery pass can reuse a declaration. Explicit
+    // re-registration (including a re-enable or rollback) gets a fresh handle.
+    if (!reuse || bindings.get(name)?.fingerprint !== fingerprint) {
+      const binding = { fingerprint };
+      const assertCurrent = (context: RecipeResolutionContext | undefined, source?: Record<string, unknown>) => {
+        const current = () => bindings.get(name) === binding && tools.has(name);
+        if (!current()) throw new Error("Stale Recipe tool binding.");
+        const activation = activationFor(name);
+        if ((deps.getAllTools && !activation.host_registered) || (deps.getActiveTools && !activation.active_tool) || getToolNameBlocker(name))
+          throw new Error("Recipe tool is inactive or stale; check the current session's tools.");
+        // Compare, never substitute: the original schema and executor are inseparable.
+        // Reuse the invocation's Skill snapshot and the already-read wrapper, not ambient discovery.
+        if (cfg.sourcePath && context && source) {
+          const observed = RecipesDiscovery.admitUserRecipe(cfg.sourcePath, context, source);
+          if (!observed.tool || getToolFingerprint(observed.tool) !== fingerprint)
+            throw new Error("Recipe tool changed or is unavailable; check the active definition before calling again.");
+        }
+        if (!current()) throw new Error("Stale Recipe tool binding.");
+      };
+      deps.registerTool(ToolsLocal.createRuntimeToolDefinition(cfg, deps.exec, assertCurrent));
+      runtimeToolSources.set(name, deps.getAllTools?.().find(tool => tool.name === name)?.sourceInfo?.path);
+      bindings.set(name, binding);
     }
     if (deps.getActiveTools && deps.setActiveTools) {
       deps.setActiveTools([
@@ -299,6 +316,7 @@ export function createAutoToolsRuntime(
       },
     ]);
     warnings.push(...discovered.diagnostics);
+    const previous = new Set(tools.keys());
     tools.clear();
     for (const entry of discovered.active.values()) {
       try {
@@ -316,9 +334,10 @@ export function createAutoToolsRuntime(
       if (blocker) {
         warnings.push(blocker);
         tools.delete(cfg.name);
+        bindings.delete(cfg.name);
         continue;
       }
-      registerRuntimeTool(cfg);
+      registerRuntimeTool(cfg, previous.has(cfg.name));
     }
     status.active_tool_count = tools.size;
     status.last_scan_at = new Date().toISOString();
@@ -335,6 +354,10 @@ export function createAutoToolsRuntime(
     }
   }
   return {
+    revokeUserTools() {
+      tools.clear();
+      for (const name of bindings.keys()) bindings.set(name, undefined);
+    },
     ensureDefaultSkillTools,
     getStatus: () => ({
       ...status,

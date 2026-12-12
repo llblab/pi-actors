@@ -97,7 +97,7 @@ function formatRuntimeToolArgumentError(cfg, error, required, includeRunId) {
     const header = runtimeToolUsageMetadata(cfg, required, includeRunId);
     return new Error(ToolsResponse.withLeadingLineBreak(ToolsResponse.frameMetadataDocument(header, `Invalid arguments for tool "${cfg.name}": ${message}\n\n${formatRuntimeToolUsageHint(cfg, required, includeRunId)}`)));
 }
-export function createRuntimeToolDefinition(cfg, exec) {
+export function createRuntimeToolDefinition(cfg, exec, assertCurrent) {
     let description = cfg.description;
     const paramSchema = {};
     const required = [];
@@ -165,8 +165,13 @@ export function createRuntimeToolDefinition(cfg, exec) {
                     if (!source || Array.isArray(source)) {
                         throw new Error(`Recipe launch rejected because its source is missing or invalid: ${cfg.sourcePath}. Reload recipe tools after correcting the source.`);
                     }
+                    if (source.disabled === true)
+                        throw new Error("Recipe tool is disabled.");
+                    return source;
                 };
-                if (!isAsyncRecipe)
+                if (assertCurrent)
+                    assertCurrent(ctx.recipeResolutionContext, requireReadableSource());
+                else if (!isAsyncRecipe)
                     requireReadableSource();
                 if (cfg.recipe?.native?.operation === "notify") {
                     if (signal?.aborted || !ctx.requestSelfPrompt)
@@ -225,7 +230,8 @@ export function createRuntimeToolDefinition(cfg, exec) {
                     const forwarded = forwardToolRunRequest(startParams, ctx, values);
                     if (forwarded)
                         return ToolsResponse.nestedLaunchResult(forwarded);
-                    requireReadableSource();
+                    if (!assertCurrent)
+                        requireReadableSource();
                     const meta = launchToolRun(startParams, ctx);
                     const details = { ...meta, file_navigation: readRunFileNavigationForContext(meta, ctx) };
                     return {

@@ -107,6 +107,7 @@ export function createActorExtensionRuntime(
     activity => runUiRuntime.setSelfPromptActivity(activity),
   );
   const closeActiveSessionRuntimes = (): void => {
+    runtime.revokeUserTools();
     selfPrompt.reset();
     const ownerId = activeRunOwnerId;
     activeRunContext = undefined;
@@ -291,6 +292,7 @@ export function createActorExtensionRuntime(
       }
     },
     async onSessionStart(ctx, event) {
+      runtime.revokeUserTools();
       selfPrompt.reset();
       const ticket = {};
       sessionStartTicket = ticket;

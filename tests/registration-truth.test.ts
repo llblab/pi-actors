@@ -158,6 +158,85 @@ test("Retained host declarations allow Recipe restoration after discovery loss b
   }
 });
 
+test("Retained tool closures refuse stale bindings before command, launch or Notify dispatch", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-retained-tool-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const recipeRoot = join(root, "recipes"), source = join(root, "publisher");
+  await mkdir(recipeRoot);
+  await mkdir(join(source, "recipes"), { recursive: true });
+  const path = join(recipeRoot, "check.json");
+  const component = join(source, "recipes", "check.json");
+  const host = new Map<string, any>();
+  const calls: string[] = [];
+  let active: string[] = [];
+  const runtime = createAutoToolsRuntime({
+    configPath: join(root, "config.json"), recipeRoot, reservedToolNames: new Set(),
+    getAllTools: () => [...host.values()], getActiveTools: () => active,
+    setActiveTools: names => { active = names; },
+    registerTool: definition => host.set(definition.name, { ...definition, sourceInfo: { path: "actors" } }),
+    exec: async command => { calls.push(command); return { stdout: "ok", stderr: "", code: 0, killed: false }; },
+  });
+  const skills = [{ name: "publisher", baseDir: source }];
+  const context = (sources = skills) => createRecipeResolutionContext("retained", root, createActiveSkillRecipeContext(sources));
+  const ctx = { cwd: root, hasUI: false, ui: { notify() {} }, recipeResolutionContext: context(),
+    requestSelfPrompt() { calls.push("notify"); }, launchRun() { calls.push("launch"); } };
+  const load = () => runtime.loadTools(ctx, ctx.recipeResolutionContext);
+  const invoke = (tool: any) => tool.execute("retained", { prompt: "probe" }, undefined, undefined, ctx);
+  const saved = JSON.stringify({ template: "publisher/check" });
+  await writeFile(component, JSON.stringify({ template: "first" }));
+  await writeFile(path, saved);
+  load();
+  const first = host.get("check");
+  load();
+  assert.equal(first, host.get("check"), "a stable scan must not re-register");
+  await invoke(first);
+  await writeFile(path, JSON.stringify({ template: "publisher/check", disabled: true }));
+  await assert.rejects(invoke(first), /disabled|inactive|changed/i, "before the watcher scan");
+  await writeFile(path, saved);
+  await writeFile(component, JSON.stringify({ template: "second" }));
+  await assert.rejects(invoke(first), /changed|stale/i, "changed dependency before the scan");
+  load();
+  const second = host.get("check");
+  await assert.rejects(invoke(first), /changed|stale/i);
+  await invoke(second);
+  active = [];
+  await assert.rejects(invoke(second), /inactive|stale/i);
+  for (const unavailable of [[], [...skills, { name: "publisher", baseDir: join(root, "shadow") }]]) {
+    ctx.recipeResolutionContext = context(unavailable);
+    load();
+    assert.ok(!active.includes("check"));
+    await assert.rejects(invoke(second), /inactive|stale/i);
+    ctx.recipeResolutionContext = context();
+    load();
+    await assert.rejects(invoke(second), /stale/i, "an older handle cannot revive with the same fingerprint");
+  }
+  await invoke(host.get("check"));
+  for (const raw of [{ template: { native: "notify" } }, { async: true, template: "launch" }]) {
+    await writeFile(path, JSON.stringify(raw));
+    load();
+    const old = host.get("check");
+    await writeFile(path, JSON.stringify({ template: "different" }));
+    await assert.rejects(invoke(old), /changed|stale/i);
+    load();
+    await assert.rejects(invoke(old), /changed|stale/i);
+  }
+  const beforeDisable = host.get("check");
+  const mutation = { ...ctx, recipeResolutionContext: context() };
+  const registry = { configPath: join(root, "config.json"), recipeRoot, reservedToolNames: new Set<string>(),
+    getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; },
+    getToolNameBlocker: runtime.getToolNameBlocker, getTools: runtime.getTools, registerRuntimeTool: runtime.registerRuntimeTool,
+    notify() {} };
+  const toggle = (disabled: boolean) => executeRegisterTool({ name: "check", update: true, disabled }, mutation, registry);
+  await toggle(true);
+  await assert.rejects(invoke(beforeDisable), /disabled|inactive|stale/i);
+  await toggle(false);
+  await assert.rejects(invoke(beforeDisable), /stale/i, "immediate re-enable without a scan must not revive the old handler");
+  const last = host.get("check");
+  host.set("check", { name: "check", sourceInfo: { path: "foreign" } });
+  await assert.rejects(invoke(last), /inactive|stale|collision/i);
+  assert.deepEqual(calls, ["first", "second", "second"]);
+});
+
 test("Registration, status and host schema agree on free inputs with inferred, explicit and mixed defaults", async t => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-inputs-"));
   t.after(() => rm(root, { recursive: true, force: true }));

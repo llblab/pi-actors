@@ -204,12 +204,6 @@ Scope: `actors/notify` provides visible session-local delivery, independent of d
 
 Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship useful applications without requiring the kernel for standalone work. Let pi-actors construct its own tool surface through Recipes. Keep host policy and execution semantics native. Existing [registration](docs/tool-registry.md) and [input contracts](docs/template-recipes.md) remain authoritative until each change is verified.
 
-### H2 — Converge projection and prove compatibility
-
-Exit: the protected core and user tools reuse every compatible contract and projection step without coupling recovery to a healthy user registry.
-
-- [ ] **H2.3 — Exercise recovery across host lifetimes.** Replay invalid user state, missing or replaced package resources, inactive and shadowed Skills, reload and restricted tool lists on supported source and installed SDKs. Verify no partial or duplicate core registration, no stale callable wrapper, and no authority gained by alternate names. Include registry rollback, nested forwarding, generation-fenced Control and self-prompt cancellation.
-
 ### H3 — Earn composition through applications
 
 - [ ] **H3.1 — Standalone Skill proof.** Use an existing script-backed Skill to demonstrate CLI without Pi, a one-off Recipe, a bound tool and use as a component. Compare outputs and refusal behavior on identical disposable inputs. Verify no script dependency on the registry, no extra model, no installation needed for one-off use. Keep the optional human view independent.

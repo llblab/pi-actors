@@ -315,11 +315,18 @@ for (const variant of ["source", "compiled"]) {
       idle = true;
       await fire("agent_settled");
       const replacement = { ...ctx, sessionManager: { getSessionId: () => `new-${variant}` } };
+      const previous = tools.get(alias);
       await handlers.get("session_start")!({ reason: "new" }, replacement);
       try {
         t.mock.timers.tick(3001);
         assert.equal(sent.length, 1);
         idle = false;
+        const staleCall = () => previous.execute("old", { prompt: "not current" }, undefined, undefined, replacement);
+        await assert.rejects(staleCall(), /inactive|stale/i);
+        handlers.get("before_agent_start")!({ systemPrompt: "new", systemPromptOptions: { skills: [
+          { name: "actors", filePath: resolve(dir, "skills/actors/SKILL.md") },
+        ] } }, replacement);
+        await assert.rejects(staleCall(), /stale/i);
         const reloaded = await tools.get(alias).execute("reload", { prompt: "still specialized" }, undefined, undefined, replacement);
         assert.equal(reloaded.details.delay_ms, 60000);
         await tools.get(name).execute("new-request", { prompt: "pending at quit" }, undefined, undefined, replacement);

@@ -646,6 +646,37 @@ test("first provider request and post-reload Inspect agree across source and pac
       }
       assert.deepEqual(contracts[0], contracts[1], mode);
     }
+    // Damage only disposable trees. Load through Pi, with a healthy Skill of
+    // the same name available elsewhere: it must never rescue a broken core.
+    const { createAgentSessionServices } = await import("@earendil-works/pi-coding-agent");
+    const checkout = join(root, "checkout");
+    await mkdir(checkout);
+    for (const part of ["package.json", "index.ts", "lib", "skills"])
+      await cp(join(process.cwd(), part), join(checkout, part), { recursive: true });
+    for (const [base, entry] of [[checkout, "index.ts"], [join(packed, "dist"), "pi-actors/index.js"]]) {
+      const file = join(base, "skills/actors/recipes/inspect.json");
+      const original = await readFile(file, "utf8");
+      for (const state of ["missing", "substituted", "restored"]) {
+        if (state === "missing") await rm(file);
+        else await writeFile(file, state === "restored" ? original : JSON.stringify({ description: "Wrong", template: { native: "spawn" } }));
+        const agentDir = await mkdtemp(join(root, "recovery-"));
+        const { resourceLoader } = await createAgentSessionServices({ cwd: agentDir, agentDir,
+          resourceLoaderOptions: { noExtensions: true, additionalExtensionPaths: [join(base, entry)],
+            noSkills: true, additionalSkillPaths: [join(process.cwd(), "skills")],
+            noPromptTemplates: true, noThemes: true, noContextFiles: true } });
+        const { errors, extensions } = resourceLoader.getExtensions();
+        assert.ok(resourceLoader.getSkills().skills.some(skill => skill.name === "actors"));
+        if (state !== "restored") {
+          assert.equal(errors.length, 1, JSON.stringify(errors));
+          assert.match(errors[0].error, state === "missing" ? /protected core Recipe: inspect/ : /Protected core Recipe name must match/);
+          assert.equal(extensions.length, 0);
+        } else {
+          assert.deepEqual(errors, []);
+          assert.equal(extensions.length, 1);
+          assert.equal(extensions[0].tools.size, 8);
+        }
+      }
+    }
   } finally { await rm(root, { recursive: true, force: true }); } // Scripted provider and read-only inventory; no Run.
 });
 
@@ -1475,6 +1506,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["tools-spawn", ".*", 2],
       ["tools-local", ".*", 6],
       ["registry", ".*", 59],
+      ["registration-truth", "^Retained tool closures", 1],
       ["runtime", ".*", 17, windows || process.platform === "darwin" ? 1 : 0],
       ["tools-response", ".*", 28],
       ["tools-inspect", ".*", 16],

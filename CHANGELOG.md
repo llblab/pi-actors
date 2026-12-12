@@ -4,7 +4,7 @@
 
 ## 2.4.0: One-Shot Self-Prompts
 
-- `Registration`: Receipts and tool status now match the host schema for inferred optional inputs. A placeholder fallback stays local to the step that declared it. Core and user tools share one host adapter without changing their activation rules.
+- `Registration`: Receipts and tool status now match the host schema for inferred optional inputs. A placeholder fallback stays local to the step that declared it. Core and user tools share one host adapter. Saved user-tool handlers can no longer run disabled or changed Recipes before a watcher scan, or resume after re-registration or session replacement.
 - `SDK compatibility`: Source and installed builds now check the tool declarations and prompt received by a scripted provider before and after reload, including restricted sessions and operation without Skills.
 - `Terminal`: Notify follow-ups show a compact streak/session counter and idle countdown before the existing animated Run markers. The countdown repaints independently; only a matching started follow-up advances the counters.
 - `Native Recipes`: Four protected package definitions supply the core tools before user discovery. Their public names, schemas and executors stay unchanged. `template.native` selects a standalone operation; the earlier Notify spelling still works. User definitions cannot remap core operations or embed native effects in command graphs.

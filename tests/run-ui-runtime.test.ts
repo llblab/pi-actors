@@ -1202,7 +1202,15 @@ test("Wrapped flat launch receipts withhold navigation after a same-ID manager r
       assert.ok(readTraceTail(dir).some(event => event.kind === "run.start"));
       const unadmitted = staleContext(ownerId).context;
       const args = source === "spawn" ? { as: "run:must-refuse", template } : { run_id: "must-refuse" };
-      await assert.rejects(tool.execute("unadmitted", args, undefined, undefined, unadmitted), /Flat Run launch session is unavailable or changed/);
+      let current = tool;
+      if (source === "tool") {
+        await assert.rejects(tool.execute("old-binding", args, undefined, undefined, next.context), /Stale Recipe tool binding/);
+        extension.beforeAgentStart("fixture", [], next.context);
+        current = definitions.get(registeredName);
+        assert.notEqual(current, tool);
+        await assert.rejects(tool.execute("old-after-scan", args, undefined, undefined, next.context), /Stale Recipe tool binding/);
+      }
+      await assert.rejects(current.execute("unadmitted", args, undefined, undefined, unadmitted), /Flat Run launch session is unavailable or changed/);
       assert.equal(spawn.mock.callCount(), 2);
       assert.equal(fs.existsSync(join(directory, "must-refuse")), false);
       assert.equal(fs.existsSync(join(getRunStateRoot(), ownerId)), false);

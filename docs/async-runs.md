@@ -96,10 +96,10 @@ Review acceptance remains a command-stage concern. General execution evidence do
 
 In the Pi terminal, `▶` / `▷` show the last observed count of identity-verified, running Runs in the current session, including singleton services. The highlight moves once per second; more than eight Runs show a `+N` suffix. Watcher updates and reconciliation refresh the count; animation does not scan Runs. The triangles disappear when the count reaches zero. They do not count descendants or certify readiness.
 
-A [Notify follow-up](template-recipes.md#native-self-prompt) shares this terminal status, to the left of the triangles. Dim vertical bars frame the status and separate its two parts when both are visible. The whole status clears when neither is active or the session closes. No footer is written in JSON, print or RPC modes.
+A [Notify follow-up](template-recipes.md#native-self-prompt) shares this terminal status, to the left of the triangles. Either part can appear alone. The whole status clears when neither is active or the session closes. No footer is written in JSON, print or RPC modes.
 
-- `│∞7/42│▷ ▶ ▷│` — the seventh consecutive follow-up in this chain and the 42nd in the current loaded session. A dim number is running. A warning-colored number previews the next start; replacing or cancelling a pending request never increments either counter.
-- `│!3.0s│▷ ▶ ▷│` — after settlement, time to the next delivery attempt, not a delivery guarantee. The default is three seconds. Tenths update independently of the one-second blink. Renewed work restarts the full idle delay.
+- `∞7/42  ▷ ▶ ▷` — the seventh consecutive follow-up in this chain and the 42nd in the current loaded session. A dim number is running. A warning-colored number previews the next start; replacing or cancelling a pending request never increments either counter.
+- `!3.0s  ▷ ▶ ▷` — after settlement, time to the next delivery attempt, not a delivery guarantee. The default is three seconds. Tenths update independently of the one-second blink. Renewed work restarts the full idle delay.
 - Only a matching follow-up message starting in the new agent run counts. Input or ending without a successor breaks the chain. Steer, Run completion and retries do not add starts. Counters live in memory and reset on session replacement or reload.
 
 Statuses include `running`, `done`, `failed`, `exited`, `cancelled`, and `killed`. Status resolution combines persisted metadata, result/terminal evidence, and verified process state.

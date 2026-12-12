@@ -127,15 +127,13 @@ export function createRunUiRuntime(deps) {
                 const markers = Array.from({ length: shown }, (_, index) => index === display.frame ? "▶" : "▷").join(" ");
                 parts.push(ui.theme.fg("dim", markers + (display.count > shown ? ` +${display.count - shown}` : "")));
             }
-            const bar = ui.theme.fg("dim", "│");
-            const status = parts.length ? bar + parts.join(bar) + bar : undefined;
             if (activityDisplay !== display)
                 return;
             if (!current()) {
                 clearActivity(display);
                 return;
             }
-            ui.setStatus("zz-pi-actors-runs", status);
+            ui.setStatus("zz-pi-actors-runs", parts.join("  "));
         }
         catch {
             clearActivity(display);

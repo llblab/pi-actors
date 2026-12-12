@@ -48,7 +48,7 @@ Exit: Real loaded rendering is checked separately from source/headless/native pr
 ### Declarative Inspector actions
 
 - [ ] **I1 — Verify packed replay.** Run the installed Control contract suite with the I4 package checks.
-- [ ] **I4 — Prove portability and converge.** Stress asynchronous confirmation, stale endpoint and narrow review behavior; review shared projection cost. Evaluate H3.3 without introducing aliases by default. Keep S1 and supervision gates separate. Validate the final 3.1.0 candidate and reconcile release notes.
+- [ ] **I4 — Prove portability and converge.** Validate the final 3.1.0 candidate and reconcile release notes. Keep aliases (H3.3), S1 and supervision outside this release.
 
 ## 3. Session-wide completion index — future
 

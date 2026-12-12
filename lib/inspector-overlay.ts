@@ -72,6 +72,7 @@ interface ActionDialog {
   error?: string;
   scroll: number;
   reviewed: boolean;
+  preview?: { width: number; limit: number; shownThrough: number };
 }
 
 interface ControlObservation {
@@ -546,9 +547,12 @@ export class ActorInspectorOverlay {
       } catch { dialog.error = "Use non-null JSON within the Control byte limit."; }
       return;
     }
-    if (matchesKey(data, "up")) dialog.scroll = Math.max(0, dialog.scroll - 1);
-    if (matchesKey(data, "down")) dialog.scroll++;
-    if (matchesKey(data, "up") || matchesKey(data, "down")) dialog.reviewed = false;
+    const up = matchesKey(data, "up");
+    if (up || matchesKey(data, "down")) {
+      dialog.scroll = Math.max(0, dialog.scroll + (up ? -1 : 1));
+      dialog.reviewed = false;
+      return;
+    }
     if (enter || data === "n") { this.actionDialog = undefined; return; }
     if (data !== "y" || !dialog.reviewed) return;
     dialog.phase = "sending";
@@ -561,6 +565,7 @@ export class ActorInspectorOverlay {
   private finishAction(dialog: ActionDialog, result: ActorInspector.InspectorActionResult): void {
     if (this.actionDialog !== dialog) return;
     this.actionDialog = undefined;
+    if (!this.direct.isCurrent()) return;
     this.invalidate();
     this.feedbackScroll = 0;
     this.feedbackFromAction = false;
@@ -581,20 +586,25 @@ export class ActorInspectorOverlay {
         const selected = start + i === dialog.index;
         rows.push(this.theme.fg(selected ? "accent" : "text", (selected ? "> " : "  ") + truncateToWidth(name, size - 2)));
       });
-      hint = "↑↓ pick  ↵ open  esc";
+      hint = "↑↓ pick  ↵ open";
     } else if (dialog.phase === "edit") {
       rows.push(truncateToWidth(dialog.ticket!.action, size), "Input (JSON)", ...dialog.editor.render(size));
       if (dialog.error) rows.push(...this.wrapDocument([{ text: dialog.error }], size).map(line => this.theme.fg("warning", line.text)));
-      hint = "↵ review  esc cancel";
+      hint = "↵ review  esc back";
     } else if (dialog.phase === "confirm") {
       const fields = ["Run: " + dialog.selection.run.run, "Action: " + dialog.ticket!.action,
         ...(dialog.input === undefined ? [] : ["Input: " + JSON.stringify(dialog.input).replace(/\p{Bidi_Control}/gu, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"))])];
       const details = this.wrapDocument(fields.map(text => ({ text })), size);
       const end = Math.max(0, details.length - limit);
-      dialog.scroll = Math.min(dialog.scroll, end);
+      // Only a rendered page advances review. Buffered arrows cannot skip
+      // unseen lines, and a resize changes the line-to-input mapping.
+      const prior = dialog.preview;
+      const through = prior?.width === width && prior.limit === limit ? prior.shownThrough : 0;
+      dialog.scroll = Math.min(dialog.scroll, end, through);
+      dialog.preview = { width, limit, shownThrough: Math.max(through, dialog.scroll + limit) };
       dialog.reviewed = dialog.scroll === end;
       rows.push(...details.slice(dialog.scroll, dialog.scroll + limit).map(line => line.text));
-      hint = dialog.reviewed ? "y send  ↵/esc cancel" : "↓ review  esc cancel";
+      hint = dialog.reviewed ? "y send  esc cancel" : "↓ review  esc back";
     } else { rows.push("Sending…"); hint = "Awaiting receipt"; }
     return [this.border("╭", dialog.phase === "confirm" ? " Confirm action " : " Actions ", "╮", inner),
       ...rows.slice(0, limit).map(line => this.row("  " + line, inner)),

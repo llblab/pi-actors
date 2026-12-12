@@ -302,11 +302,14 @@ test("Status Actions require a reviewed one-shot choice and preserve original ow
   await writeFile(join(stateDir, "endpoint.json"), JSON.stringify({ run_instance_id: "generation-a", type: "fifo",
     path: "/fake", readiness: "listener_open_v1", ready_at: "2026-01-01T00:00:03.000Z" }));
   const sent: unknown[] = [];
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
   const instance = new ActorInspectorOverlay({ done() {}, theme,
     tui: { requestRender() {}, terminal: { rows: 11 } } as unknown as TUI,
     direct: { isCurrent: () => true, observeList: () => Inspector.observeDirectActorInspectorList(root, "owner", () => true,
       undefined, async (_dir, request) => {
         sent.push(request);
+        await gate;
         return { ...request, run: "demo", delivery: "delivered" };
       }) } });
   t.after(async () => { instance.dispose(); await rm(root, { recursive: true, force: true }); });
@@ -325,13 +328,22 @@ test("Status Actions require a reviewed one-shot choice and preserve original ow
   assert.match(frame(), /non-null JSON/);
   key(esc); frame(); key("a", down, enter, "\x1b[200~\x1b[31mred\x1b[201~");
   assert.match(frame(), /escaped JSON/);
-  key(esc); frame(); key("a", down, enter, '\x1b[200~"' + "x".repeat(240) + '"\x1b[201~', enter);
+  key(esc); frame(); key("a", down, enter, '\x1b[200~"' + "x".repeat(360) + '"\x1b[201~', enter);
   assert.match(frame(24), /review/);
   key("y");
   assert.equal(sent.length, 0, "A clipped preview cannot authorize dispatch");
+  key(...Array(40).fill(down));
+  assert.doesNotMatch(frame(24), /y send/, "Buffered arrows must not skip unseen input");
+  for (let i = 0; i < 30 && !frame(24).includes("y send"); i++) key(down);
+  assert.match(frame(24), /y send/);
+  assert.match(frame(30), /Run: demo/, "Reflow must restart the review");
+  key("y");
+  assert.equal(sent.length, 0);
   key(esc); frame(); key("a", down, enter, "0", enter);
   assert.match(frame(24), /Input: 0/);
-  key("y", "y");
+  key("y", "y", esc, "k", "y");
+  assert.match(frame(), /Awaiting receipt/);
+  finish();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(sent, [{ action: "seek", input: 0, run_instance_id: "generation-a" }]);
   assert.match(frame(), /Delivered/);

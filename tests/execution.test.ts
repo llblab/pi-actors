@@ -1516,6 +1516,35 @@ test("Registered tool execution resolves timeout from runtime values", async () 
   assert.deepEqual(calls, [{ timeout: 123 }]);
 });
 
+test("delay-only bindings resolve before dispatch and cancellation during the wait prevents launch", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls: string[] = [];
+  const run = (delay: string | number, values = {}, signal?: AbortSignal) =>
+    executeRegisteredTool({ ...tool, args: ["wait_ms"], defaults: {}, template: { delay, template: "echo ready" } },
+      values, async command => {
+        calls.push(command);
+        return { stdout: "ready", stderr: "", code: 0, killed: false };
+      }, "/work", signal);
+  for (const delay of [60000, "{wait_ms}"]) {
+    const pending = run(delay, { wait_ms: 60000 });
+    t.mock.timers.tick(59999);
+    await Promise.resolve();
+    assert.equal(calls.length, 0);
+    t.mock.timers.tick(1);
+    await pending;
+    assert.deepEqual(calls.splice(0), ["echo"]);
+  }
+  await run(0);
+  assert.deepEqual(calls.splice(0), ["echo"]);
+  await assert.rejects(run("{wait_ms}"), /Missing delay/);
+  await assert.rejects(run("{wait_ms}", { wait_ms: -1 }), /non-negative/);
+  const controller = new AbortController();
+  const cancelled = run(60000, {}, controller.signal);
+  controller.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  assert.deepEqual(calls, []);
+});
+
 test("Registered tool execution waits before delayed leaf steps", async () => {
   const startedAt = Date.now();
   const calls: Array<{ command: string; elapsed: number; timeout?: number }> =

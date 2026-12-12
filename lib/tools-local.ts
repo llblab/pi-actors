@@ -17,7 +17,7 @@ import * as Schema from "./schema.ts";
 import * as ToolsResponse from "./tools-response.ts";
 import { forwardToolRunRequest, launchToolRun, readRunFileNavigationForContext, type ToolRunLaunchContext } from "./tools-access.ts";
 
-import type { SelfPrompt, SelfPromptReceipt } from "./self-prompt.ts";
+import { assertIdleDelay, MAX_IDLE_MS, MIN_IDLE_MS, type SelfPrompt, type SelfPromptReceipt } from "./self-prompt.ts";
 
 type JsonSchema = Schema.JsonSchema;
 
@@ -151,6 +151,7 @@ export function createRuntimeToolDefinition(
   cfg: RegisteredTool,
   exec: Execution.RegisteredToolExec,
 ): any {
+  let description = cfg.description;
   const paramSchema: Record<string, JsonSchema> = {};
   const required: string[] = [];
   const isRecipe = RecipesReferences.isRecipeTool(cfg.template, cfg.recipe);
@@ -197,8 +198,17 @@ export function createRuntimeToolDefinition(
     paramSchema.prompt = Schema.stringSchema("Nonblank text for this session; not user input or a slash command.");
     paramSchema.delivery = { ...paramSchema.delivery, description: "followUp after settlement or steer at an active boundary.",
       default: cfg.defaults.delivery };
-    paramSchema.after_seconds = { type: "number", minimum: 3, maximum: 3600,
-      description: `Idle delay for followUp only (default ${cfg.defaults.after_seconds ?? 3} s); omit for steer.` };
+    const { argument, delay } = cfg.recipe.notify;
+    if (argument) {
+      const ms = cfg.defaults[argument];
+      description += ` followUp: ${argument} in milliseconds (${MIN_IDLE_MS}–${MAX_IDLE_MS}, ${ms === undefined ? "required" : `default ${ms}`}).`;
+      // A schema default could be injected into a steer request by the host.
+      paramSchema[argument] = { type: "integer", minimum: MIN_IDLE_MS, maximum: MAX_IDLE_MS,
+        description: `Idle delay in milliseconds (${ms === undefined ? "required for followUp" : `followUp default ${ms}`}); omit for steer.` };
+    } else {
+      description += ` followUp: fixed ${delay} idle milliseconds.`;
+      paramSchema.delivery.description = `followUp after settlement and ${delay} idle milliseconds, or steer at an active boundary.`;
+    }
     required.splice(0, required.length, "prompt");
   }
   if (isAsyncRecipe && !isSingletonRecipe)
@@ -213,9 +223,9 @@ export function createRuntimeToolDefinition(
   return {
     name: cfg.name,
     label: cfg.name,
-    description: cfg.description,
+    description,
     parameters: Schema.objectSchema(paramSchema, required),
-    promptSnippet: Prompts.formatToolPromptSnippet(cfg.description, () =>
+    promptSnippet: Prompts.formatToolPromptSnippet(description, () =>
       isRecipe
         ? Prompts.formatRecipeToolPromptSnippet(
             cfg.recipe?.name ?? String(cfg.template),
@@ -248,13 +258,22 @@ export function createRuntimeToolDefinition(
         if (!isAsyncRecipe) requireReadableSource();
         if (cfg.recipe?.notify) {
           if (signal?.aborted || !ctx.requestSelfPrompt) throw new Error("Self-prompt delivery unavailable");
-          const input = params as SelfPrompt;
-          const delivery = input.delivery ?? cfg.defaults.delivery as SelfPrompt["delivery"];
-          const delay = input.after_seconds ?? (delivery === "followUp" ? cfg.defaults.after_seconds : undefined);
-          const details = ctx.requestSelfPrompt({
-            prompt: input.prompt, delivery,
-            ...(delay !== undefined ? { after_seconds: Number(delay) } : {}),
-          });
+          const input = params as Record<string, unknown>;
+          const { delay, argument } = cfg.recipe.notify;
+          if (Object.hasOwn(input, "after_seconds")) throw new Error("Replace after_seconds with delay in milliseconds (seconds × 1000)");
+          if (Object.keys(input).some(key => !cfg.args.includes(key))) throw new Error("Unexpected notify input");
+          const delivery = input.delivery === undefined ? cfg.defaults.delivery : input.delivery;
+          if (delivery !== "steer" && delivery !== "followUp") throw new Error("Invalid notify delivery");
+          if (typeof input.prompt !== "string" || !input.prompt.trim()) throw new Error("notify requires a nonblank prompt");
+          if (argument && Object.hasOwn(input, argument)) {
+            if (delivery === "steer") throw new Error("steer does not accept a delay");
+            assertIdleDelay(input[argument]);
+          }
+          const ms = delivery === "followUp"
+            ? CommandTemplates.resolveNumericControlField(delay, { ...cfg.defaults, ...input }, "delay")
+            : undefined;
+          if (delivery === "followUp") assertIdleDelay(ms);
+          const details = ctx.requestSelfPrompt({ prompt: input.prompt, delivery, delay: ms });
           return { content: [{ type: "text", text: ToolsResponse.compactYamlDocument(details) }], details };
         }
         if (isAsyncRecipe) {

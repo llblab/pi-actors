@@ -216,12 +216,27 @@ A Recipe may use another Recipe as its entire template. The delegated Recipe rem
 
 ## Native self-prompt
 
-The root template `{"notify":true}` declares a registered-tool effect instead of a command. Specialize the bundled `actors/notify` with `actors_tool_register name=actors_notify from=actors/notify`. The usual persistence and activation checks apply. No automatic registration. Only `description`, `disabled` and `defaults` accompany this template or its direct wrapper. No Run launch, named imports, child nodes, Control, files, shell expansion or background service. This does not change ordinary Run delivery or Trace attention.
+The root template `{"notify":true}` declares a registered-tool effect instead of a command. Specialize the bundled `actors/notify` with `actors_tool_register name=actors_notify from=actors/notify`. The usual persistence and activation checks apply. No automatic registration. Direct wrappers may specialize `description`, `disabled` and `defaults`. Define `delay` and any associated `args` on the native Recipe itself. No Run launch, named imports, child nodes, Control, files, shell expansion or background service. This does not change ordinary Run delivery or Trace attention.
 
 - The tool takes literal nonblank `prompt` text. It appends a visible custom message labeled as agent-originated context, never a user command, new permission or external notification.
-- `delivery` and `after_seconds` may have Recipe defaults. `followUp` waits for full settlement and 3–3600 idle seconds (default 3). A new busy phase resets the delay. `steer` uses the next eligible completed active turn boundary and does not accept a delay or wake an idle session.
-- Accept only during active coordinator work without pending input. One in-memory slot per session; a valid later request replaces it. Observed input, abort, scope loss, shutdown or reload discards pending work. Older hosts may not signal a late abort during settlement. Ready Run results and unresolved urgent delivery take precedence. An `accepted` receipt proves only that the slot was set, not presentation or eventual delivery. Do not retry an uncertain send.
+- `followUp` accepts immediately and waits for full settlement, then 3000–3600000 uninterrupted idle milliseconds (integer, default 3000). The receipt reports `delay_ms`. Renewed work resets the delay. `steer` uses the next eligible completed active turn boundary, ignores follow-up defaults and rejects an explicit delay. It never wakes an idle session.
+- Use `delay` in milliseconds on the bundled tool. Migrate calls and saved defaults from `after_seconds: 60` to `delay: 60000`. The old field and mixed units are refused; invalid requests do not replace a pending message.
+- Accept only during active coordinator work without pending input. One in-memory slot per session; a valid later request replaces it. Observed input or abort, scope loss, shutdown or reload discards pending work. On Pi 1.0.0 an abort during `agent_before_settle` is invisible to the extension: the pending follow-up can still fire. Pi 1.10.0 reports this abort on `agent_settled` and the extension cancels delivery. Ready Run results and unresolved urgent delivery take precedence. An `accepted` receipt proves only that the slot was set, not presentation or eventual delivery. Do not retry an uncertain send.
 - Native idle and pending checks cannot see a transport's private queue. Do not assume precedence over queued Telegram work or replace an existing scheduler on this evidence alone.
+
+Like [command nodes](command-templates.md), notifications resolve a literal or bound duration. Only commands wait before starting. For a fixed minute with no public delay input:
+
+```json
+{"delay":60000,"template":{"notify":true}}
+```
+
+For a configurable minute, use a single numeric placeholder:
+
+```json
+{"args":["wait_ms:number=60000"],"delay":"{wait_ms}","template":{"notify":true}}
+```
+
+The caller's `wait_ms` overrides a wrapper default, then the Recipe default. Without a default, the binding is required for `followUp` only. No placeholders are expanded in `prompt`.
 
 ## Async Runs and Singleton Services
 

@@ -5,6 +5,7 @@
 ## 2.4.0: One-Shot Self-Prompts
 
 - `Self-prompts`: Explicitly register `actors/notify` to request one visible, session-local message at an active boundary or after settlement and an idle delay. No Run or per-request files. Observed input cancels pending delivery. Run completions and disputed delivery take precedence. Acceptance is not delivery confirmation. Private transport queue priority is not established.
+- `Recipes`: Commands and self-prompts bind `delay` in milliseconds. Use a fixed duration or expose a numeric argument with a specialized default. Cancelling a command during the wait prevents launch. Follow-ups count uninterrupted idle time after settlement and report `delay_ms`; replace preview `after_seconds` values with milliseconds.
 
 ## 2.3.0: Profile Quorums and Verified Stage Handoffs
 

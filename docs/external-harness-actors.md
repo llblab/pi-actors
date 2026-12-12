@@ -55,7 +55,6 @@ Added to `CommandTemplateObjectConfig` (`lib/command-templates.ts`), preserved i
   - Extend `when` beyond bare boolean truthiness to support exact `==` and `!=` comparisons (for example `"profile == agy-neon-high"` or `"{profile} == pi"`, with optional single/double quotes on the right-hand literal).
   - Preserve `stdin: undefined` when a `when`-skipped sequence step emits no command so downstream branches that do not declare `stdin` keep `stdio: ["ignore", ...]` cleanly instead of receiving an empty piped stdin.
   - This allows a single Recipe (`~/.pi/agent/recipes/subagent.json`) to dispatch across any number of enrolled harness profiles declaratively with zero code changes.
-
 - **Declarative result extraction (`result_extract`)** added to `CommandTemplateObjectConfig` / `TemplateRecipeDefinition` and executed at the existing `publishCommandStreams` / `describeRunOutput` seam in `scripts/async-runner.mjs`:
 
 ```json

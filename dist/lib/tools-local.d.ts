@@ -6,7 +6,7 @@
 import type { RegisteredTool } from "./config.ts";
 import * as Execution from "./execution.ts";
 import { type ToolRunLaunchContext } from "./tools-access.ts";
-import type { SelfPrompt, SelfPromptReceipt } from "./self-prompt.ts";
+import { type SelfPrompt, type SelfPromptReceipt } from "./self-prompt.ts";
 export type RuntimeToolContext = ToolRunLaunchContext & {
     requestSelfPrompt?: (request: SelfPrompt) => SelfPromptReceipt;
 };

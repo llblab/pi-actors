@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, resolve as resolvePath, win32 } from "node:path";
 import * as CommandTemplates from "./command-templates.js";
+import { resolveNumericControlField } from "./command-templates.js";
 import { formatFailureOutput, formatOutput, formatToolText, } from "./execution-output.js";
 import * as Limits from "./limits.js";
 import * as Schema from "./schema.js";
@@ -409,24 +410,12 @@ function sleep(ms, signal) {
             signal.addEventListener("abort", settle, { once: true });
     });
 }
-function resolveNumericControlField(value, values, label) {
-    if (value === undefined)
-        return undefined;
-    const resolved = typeof value === "string"
-        ? CommandTemplates.substituteCommandTemplateToken(value, values, label)
-        : value;
-    if (resolved === "")
-        return undefined;
-    const numeric = Number(resolved);
-    if (!Number.isFinite(numeric) || numeric < 0)
-        throw new Error(`Command template ${label} must be a non-negative number.`);
-    return numeric;
-}
 async function applyDelay(delay, values, signal) {
     const resolved = resolveNumericControlField(delay, values, "delay");
     if (resolved === undefined || resolved <= 0)
         return;
     await sleep(resolved, signal);
+    signal?.throwIfAborted(); // An interrupted wait is not permission to start the node.
 }
 function getParallelStatus(branches, minSuccessful) {
     const usable = countUsableBranches(branches);

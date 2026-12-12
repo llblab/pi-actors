@@ -6,7 +6,8 @@ import { createSelfPromptDelivery } from "../lib/self-prompt.ts";
 import { getAgentDir, getExtensionTmpDir } from "../lib/paths.ts";
 import { createActiveSkillRecipeContext } from "../lib/recipes-references.ts";
 import { createRecipeResolutionContext } from "../lib/recipes-context.ts";
-import { admitUserRecipe } from "../lib/recipes-discovery.ts";
+import { admitUserRecipe, summarizeRegisteredToolArgs } from "../lib/recipes-discovery.ts";
+import { createRuntimeToolDefinition } from "../lib/tools-local.ts";
 
 const boundary = { entries: [{ type: "custom", customType: "prior" }], outcome: "completed", context: { pendingMessages: [] } };
 const next = { delivery: "followUp", prompt: "Check the remaining examples" } as const;
@@ -16,11 +17,11 @@ test("self-prompt: waits for settlement, restarts the full idle delay and consum
   const messages: string[] = [];
   const slot = createSelfPromptDelivery(message => messages.push(message.content), () => false);
   const ctx = { isIdle: () => true, hasPendingMessages: () => false } as never;
-  assert.deepEqual(slot.accept(next, () => true), { accepted: true, delivery: "followUp", after_seconds: 3, replaced: false });
+  assert.deepEqual(slot.accept(next, () => true), { accepted: true, delivery: "followUp", delay_ms: 3000, replaced: false });
   t.mock.timers.tick(5000);
   assert.equal(messages.length, 0);
   assert.equal(slot.accept({ ...next, prompt: "replacement" }, () => true).replaced, true);
-  for (const delay of [0, 2.9, NaN, 3601]) assert.throws(() => slot.accept({ ...next, after_seconds: delay }, () => true));
+  for (const delay of [0, 2999, 3000.5, NaN, Infinity, 3600001]) assert.throws(() => slot.accept({ ...next, delay }, () => true));
   assert.throws(() => slot.accept({ ...next, prompt: " " }, () => true));
   slot.onSettled(ctx, false);
   t.mock.timers.tick(2999);
@@ -72,6 +73,55 @@ test("self-prompt: native delegation rejects Run flags, imports, graph nesting a
   ]) assert.equal(admitUserRecipe(resolve("example.json"), ctx, raw).validated, false, JSON.stringify(raw));
 });
 
+test("notify binds only the selected millisecond input and leaves prompts opaque", async () => {
+  const active = createActiveSkillRecipeContext([{ name: "actors", baseDir: resolve("skills/actors") }]);
+  const ctx = createRecipeResolutionContext("notification", process.cwd(), active);
+  const admit = (raw: Record<string, unknown>) => admitUserRecipe(resolve("example.json"), ctx, raw, false);
+  const template = { notify: true };
+  for (const raw of [
+    { template, delay: "{wait_ms}", args: ["other:number"] },
+    { template, delay: "{prompt}" }, { template, delay: "{delivery}" },
+    { template, delay: "{after_seconds}" }, { template, delay: "{wait_ms}", args: ["wait_ms:bool"] },
+    { template, delay: "{wait_ms}", args: ["wait_ms:number=60"] },
+    { template, delay: 60000, defaults: { delay: 3000 } },
+    ...[null, true, 0, 2999, 3600001, NaN, Infinity, "60000", "{wait_ms}000"].map(delay => ({ template, delay })),
+  ]) assert.equal(admit(raw).validated, false, JSON.stringify(raw));
+  for (const defaults of [{ after_seconds: 60 }, { delay: 60000, after_seconds: 60 }]) {
+    assert.match(admit({ template: "actors/notify", defaults }).diagnostics.join(" "), /after_seconds.*milliseconds/);
+  }
+  const slot = createSelfPromptDelivery(() => assert.fail(), () => false);
+  const make = (raw: Record<string, unknown>) => {
+    const result = admit(raw);
+    assert.ok(result.tool, result.diagnostics.join(" "));
+    const tool = createRuntimeToolDefinition(result.tool, () => assert.fail("not a command"));
+    const call = async (input = {}) => (await tool.execute("test", { prompt: "{wait_ms}", ...input }, undefined,
+      undefined, { requestSelfPrompt: (request: typeof next) => {
+        assert.equal(request.prompt, "{wait_ms}");
+        return slot.accept(request, () => true);
+      } })).details;
+    return { call, properties: tool.parameters.properties, summary: summarizeRegisteredToolArgs(result.tool) };
+  };
+  const literal = make({ template, delay: 60000 });
+  assert.deepEqual(literal.summary, { required: ["prompt"], optional: ["delivery"] });
+  assert.deepEqual(Object.keys(literal.properties), ["prompt", "delivery"]);
+  assert.equal((await literal.call()).delay_ms, 60000);
+  await assert.rejects(literal.call({ delay: 3000 }), /Unexpected notify/);
+  const bound = make({ template, delay: "{wait_ms}", args: ["wait_ms:number=60000"] });
+  assert.deepEqual(bound.summary.optional, ["delivery", "wait_ms"]);
+  assert.match(bound.properties.wait_ms.description, /milliseconds.*60000/);
+  assert.equal((await bound.call()).delay_ms, 60000);
+  const required = make({ template, delay: "{wait_ms}" });
+  await assert.rejects(required.call(), /Missing delay/);
+  assert.equal((await required.call({ delivery: "steer" })).delay_ms, undefined);
+  const alias = make({ template: "actors/notify", defaults: { delay: 60000 } });
+  assert.equal((await alias.call()).delay_ms, 60000);
+  for (const delay of [3000, 3600000]) assert.equal((await alias.call({ delay })).delay_ms, delay);
+  for (const delay of [0, 60, 2999, 3600001, NaN, Infinity, null, "60000"]) await assert.rejects(alias.call({ delay }), /delay/);
+  await assert.rejects(alias.call({ delivery: "steer", delay: 3000 }), /steer/);
+  await assert.rejects(alias.call({ after_seconds: 60, delay: 60000 }), /after_seconds.*milliseconds/);
+  assert.equal((await alias.call({ delivery: "steer" })).replaced, true);
+});
+
 for (const variant of ["source", "compiled"]) {
   test(`self-prompt: ${variant} extension registers a renamed tool and delivers without a Run`, async t => {
     const root = getAgentDir();
@@ -104,6 +154,14 @@ for (const variant of ["source", "compiled"]) {
       assert.deepEqual(registration.details.required_args, ["prompt"]);
       assert.deepEqual(tools.get(name).parameters.required, ["prompt"]);
       assert.match(tools.get(name).promptSnippet, /self-prompt/);
+      const schema = tools.get(name).parameters.properties.delay;
+      assert.deepEqual([schema.type, schema.minimum, schema.maximum], ["integer", 3000, 3600000]);
+      const alias = name + "_slow";
+      const slow = await call("actors_tool_register", { name: alias, from: "actors/notify", defaults: { delay: 60000 } });
+      assert.equal(slow.details.callable_now, true);
+      assert.match(tools.get(alias).parameters.properties.delay.description, /60000/);
+      assert.match(tools.get(alias).promptSnippet, /default 60000/);
+      assert.doesNotMatch(tools.get(alias).promptSnippet, /default 3000/);
       const inventory = () => readdirSync(getExtensionTmpDir(), { recursive: true }).sort();
       const before = inventory();
       await assert.rejects(call("actors_spawn", { recipe: "actors/notify" }), /registered tool/);
@@ -123,10 +181,13 @@ for (const variant of ["source", "compiled"]) {
       t.mock.timers.tick(3001);
       assert.equal(sent.length, 0);
       idle = false;
-      await call(name, { prompt: "one wake" });
+      assert.equal((await call(alias, { prompt: "one wake" })).details.delay_ms, 60000);
+      await assert.rejects(call(name, { prompt: "invalid", delay: 60 }), /milliseconds/);
       idle = true;
       await fire("agent_settled");
-      t.mock.timers.tick(3000);
+      t.mock.timers.tick(59999);
+      assert.equal(sent.length, 0);
+      t.mock.timers.tick(1);
       assert.equal(sent.length, 1);
       assert.deepEqual(sent[0].options, { deliverAs: "followUp", triggerTurn: true });
       assert.equal(sent[0].message.display, true);
@@ -158,6 +219,8 @@ for (const variant of ["source", "compiled"]) {
         t.mock.timers.tick(3001);
         assert.equal(sent.length, 1);
         idle = false;
+        const reloaded = await tools.get(alias).execute("reload", { prompt: "still specialized" }, undefined, undefined, replacement);
+        assert.equal(reloaded.details.delay_ms, 60000);
         await tools.get(name).execute("new-request", { prompt: "pending at quit" }, undefined, undefined, replacement);
         idle = true;
         await handlers.get("agent_settled")!({}, replacement);

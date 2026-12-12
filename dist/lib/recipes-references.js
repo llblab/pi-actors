@@ -9,6 +9,7 @@ import * as CommandTemplates from "./command-templates.js";
 import * as Paths from "./paths.js";
 import * as RecipeControl from "./recipe-control.js";
 import * as Schema from "./schema.js";
+import { assertIdleDelay, MIN_IDLE_MS } from "./self-prompt.js";
 export const MAX_RECIPE_FILE_BYTES = 1024 * 1024;
 const MAX_RECIPE_IMPORT_DEPTH = 32;
 const RESERVED_AUTHORED_RECIPE_VALUE_NAMES = new Set([
@@ -893,24 +894,54 @@ function expandImportNodes(value, imports, options = {}) {
     return value;
 }
 function notificationRecipe(raw, path, parent) {
-    if (Object.keys(raw).some(key => !["description", "defaults", "disabled", "template"].includes(key)) ||
+    const allowed = ["description", "defaults", "disabled", "template"];
+    if (!parent)
+        allowed.push("delay", "args");
+    if (Object.keys(raw).some(key => !allowed.includes(key)) ||
         (parent ? typeof raw.template !== "string" :
             !isRecord(raw.template) || raw.template.notify !== true || Object.keys(raw.template).length !== 1)) {
         throw new Error("notify requires a standalone native template or direct delegation, not Run or command options");
     }
-    const defaults = raw.defaults ?? {};
-    if (!isRecord(defaults) || Object.keys(defaults).some(key => key !== "delivery" && key !== "after_seconds")) {
-        throw new Error("notify permits only delivery and after_seconds defaults");
+    const delay = parent?.notify?.delay ?? (raw.delay === undefined ? MIN_IDLE_MS : raw.delay);
+    let argument;
+    if (typeof delay === "string") {
+        const names = Schema.getTemplatePlaceholderNames({ delay, template: "" });
+        argument = names[0];
+        if (!argument || delay !== `{${argument}}`)
+            throw new Error("notify delay requires one numeric placeholder");
+        if (isRuntimeOwnedRecipeInput(argument) || ["prompt", "delivery", "after_seconds", "current_model", "current_thinking"].includes(argument) ||
+            argument in Object.prototype || CommandTemplates.isCommandTemplateRepeatPlaceholder(argument)) {
+            throw new Error("Reserved notify delay argument");
+        }
     }
-    const merged = { delivery: "followUp", ...parent?.defaults, ...defaults };
-    const delay = merged.after_seconds;
-    if ((merged.delivery !== "followUp" && merged.delivery !== "steer") ||
-        (delay !== undefined && (merged.delivery !== "followUp" || !["number", "string"].includes(typeof delay) ||
-            !(Number(delay) >= 3 && Number(delay) <= 3600))))
+    else {
+        assertIdleDelay(delay);
+    }
+    const declarations = raw.args ?? [];
+    if (!Array.isArray(declarations))
+        throw new Error("notify args must be an array");
+    const spec = Schema.parseToolArgDeclarationList(declarations);
+    if (spec.error || (declarations.length && (declarations.length !== 1 || spec.args[0] !== argument ||
+        !argument || spec.argTypes[argument]?.kind !== "number"))) {
+        throw new Error("Only the bound notify delay argument may be declared, with type number");
+    }
+    const defaults = raw.defaults === undefined ? {} : raw.defaults;
+    if (!isRecord(defaults))
         throw new Error("Invalid notify defaults");
-    const args = ["prompt:string", "delivery:enum(followUp,steer)", "after_seconds:number"];
+    if (Object.hasOwn(defaults, "after_seconds"))
+        throw new Error("Replace after_seconds with delay in milliseconds (seconds × 1000)");
+    if (Object.keys(defaults).some(key => key !== "delivery" && key !== argument))
+        throw new Error("Unknown notify default");
+    const args = ["prompt:string", "delivery:enum(followUp,steer)"];
+    if (argument)
+        args.push(`${argument}:number`);
+    const merged = resolveRecipeValueLayers(args, { delivery: "followUp" }, spec.defaults, parent?.defaults, defaults);
+    if (merged.delivery !== "followUp" && merged.delivery !== "steer")
+        throw new Error("Invalid notify delivery");
+    if (argument && Object.hasOwn(merged, argument))
+        assertIdleDelay(Number(merged[argument]));
     return {
-        name: getRecipeIdFromPath(path), recipe_dir: dirname(path), notify: true,
+        name: getRecipeIdFromPath(path), recipe_dir: dirname(path), notify: { delay, argument },
         description: typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : parent?.description,
         disabled: raw.disabled === true, args, defaults: merged, template: { args },
     };

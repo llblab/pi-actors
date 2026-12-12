@@ -171,6 +171,8 @@ export declare function expandCommandTemplateExecutable(command: string, cwd: st
 export type CommandTemplateExecutableResolver = (name: string) => string | undefined;
 export declare function resolveCommandTemplateScriptInvocation(invocation: CommandTemplateInvocation, resolveExecutable?: CommandTemplateExecutableResolver): CommandTemplateInvocation;
 export declare function shouldRunCommandTemplateNode(value: boolean | string | undefined, values: Record<string, unknown>): boolean;
+/** Shared binding only. The caller owns when (and whether) to wait. */
+export declare function resolveNumericControlField(value: number | string | undefined, values: Record<string, unknown>, label: string): number | undefined;
 export declare function substituteCommandTemplateToken(token: string, values: Record<string, unknown>, missingLabel?: string, depth?: number): string;
 export declare function execCommandTemplate(command: string, args: string[], options?: CommandTemplateExecOptions): Promise<CommandTemplateExecResult>;
 export declare function buildCommandTemplateInvocation(config: CommandTemplateConfig, values: Record<string, unknown>, cwd: string, options?: {

@@ -1418,6 +1418,24 @@ function resolveCommandTemplateValue(
   return undefined;
 }
 
+/** Shared binding only. The caller owns when (and whether) to wait. */
+export function resolveNumericControlField(
+  value: number | string | undefined,
+  values: Record<string, unknown>,
+  label: string,
+): number | undefined {
+  if (value === undefined) return undefined;
+  const resolved =
+    typeof value === "string"
+      ? substituteCommandTemplateToken(value, values, label)
+      : value;
+  if (resolved === "") return undefined;
+  const numeric = Number(resolved);
+  if (!Number.isFinite(numeric) || numeric < 0)
+    throw new Error(`Command template ${label} must be a non-negative number.`);
+  return numeric;
+}
+
 export function substituteCommandTemplateToken(
   token: string,
   values: Record<string, unknown>,

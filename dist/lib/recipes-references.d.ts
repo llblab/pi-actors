@@ -46,7 +46,10 @@ export interface TemplateRecipeDefinition {
 }
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
     /** Native registered-tool effect. Never execute it as a command graph. */
-    notify?: true;
+    notify?: {
+        delay: number | string;
+        argument?: string;
+    };
     name?: string;
     async?: boolean;
     recipe_dir?: string;

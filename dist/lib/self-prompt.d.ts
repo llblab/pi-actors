@@ -3,16 +3,19 @@
  * Owns one ephemeral self-prompt, not Run delivery, user input or task selection.
  */
 import type { ExtensionContext, TurnEndEvent, TurnEndEventResult } from "./pi.ts";
+export declare const MIN_IDLE_MS = 3000;
+export declare const MAX_IDLE_MS = 3600000;
+export declare function assertIdleDelay(ms: unknown): asserts ms is number;
 export type SelfPrompt = {
     prompt: string;
     delivery: "steer" | "followUp";
-    after_seconds?: number;
+    delay?: number;
 };
 export type SelfPromptReceipt = {
     accepted: true;
     delivery: SelfPrompt["delivery"];
     replaced: boolean;
-    after_seconds?: number;
+    delay_ms?: number;
 };
 declare function entry(prompt: string): {
     type: "custom_message";

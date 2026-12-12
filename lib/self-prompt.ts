@@ -4,8 +4,17 @@
  */
 import type { ExtensionContext, TurnEndEvent, TurnEndEventResult } from "./pi.ts";
 
-export type SelfPrompt = { prompt: string; delivery: "steer" | "followUp"; after_seconds?: number };
-export type SelfPromptReceipt = { accepted: true; delivery: SelfPrompt["delivery"]; replaced: boolean; after_seconds?: number };
+export const MIN_IDLE_MS = 3000;
+export const MAX_IDLE_MS = 3_600_000;
+
+export function assertIdleDelay(ms: unknown): asserts ms is number {
+  if (typeof ms !== "number" || !Number.isInteger(ms) || ms < MIN_IDLE_MS || ms > MAX_IDLE_MS) {
+    throw new Error(`notify delay must be an integer from ${MIN_IDLE_MS} to ${MAX_IDLE_MS} milliseconds`);
+  }
+}
+
+export type SelfPrompt = { prompt: string; delivery: "steer" | "followUp"; delay?: number };
+export type SelfPromptReceipt = { accepted: true; delivery: SelfPrompt["delivery"]; replaced: boolean; delay_ms?: number };
 
 type Pending = { request: SelfPrompt; current: () => boolean; timer?: ReturnType<typeof setTimeout> };
 
@@ -29,17 +38,16 @@ export function createSelfPromptDelivery(
     pending = undefined;
   }
   function accept(request: SelfPrompt, current: () => boolean): SelfPromptReceipt {
-    const { prompt, delivery, after_seconds } = request;
+    const { prompt, delivery, delay } = request;
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("notify requires a nonblank prompt");
     if (delivery !== "steer" && delivery !== "followUp") throw new Error("Invalid notification delivery");
-    if (after_seconds !== undefined && (delivery !== "followUp" || !Number.isFinite(after_seconds) || after_seconds < 3 || after_seconds > 3600)) {
-      throw new Error("after_seconds requires followUp and a delay of 3–3600 seconds");
-    }
+    if (delay !== undefined && delivery !== "followUp") throw new Error("steer does not accept a delay");
+    if (delay !== undefined) assertIdleDelay(delay);
     if (!current()) throw new Error("Notification session is unavailable");
     const replaced = !!pending;
     cancel();
-    pending = { request: { prompt, delivery, after_seconds }, current };
-    return { accepted: true, delivery, replaced, ...(delivery === "followUp" ? { after_seconds: after_seconds ?? 3 } : {}) };
+    pending = { request: { prompt, delivery, delay }, current };
+    return { accepted: true, delivery, replaced, ...(delivery === "followUp" ? { delay_ms: delay ?? MIN_IDLE_MS } : {}) };
   }
   function observeTurn(event: TurnEndEvent, ctx: ExtensionContext) {
     if (pending && (event.outcome !== "completed" || ctx.signal?.aborted || ctx.hasPendingMessages() ||
@@ -72,7 +80,7 @@ export function createSelfPromptDelivery(
       } finally {
         if (pending === slot) cancel();
       }
-    }, (slot.request.after_seconds ?? 3) * 1000);
+    }, slot.request.delay ?? MIN_IDLE_MS);
     slot.timer.unref?.();
   }
   function onBusy() {

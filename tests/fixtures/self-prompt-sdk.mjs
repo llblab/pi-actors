@@ -24,7 +24,7 @@ const actions = [
   ["actors_tool_register", { name, from: "actors/notify" }],
   [name, { prompt: "/literal", delivery: "steer" }],
   [name, { prompt: "stale" }],
-  [name, { prompt: "fresh" }],
+  [name, { prompt: "fresh", delay: 3100 }],
   "first answer",
   "resumed answer",
   [name, { prompt: "cancelled" }],
@@ -60,6 +60,7 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
               if (last) assert.equal(last.isError, false, JSON.stringify({ step, errors, content: last.content }));
               if (step === 2) assert.match(JSON.stringify(last.content), /callable_now.*true/);
               if (step === 3) assert.match(JSON.stringify(context.messages), /Agent self-prompt.*literal/);
+              if (step === 5) assert.match(JSON.stringify(last.content), /delay_ms.*3100/);
               if (step === 6) assert.match(JSON.stringify(context.messages), /Agent self-prompt.*fresh/);
               const tool = Array.isArray(action);
               return { role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),

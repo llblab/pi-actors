@@ -110,7 +110,7 @@ Name a tool after what owns the behavior (`audio_transcribe`, `repo_check`). Kee
 
 ## One-shot self-prompt
 
-For a visible message back to this same coordinator, explicitly register `actors_tool_register name=actors_notify from=actors/notify` when authorized. Never spawn it. Once callable, use the tool’s own schema. `followUp` waits for settlement and the idle delay; `steer` targets the next eligible active boundary. A new accepted request replaces the pending one. Input or shutdown cancels it. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
+For a visible message back to this same coordinator, explicitly register `actors_tool_register name=actors_notify from=actors/notify` when authorized. Never spawn it. Once callable, use the tool’s own schema. `followUp` waits for settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary. A new accepted request replaces the pending one. Input or shutdown cancels it. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
 
 ## Run workflow
 

@@ -197,7 +197,7 @@ Scope: `actors/notify` provides visible session-local delivery, independent of d
 ### N2 — Optional provider interoperability
 
 - [ ] **N2.1 — Verify unforced tool discovery.** Compare the default `actors_notify`, a renamed specialization, an inactive tool and competing capabilities using ordinary prompts, not forced invocation. Check correct timing, cancellation, receipt interpretation and no routine provider onboarding. Keep delivery independent of the consuming Skill and avoid duplicate registrations.
-- [ ] **N2.2 — Verify independent installation.** `@llblab/pi-grow-loop` owns `loop`, `while-true`, `grow` and `drying` and only exposes Skills. Check that the four remain usable without a self-prompt provider, that an available provider can deliver one justified successor, and that `pi-actors` works without those Skills. In `pi-kit` verify one owner per Skill, no legacy scheduler and no duplicate tools. Do not treat delivery support as authority to schedule work.
+- [ ] **N2.2 — Verify behavior and distribution beyond [SDK discovery](docs/releasing.md#first-request-and-reload).** Replay a scoped task with no provider (useful checkpoint, no scheduling claim), with a provider (one justified successor) and with intervening user input (no stale wake). In an authorized Pi Kit candidate verify one owner per Skill, no legacy scheduler and no duplicate tools.
 
 ## 8. Self-hosting and portable agent applications
 

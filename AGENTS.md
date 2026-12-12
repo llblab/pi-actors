@@ -27,6 +27,8 @@ Operator rules (2026-11-27):
 
 ## Verified Insights
 
+- **Test the boundary that can drift.** For [registered tools](docs/tool-registry.md#resolution), retain a handler across replacement and invoke it directly as well as through Pi. A matching name or restored fingerprint is not a continuous binding. For [Notify](docs/template-recipes.md#native-self-prompt), test missing settlement evidence separately from an explicit success and count starts, not receipts.
+- **Observe the full provider surface.** Pi can send structured system sections with empty text content. Inspect the active representation and tool declarations before and after reload; an empty content string alone does not establish missing Skills. Keep discovery, unforced selection and actual delivery as separate claims.
 - **Check behaviour with real launches.** Run the packaged path with a stub executable (for example a fake `pi` recording its arguments) and read the produced files and completion card. This found missing model inheritance, an ignored `run_id` argument, dangling file references and a failure body overwritten after publication, all under green tests.
 - **Empty argv words are intentional omissions.** Preserve the [command-template argv contract](docs/command-templates.md#placeholders): bundled Swarm Recipes depend on omitting the empty tools value when choosing `--no-tools`.
 - **Runtime-owned values win silently.** A Recipe argument named like one of them (`run_id`, `state_dir`, `trace_file`) is overwritten at launch and does nothing.

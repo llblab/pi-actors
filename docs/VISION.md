@@ -42,6 +42,14 @@ The [save-message example](../skills/actors/references/recipes.md#named-import-c
 
 An experiment may become a reviewed draft, a user tool, a maintained Skill component and eventually a default. Promotion is an explicit decision at each boundary, not a usage counter or a model-driven background process. A portable script remains useful even if no promotion ever happens.
 
+## Compact intent across turns
+
+A Skill composition compresses a procedure, not the evidence needed to resume it. Keep the goal, verified checkpoint, next check and limits in the handoff. Use the [Actors handoff guidance](../skills/actors/SKILL.md#compact-handoffs) when both sides know the vocabulary. Otherwise state the next step directly. The receiving agent can change its method if new evidence warrants it, but a callback cannot expand the task.
+
+There are three independent decisions: a method determines what useful work remains, a loop decides whether to request another pass, and the host decides whether it can deliver that request. A completed Run already has a completion channel. Adding a timer for the same result creates two competing reasons to resume. Keep [Notify](template-recipes.md#native-self-prompt) for a justified next turn, not for watching a Run.
+
+The same separation applies to delegation. A [registered profile](subagent-composition.md#bind-the-launch-policy-once) can narrow the choices exposed by one tool. A default is a preference, not enforcement. Never treat a narrower interface as proof of narrower authority elsewhere.
+
 ## Self-hosting without recursion
 
 Native operations own semantics. Recipes define capabilities. Tools expose a selected capability to an agent.

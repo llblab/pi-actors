@@ -6,14 +6,14 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
-- **Release first:** section 1 is the active plan. F1.7 and U1 supply its loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
+- **Self-hosting first:** [section 8](#8-self-hosting-and-portable-agent-applications) is the active development plan. Release is paused. F1.7 and U1 supply loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
 - **Delivery acceptance:** [N1 — `notify` and context inversion](#7-context-inversion-via-notify) still needs host and transport evidence before relying on late cancellation or private-queue priority.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
 
-## 1. Release 2.0.0 — current work
+## 1. Release verification — on hold
 
-Outcome: an almost sterile, connected and verified repository, then the major release. Operator decisions of 2026-11-27 govern these tasks. **Each entity has one place:** no duplicates, no lookalike owners, no overcomplication, so neither an agent nor a reader of the code meets contradictions. Intermediate (non-release) commits on `dev` after each verified step are permitted; push, the release commit, tag, publication and live reload each need explicit permission. Take the tasks in order.
+Preserve the following verification gates for the next authorized release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
 
 - [ ] **K.8 — Release verification.**
   - [ ] Verify the Windows fixture corrections from PR #151 in all three native Windows jobs on the updated head: intentional session-directory moves (owners-a and installed replay), exact recorded artifact spelling and decoded steer references (owners-b). Keep all witnesses enabled.
@@ -198,6 +198,39 @@ Scope: `actors/notify` provides visible session-local delivery, independent of d
 
 - [ ] **N2.1 — Verify unforced tool discovery.** Compare the default `actors_notify`, a renamed specialization, an inactive tool and competing capabilities using ordinary prompts, not forced invocation. Check correct timing, cancellation, receipt interpretation and no routine provider onboarding. Keep delivery independent of the consuming Skill and avoid duplicate registrations.
 - [ ] **N2.2 — Verify independent installation.** `@llblab/pi-grow-loop` owns `loop`, `while-true`, `grow` and `drying` and only exposes Skills. Check that the four remain usable without a self-prompt provider, that an available provider can deliver one justified successor, and that `pi-actors` works without those Skills. In `pi-kit` verify one owner per Skill, no legacy scheduler and no duplicate tools. Do not treat delivery support as authority to schedule work.
+
+## 8. Self-hosting and portable agent applications
+
+Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship useful applications without requiring the kernel for standalone work. Let pi-actors construct its own tool surface through Recipes. Keep host policy and execution semantics native. Existing [registration](docs/tool-registry.md) and [input contracts](docs/template-recipes.md) remain authoritative until each change is verified.
+
+### H1 — Prove two different native operations
+
+Exit: the same static native selector supports a user-owned notification and protected inspection, without expanding authority or changing either result.
+
+- [ ] **H1.1 — Normalize Notify.** Accept the existing standalone spelling and `template.native` through one resolver. Preserve direct delegation, schema/defaults, one-slot timing, legacy errors and no Run. Reject mixed selectors, dynamic names, command flags, nested nodes and imports. Verify with self-prompt, resolver and Recipe QA tests.
+- [ ] **H1.2 — Bind protected Inspect.** Resolve the bundled definition before Skill discovery, retain checked session/generation ports and existing public and saved-call schemas. Reject substitution by user files, aliases, command execution or a same-named Skill. Verify source/packed SDK with exclusions, unavailable scope and foreign-name collisions.
+
+### H2 — Project the protected core
+
+Exit: core and user definitions share contract resolution and projection without coupling registration to a healthy user registry.
+
+- [ ] **H2.1 — Freeze compatibility evidence.** Compare against `1e7ceee` on a clean agent root. Record core names, schemas, snippets, legacy dispatch, filtered loadouts, receipt shapes, prompt bytes and startup cost. Use tool-names SDK, registration-truth, tools and installed-package journeys. Separate measured changes from model usability claims.
+- [ ] **H2.2 — Consolidate projection.** Reuse the effective Recipe bindings for schema, activation and execution; bind executors at the composition root. Remove duplicate native selection, not operation-specific validation. Verify unknown/mismatched operations, no import cycle, no ambient fallback, source/packed parity and no double registration.
+- [ ] **H2.3 — Self-host Register.** Bootstrap the protected `actors_tool_register` without invoking itself. Keep listing, source modes, collision rules, disabled state, partial-effect diagnostics and rollback. Prove recovery with an invalid user Recipe and no active Skills using registry, runtime and installed tests.
+- [ ] **H2.4 — Bind Spawn.** Preserve exact-name allocation, draft capture, correlation, launch receipts, nested forwarding and cancellation. Verify tools-spawn, async-runs and real SDK lifecycle fixtures; no nested execution authority.
+- [ ] **H2.5 — Bind Control.** Keep target normalization, ownership, generation, declared actions, delivery uncertainty and kill semantics. Replay tools-message, runs-control-delivery and installed tests. Reject rebinding through an untrusted wrapper or stale host handle.
+
+### H3 — Earn composition through applications
+
+- [ ] **H3.1 — Standalone Skill proof.** Use an existing script-backed Skill to demonstrate CLI without Pi, a one-off Recipe, a bound tool and use as a component. Compare outputs and refusal behavior on identical disposable inputs. Verify no script dependency on the registry, no extra model, no installation needed for one-off use. Keep the optional human view independent.
+- [ ] **H3.2 — Specialization inquiry.** Compare existing `args`, `defaults`, `values` and import binding on a real recurring read-only query. Prove public free inputs equal accepted inputs including direct calls. Do not change global precedence. Reject or defer fixed binding if it cannot be enforced without a new contract.
+- [ ] **H3.3 — Control specialization gate.** Only after H3.2 and a concrete service need, review a fixed action against target substitution, generation replacement, host exclusion and partial effects. No action alias, new graph effect or authority expansion without explicit adoption and negative SDK evidence.
+- [ ] **H3.4 — Installation policy.** Compare the existing starter list with ordinary distribution-owned wrapper files only if an independent consumer needs them. Preserve user ownership, filtered Skills and one registry. Reject a second discovery/fallback mechanism.
+
+### H4 — Convergence and version decision
+
+- [ ] **H4.1 — Remove superseded paths.** Compare H2.1 before and after; retain rollback and legacy witnesses. Measure context, startup work and the implementation cost of a new specialization. Check graph ownership, package inclusion, `npm run validate` and dependency audit.
+- [ ] **H4.2 — Decide the release line.** Evaluate **3.0.0** against the public compatibility diff, including host and Recipe behavior. Document migration and rollback for any break; retain a compatible minor option otherwise. Do not bump solely for an internal refactor. Section 1 owns release checks and separate approval.
 
 ## Evidence and scope notes
 

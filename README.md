@@ -2,7 +2,9 @@
 
 ![pi-actors banner](https://raw.githubusercontent.com/llblab/pi-actors/main/banner.jpg)
 
-A **declarative language for composing subagents** and a local Run kernel for [Pi](https://github.com/earendil-works/pi).
+Build reusable agent tools from Skills, standalone programs and composable Recipes. Use the local Run kernel for [Pi](https://github.com/earendil-works/pi) when a task needs supervision.
+
+[Vision: Skills as applications and a self-hosting tool surface](docs/VISION.md) · [Current Recipe contract](docs/template-recipes.md) · [Tool registry](docs/tool-registry.md)
 
 Write a command once, bind it to a profile, then use that profile for a single task or as one voter in a review. Change the harness without rewriting the reviewers. [How composition works](docs/subagent-composition.md).
 

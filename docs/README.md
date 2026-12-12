@@ -4,6 +4,7 @@ Living index of all documentation in the `/docs` directory.
 
 ## Documents
 
+- [VISION.md](./VISION.md) — Skills as standalone applications, Recipe binding, self-hosting and the native boundary
 - [agent-experience.md](./agent-experience.md) — Adopted project-wide AX standard: JSON structured inputs, block-YAML runtime-output metadata and unchanged authored text/Markdown; tool receipts and outcomes share the direction, while history/service framing and pending rollout remain explicit
 - [command-templates.md](./command-templates.md) — Portable synchronous command execution standard
 - [template-recipes.md](./template-recipes.md) — Saved JSON/Markdown recipe standard, imports, and reusable command-template graph composition

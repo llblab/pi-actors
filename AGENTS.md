@@ -9,6 +9,7 @@ General project guidance describes the supported behavior without tying it to a 
 - injected system prompt: routing-only meta-protocol that selects the owning Skill.
 - `AGENTS.md`, source, and tests: implementation protocol and executable evidence.
 - `BACKLOG.md`: canonical future-only work.
+- `docs/VISION.md`: architectural direction and decision criteria; distinguish targets from implemented contracts. Prefer a standalone program and Recipe before adding a native operation. A Recipe selects behavior, never its own authority.
 - `CHANGELOG.md`: completed delivery history.
 
 Operator rule: keep bundled Skills true to the product without a separate permission step. The test is the agent's convenience: when a product change would make a Skill harder to understand or use (new mandatory arguments, lost abilities, more rules), question the change itself and raise it, rather than only documenting it. Skills describe what an agent can do now, not unavailable behavior or kernel internals.

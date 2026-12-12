@@ -2,8 +2,12 @@
 
 `subagent` is the one persistent subagent tool and the one machine-readable configuration of which harnesses and model profiles may be delegated to. It lives at `~/.pi/agent/recipes/subagent.json` and is seeded from the bundled `swarm/subagent` Recipe while the `swarm` Skill is active and that file is absent.
 
+The bundled `swarm/subagent` is the reusable capability. Its starter runs in the coordinator's harness (Pi), resolving `{current_model}` and `{current_thinking}` at each launch, not at registration. It does not infer a different CLI from a model provider. A fresh registration delegates to this Recipe; it does not snapshot local preferences.
+
+The registered `user/subagent` owns local policy. Use `defaults` for overridable preferences. For restrictions, expose only the free inputs, enumerate authorized profiles and pin the remaining arguments in each branch. Use the registered tool for delegation; never fall back to the starter to evade a restriction.
+
 - The authored `description` is projected into the host tool context for every session, so enrolled profiles and their limits are visible without copying them into memory.
-- `profile:enum(<ids>)` is the complete set of delegable profiles. A launch can name only those values; it cannot choose a model, reasoning level or permission flag, because pinned arguments live in each branch `template` and are never caller-overridable.
+- `profile:enum(<ids>)` is the complete set of delegable profiles. A pinned profile omits model, reasoning and permission flags from public inputs. The uncustomized Pi starter instead exposes `model`, `thinking` and `tools` as overrides.
 - Each branch is selected by `when: "profile == <id>"`. One Recipe therefore dispatches to Pi itself and to any explicitly enrolled harness without kernel or Skill changes.
 - A `disabled: true` file stays persisted but exposes no tool. Deleting the file re-seeds the Pi-only starter at the next session start, so `disabled: true` is the durable off switch.
 

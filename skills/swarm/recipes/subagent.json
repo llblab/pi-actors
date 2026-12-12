@@ -1,5 +1,5 @@
 {
-  "description": "Launch an enrolled subagent (async Run). Active profile: pi (default Pi subagent using current model/thinking, optional tools allowlist, optional cwd). Update this Recipe via actors_tool_register with imports to compose swarm/harness-* primitives or Level-0 custom branches.",
+  "description": "Launch an enrolled subagent (async Run). The Pi starter uses the coordinator's current model and thinking at each call unless overridden. Register profiles on subagent to pin models, harnesses and limits.",
   "async": true,
   "imports": {
     "pi": "swarm/harness-pi"

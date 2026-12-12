@@ -41,7 +41,7 @@ Use different lenses for breadth and repeated independent judges for confidence.
 
 ## Subagent tool and external harnesses
 
-`subagent` is both the persistent subagent tool and its configurator: the `description` and `profile:enum(...)` declare every enrolled Pi and external-harness profile, and the pinned flags in each `when` branch decide what one delegation may do. Keep it the single source of truth instead of repeating model or harness rules elsewhere, and prefer it over ad-hoc command strings when the profile set matters.
+The bundled `swarm/subagent` defaults to Pi with the coordinator’s current model and thinking at launch. Keep local defaults and restrictions in the registered tool, not in the shared Recipe. `subagent` is both the persistent subagent tool and its configurator: the `description` and `profile:enum(...)` declare every enrolled Pi and external-harness profile, and the pinned flags in each `when` branch decide what one delegation may do. Keep it the single source of truth instead of repeating model or harness rules elsewhere, and prefer it over ad-hoc command strings when the profile set matters.
 
 Enroll, migrate, update, audit, smoke-test or disable a profile inside this Skill: see [subagent harnesses](./references/subagent-harnesses.md). Enroll an external harness only on explicit user instruction that names the harness, model, reasoning level, purpose and permission limits.
 

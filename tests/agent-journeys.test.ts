@@ -519,6 +519,21 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     assert.equal(runtime.getToolStatus("subagent")?.callable_now, true);
     assert.match(String(subagent.description), /Launch an enrolled subagent/);
     assert.match(String(subagent.promptSnippet), /Launch an enrolled subagent/);
+    const starter = runtime.getTools().get("subagent")!;
+    assert.equal(starter.defaults.profile, "pi");
+    assert.equal(starter.defaults.model, "{current_model}");
+    assert.equal(starter.defaults.thinking, "{current_thinking}");
+    for (const [id, thinking] of [["first", "low"], ["second", "high"]]) {
+      const captured = new Error("captured before launch");
+      let values: any;
+      await assert.rejects(subagent.execute("inherit", { prompt: "probe" }, undefined, undefined, {
+        ...launch, model: { provider: "fixture", id }, getThinkingLevel: () => thinking,
+        launchRun(params: any) { values = params.values; throw captured; },
+      }), error => error === captured);
+      assert.equal(values.profile, "pi");
+      assert.equal(values.current_model, "fixture/" + id);
+      assert.equal(values.current_thinking, thinking);
+    }
     const seededBytes = await readFile(subagentJson, "utf8");
     runtime.loadTools(runtimeCtx, context);
     assert.equal(await readFile(subagentJson, "utf8"), seededBytes, "A reload persists the seeded Recipe unchanged");
@@ -641,6 +656,11 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     subagent = definitions.get("subagent");
     assert.ok(subagent);
     assert.match(String(subagent.promptSnippet), /enrolled stub harness profiles/);
+    for (const key of ["model", "thinking", "tools"]) {
+      assert.equal(Object.hasOwn(subagent.parameters.properties, key), false);
+      await assert.rejects(subagent.execute("override", { prompt: "probe", [key]: "other" }, undefined, undefined,
+        { ...launch, launchRun() { throw new Error("unexpected launch"); } }), /Unexpected tool input/);
+    }
     const enrolledRecipe = JSON.parse(await readFile(subagentJson, "utf8"));
     assert.deepEqual(enrolledRecipe.args, ["profile:enum(pi,agy-neon-high,claude-ro,codex-high)", "prompt", "cwd:path"]);
     assert.deepEqual(enrolledRecipe.defaults, { profile: "pi", cwd: "." });

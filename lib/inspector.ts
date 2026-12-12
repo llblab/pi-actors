@@ -11,7 +11,8 @@ import { projectRunControl } from "./control-projection.ts";
 import { observeExecutionFileMeasurement, observeExecutionRunnerStream, type ExecutionFileMeasurement, type ExecutionRunnerStream, type ExecutionRunnerStreamObservation, type ExecutionTextReading } from "./execution-files.ts";
 import { EXECUTION_CHRONOLOGY, observeRecordedExecutionAgents, type RecordedAgentTurnReading } from "./execution-sessions.ts";
 import { DEFAULT_INSPECT_LINES, RUN_RECORD_READ_MAX_BYTES } from "./limits.ts";
-import { normalizeRecipeControl } from "./recipe-control.ts";
+import { normalizeControlInput } from "./control.ts";
+import { controlInputMismatch, normalizeRecipeControl, readControlInputs, type ControlInputMode, type ControlInputs } from "./recipe-control.ts";
 import { createContextIdentityPrivacyCheck, createRunRecipeBodyRedactor, createRunRecipeTextRedactor, projectRunRecipe, type RunRecipeView } from "./recipe-projection.ts";
 import { computeRunControlCapacity, runControlStatusTimestamp } from "./run-evidence-policy.ts";
 import { describeRunArtifactReferences, isRunStepFile, observeCheckedRunArtifactReference, shadowsCanonicalRunFile, type RunArtifactObservation } from "./runs-artifacts.ts";
@@ -102,7 +103,20 @@ type InspectorServiceReadiness =
   | Readonly<{ state: "listener_open_recorded"; at: string }>
   | Readonly<{ state: "not_applicable" | "unconfirmed" | "unavailable" }>;
 
+export type InspectorActionResult = "rejected" | "delivered" | "unconfirmed";
+export type InspectorActionTicket = Readonly<{
+  action: string;
+  inputMode: ControlInputMode;
+  confirm(input?: unknown): Promise<InspectorActionResult>;
+}>;
+export type InspectorControlPort = (stateDir: string,
+  request: { action: string; input?: unknown; run_instance_id: string },
+  options: { ownerId: string; declared: { run: string; inputMode: ControlInputMode; selectionCurrent(): boolean } },
+) => Promise<Record<string, unknown>>;
+
 type DirectActorInspectorControl = Readonly<{
+  interactive?: Readonly<ControlInputs>;
+  prepareAction?(action: string): InspectorActionTicket | undefined;
   actions: readonly string[];
   readiness: InspectorServiceReadiness;
   endpoint: Readonly<{ state: "absent" | "unavailable" } | { state: "recorded"; value: Readonly<RunControlEndpoint> }>;
@@ -314,10 +328,11 @@ function readBoundDirectControlEvidence(entry: BoundDirectRun, ownerId: string, 
     descriptor: endpoint.state === "observed" ? { state: "recorded" as const, value: Object.freeze(endpoint.endpoint) } : { state: endpoint.state },
     coverage: { state: observed.state, bytes: observed.state === "observed" ? observed.bytes : null,
       retained: journal.records.length, partial: projected.diagnostics.length > 0 || journal.records.length > 20 },
+    selectionCurrent: () => unchanged() && endpoint.unchanged(),
     unchanged: () => unchanged() && endpoint.unchanged() && observed.unchanged() };
 }
 
-export type NamedDirectRunControl = Readonly<Omit<DirectActorInspectorControl, "requests" | "stalePending" | "readiness"> & {
+export type NamedDirectRunControl = Readonly<Omit<DirectActorInspectorControl, "interactive" | "prepareAction" | "requests" | "stalePending" | "readiness"> & {
   scope: "recorded_control"; capacity_basis: "parsed_journal"; requests: readonly Readonly<ReturnType<typeof projectRunControl>>[];
 }>;
 
@@ -561,7 +576,7 @@ function readBoundInspectorProgress(entry: BoundDirectRun, ownerId: string, curr
 
 /** Kernel-only selection scoped to the original list and caller lifetime; no legacy path or default stop port. */
 export function observeDirectActorInspectorList(root: string, ownerId: string, sessionIsCurrent: () => boolean,
-  stop?: DirectActorInspectorKillPort): DirectActorInspectorList {
+  stop?: DirectActorInspectorKillPort, send?: InspectorControlPort): DirectActorInspectorList {
   let revoked = false;
   const admitted = () => {
     if (!revoked) {
@@ -750,11 +765,26 @@ export function observeDirectActorInspectorList(root: string, ownerId: string, s
           : item.status !== "running" || !openedAt ? { state: "unconfirmed" }
           : createContextIdentityPrivacyCheck(meta.value)({ ready_at: openedAt })
             ? { state: "listener_open_recorded", at: openedAt } : { state: "unavailable" };
+        let interactive: Readonly<ControlInputs> | undefined;
+        if (send && readiness.state === "listener_open_recorded") {
+          try { interactive = readControlInputs(actions, meta.value.control_inputs); }
+          catch { projected.diagnostics.push({ reason: "invalid_control_inputs" }); }
+        }
         if (!evidence.unchanged()) return undefined;
-        return Object.freeze({ actions: Object.freeze(actions), endpoint: Object.freeze(descriptor), journal: Object.freeze(coverage),
+        const view: DirectActorInspectorControl = { actions: Object.freeze(actions), endpoint: Object.freeze(descriptor), journal: Object.freeze(coverage),
           readiness: Object.freeze(readiness),
           requests: Object.freeze(projected.rows.map(({ value, age, reason }) => ({ value, age, reason }))),
-          diagnostics: Object.freeze(projected.diagnostics), capacity: projected.capacity, stalePending: projected.stalePending });
+          diagnostics: Object.freeze(projected.diagnostics), capacity: projected.capacity, stalePending: projected.stalePending };
+        if (send && interactive && Object.keys(interactive).length) {
+          const modes = interactive;
+          // Neither the capability nor its closure belongs in a serialized observation.
+          Object.defineProperties(view, {
+            interactive: { value: modes },
+            prepareAction: { value: (action: string) =>
+              prepareInspectorAction(entry.row, ownerId, modes, action, evidence.selectionCurrent, send) },
+          });
+        }
+        return Object.freeze(view);
       } catch { entry.unchanged(); return undefined; }
     },
     prepareKill(item: Readonly<ActorInspectorRunItem>): DirectActorInspectorKillConfirmation | undefined {
@@ -783,6 +813,32 @@ export function observeDirectActorInspectorList(root: string, ownerId: string, s
 }
 
 const FEEDBACK_LIMIT = 180;
+
+function prepareInspectorAction(row: BoundDirectRun["row"], ownerId: string, modes: Readonly<ControlInputs>,
+  action: string, current: () => boolean, send: InspectorControlPort): InspectorActionTicket | undefined {
+  const { run, state_dir, run_instance_id } = row;
+  const inputMode = modes[action];
+  if (!inputMode || !current()) return undefined;
+  let consumed = false;
+  return Object.freeze({ action, inputMode, async confirm(input?: unknown): Promise<InspectorActionResult> {
+    if (consumed) return "rejected";
+    consumed = true;
+    let normalized: unknown;
+    try {
+      if (input !== undefined) normalized = normalizeControlInput(input);
+      if (controlInputMismatch(inputMode, normalized) || !current()) return "rejected";
+    } catch { return "rejected"; }
+    let dispatching = true;
+    try {
+      const receipt = await send(state_dir, { action, run_instance_id,
+        ...(normalized !== undefined ? { input: normalized } : {}) },
+        { ownerId, declared: { run, inputMode, selectionCurrent: () => dispatching && current() } });
+      return current() && receipt.delivery === "delivered" && receipt.run === run &&
+        receipt.run_instance_id === run_instance_id && receipt.action === action ? "delivered" : "unconfirmed";
+    } catch { return "unconfirmed"; }
+    finally { dispatching = false; }
+  } });
+}
 
 export interface ActorInspectorKillResult {
   ok: boolean;

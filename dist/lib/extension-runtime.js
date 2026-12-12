@@ -21,7 +21,7 @@ import * as Temp from "./temp.js";
 import { readDirectRunDisplayInventory, readDirectRunInventory } from "./runs-index.js";
 import * as Tools from "./tools.js";
 import * as ToolsResponse from "./tools-response.js";
-import { admitDirectRunSession, getRunStatus, killDirectRun, startDirectSessionRun, teardownDirectSessionRuns } from "./async-runs.js";
+import { admitDirectRunSession, getRunStatus, killDirectRun, sendRunControl, startDirectSessionRun, teardownDirectSessionRuns } from "./async-runs.js";
 export function createActorExtensionRuntime(pi, directRunSessionRoot) {
     let activeRunContext;
     let activeRunOwnerId;
@@ -209,7 +209,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
                 return !revoked;
             };
             return Object.freeze({ isCurrent,
-                observeList: () => observeDirectActorInspectorList(binding.root, binding.ownerId, isCurrent, killDirectRun) });
+                observeList: () => observeDirectActorInspectorList(binding.root, binding.ownerId, isCurrent, killDirectRun, sendRunControl) });
         },
         onInput(ctx) {
             if (runUiRuntime.isCurrentSessionContext(ctx))

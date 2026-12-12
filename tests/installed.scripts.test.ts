@@ -1526,7 +1526,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["trace-projection", ".*", 12],
       ["session-evidence", ".*", 7],
       ["execution-sessions", ".*", 4],
-      ["inspector", ".*", 45, windows ? 1 : 0],
+      ["inspector", ".*", 46, windows ? 1 : 0],
       ["agent-journeys", "^Recipe authoring example |^Unified subagent tool journeys ", 2],
       ["review-swarm-dogfood", ".*", 2, windows ? 2 : 0],
     ] as const) {

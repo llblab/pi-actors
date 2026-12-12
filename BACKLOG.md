@@ -47,8 +47,7 @@ Exit: Real loaded rendering is checked separately from source/headless/native pr
 ### Declarative Inspector actions
 
 - [ ] **I1 — Verify packed replay.** Run the installed Control contract suite with the I4 package checks. Verify input declarations from a registered tool and a file-backed Run agree. Keep the original generation’s captured contract independent of later Recipe edits.
-- [ ] **I2 — Wire the Inspector confirmation.** Bind a one-use ticket to the original row, observed endpoint and live session. Pass the declaration and selection check to `sendRunControl`; exercise stale selection, endpoint replacement and late revocation. Preserve Kill separately. Never retry ambiguous delivery or equate queued with handled.
-- [ ] **I3 — Complete the terminal interaction.** Add discoverable actions from Status with explicit confirmation, input editing, cancellation, failure and recorded outcomes. Preserve request browsing, narrow layouts and keyboard focus. No product-specific action names in the UI.
+- [ ] **I3 — Complete the terminal interaction.** Add discoverable actions from Status with explicit confirmation, input editing, cancellation, failure and recorded outcomes. Consume the original view’s one-use ticket. Preserve Kill separately, request browsing, narrow layouts and keyboard focus. Never retry ambiguous delivery or equate delivered with handled. No product-specific action names in the UI.
 - [ ] **I4 — Prove portability and converge.** Replay Music Player and Resource Locker using disposable fixtures, test source and packed parity and review shared projection cost. Evaluate H3.3 without introducing aliases by default. Keep S1 and supervision gates separate. Prepare 3.1.0 notes, version and release checks.
 
 ## 3. Session-wide completion index — future

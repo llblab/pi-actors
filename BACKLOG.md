@@ -207,7 +207,6 @@ Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship usef
 
 Exit: the protected core and user tools reuse every compatible contract and projection step without coupling recovery to a healthy user registry.
 
-- [ ] **H2.1 — Extend compatibility evidence.** Compare first request context and cold startup against `1e7ceee` on clean agent roots. Separate actual model-facing context and cold startup from serialized tool definitions and warm factory timing. Include filtered loadouts and inspect exposure after reload.
 - [ ] **H2.2 — Review the remaining split.** Core definitions now supply protected names and descriptions to typed factories; user tools still have a distinct projection path. Audit schema generation and host binding for real duplication. Prove an improvement with preserved validation, activation, saved-call dispatch and result shapes or keep the two lifetimes separate. No extra registry or new authority.
 - [ ] **H2.3 — Exercise recovery across host lifetimes.** Replay invalid user state, missing or replaced package resources, inactive and shadowed Skills, reload and restricted tool lists on supported source and installed SDKs. Verify no partial or duplicate core registration, no stale callable wrapper, and no authority gained by alternate names. Include registry rollback, nested forwarding, generation-fenced Control and self-prompt cancellation.
 
@@ -220,7 +219,7 @@ Exit: the protected core and user tools reuse every compatible contract and proj
 
 ### H4 — Convergence and version decision
 
-- [ ] **H4.1 — Remove superseded paths.** Compare H2.1 before and after; retain rollback and legacy witnesses. Measure context, startup work and the implementation cost of a new specialization. Check graph ownership, package inclusion, `npm run validate` and dependency audit.
+- [ ] **H4.1 — Remove superseded paths.** Compare [the SDK surface baseline](docs/releasing.md#first-request-and-reload) before and after; retain rollback and legacy witnesses. Measure context, startup work and the implementation cost of a new specialization. Check graph ownership, package inclusion, `npm run validate` and dependency audit.
 - [ ] **H4.2 — Decide the release line.** Evaluate **3.0.0** against the public compatibility diff, including host and Recipe behavior. Document migration and rollback for any break; retain a compatible minor option otherwise. Do not bump solely for an internal refactor. Section 1 owns release checks and separate approval.
 
 ## Evidence and scope notes

@@ -4,6 +4,7 @@
 
 ## 2.4.0: One-Shot Self-Prompts
 
+- `SDK compatibility`: Source and installed builds now check the tool declarations and prompt received by a scripted provider before and after reload, including restricted sessions and operation without Skills.
 - `Native Recipes`: Four protected package definitions supply the core tools before user discovery. Their public names, schemas and executors stay unchanged. `template.native` selects a standalone operation; the earlier Notify spelling still works. User definitions cannot remap core operations or embed native effects in command graphs.
 - `Agent experience`: Start with the task in the Actors Skill. Discover registered names with `actors_tool_register {}`, reuse active tools and choose one source for installation. Registration guidance separates activation problems from intentional changes. Compact launch receipts flag silent Runs and singleton services so callers know when not to wait for a completion.
 - `Self-prompts`: The active `actors` Skill now supplies `actors_notify` by default, using the same user Recipe bootstrap as `subagent`. Existing JSON and Markdown definitions win; disable the starter for a lasting opt-out. Visible coordinator self-prompts require no Run or per-request files. Acceptance is not delivery. Private transport queues and late aborts on Pi 1.0.0 may be invisible.

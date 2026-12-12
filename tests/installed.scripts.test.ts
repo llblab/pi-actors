@@ -622,6 +622,33 @@ async function preparePackedPackage(root: string, withPiPeers = true): Promise<s
   return packageDir;
 }
 
+test("first provider request and post-reload Inspect agree across source and packed loadouts", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-surface-"));
+  try {
+    const packed = await preparePackedPackage(root);
+    for (const mode of ["default", "inspect-only", "no-skills"]) {
+      const contracts = [];
+      for (const layout of ["source", "packed"]) {
+        const agent = await mkdtemp(join(root, "agent-"));
+        const { stdout } = await execFileAsync(process.execPath, [
+          "--import", pathToFileURL(join(process.cwd(), "tests/test-environment.mjs")).href,
+          "--experimental-strip-types", join(process.cwd(), "tests/fixtures/tool-surface-sdk.mjs"),
+          layout === "source" ? process.cwd() : packed, agent, layout, mode,
+        ], { timeout: 30_000 });
+        const result = JSON.parse(stdout);
+        assert.equal(result.layout, layout);
+        assert.equal(result.mode, mode);
+        assert.equal(result.observations.length, 2);
+        // Path lengths and startup timings vary. Compare the normalized provider payload, not a local clock.
+        const { processMs, rawPromptBytes, ...contract } = result.observations[0];
+        t.diagnostic(JSON.stringify({ layout, mode, processMs, rawPromptBytes, ...contract }));
+        contracts.push(contract);
+      }
+      assert.deepEqual(contracts[0], contracts[1], mode);
+    }
+  } finally { await rm(root, { recursive: true, force: true }); } // Scripted provider and read-only inventory; no Run.
+});
+
 test("source and packed default SDK advertise canonical tools and preserve explicit legacy dispatch with foreign collision refusal", async () => {
   for (const layout of ["source", "packed"] as const) {
     const root = await mkdtemp(join(tmpdir(), "pi-actors-tool-names-sdk-"));

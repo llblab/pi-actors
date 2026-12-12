@@ -23,6 +23,14 @@ Implementation and native CI acceptance are tracked in BACKLOG until the complet
 
 Run `npm run validate` and `npm run audit:dependencies` with Node24 selected, including after any login-shell setup. When launching validation from an Actor, clear `PI_ACTORS_DELIVERY_OWNER_ID`, `PI_ACTORS_DELIVERY_PARENT_RUN`, `PI_ACTORS_DELIVERY_PARENT_INSTANCE` and `PI_ACTORS_DELIVERY_PARENT_STATE_DIR` only in the test workload's environment. Otherwise independent SDK fixture coordinators may inherit the validation Actor's completion lineage and wait for the wrong coordinator. Keep the launcher's own lineage intact; this isolation changes neither product defaults nor test cases, the standard agent-directory preload or watchdogs.
 
+### First request and reload
+
+The installed test “first provider request and post-reload Inspect” runs the source entrypoint and an installed npm archive in fresh Node processes and empty agent directories. Its scripted provider observes the actual system message and tool declarations, then requests `actors_inspect {}` before and after SDK reload. It checks ordinary, Inspect-only and no-Skill configurations. This tests exposure and dispatch, not a model's unprompted tool selection.
+
+Compare like-for-like host versions. The fixture reports UTF-8 bytes and SHA-256 for the prompt (only agent and Skill roots normalized) and the serialized tool declarations. `rawPromptBytes` includes local path lengths. Only the first `processMs` measures Node process start through first provider entry, including Pi initialization. Use alternating fresh processes on one machine; caches may be warm. Neither timing nor a machine-specific digest is a CI threshold.
+
+Reference comparison: `1e7ceee` vs `36bcc6e`, archived builds with identical dependencies, Linux, Node 24.21.0, Pi SDK 1.0.0. All three profiles matched by normalized prompt and declaration hash across revisions and reload. The default profile measured 6,142 normalized prompt bytes and 10,803 tool bytes. Six interleaved pairs gave medians of 883 and 899.5 ms respectively (ranges 860–931 and 860–969 ms). This small sample does not establish a performance change.
+
 ## One-time npm Trusted Publisher setup
 
 Configure the existing public package `@llblab/pi-actors` on npmjs.com with a GitHub Actions Trusted Publisher using these exact values:

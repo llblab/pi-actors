@@ -1,6 +1,6 @@
 ---
 name: actors
-description: Use for pi-actors operation, diagnosis, or development involving Recipes, persistent tools, Run launch and inspection, Trace, Control, capability specialization, or activation.
+description: Use for pi-actors operation, diagnosis, or development involving Recipes, persistent tool setup and activation, Notify self-prompts, Run launch and inspection, Trace, Control, or capability specialization.
 ---
 
 # Actors
@@ -45,7 +45,10 @@ An inline spawn saves its template in `drafts/` and reports `draft_recipe`. An e
 ## Choose the operation
 
 ```text
-Run a maintained capability once
+Install a one-shot self-prompt tool
+→ see “Install Notify” below; never spawn actors/notify
+
+Run a command Recipe once
 → actors_spawn recipe=<skill>/<recipe>
 
 Run something new once
@@ -108,9 +111,29 @@ Then:
 
 Name a tool after what owns the behavior (`audio_transcribe`, `repo_check`). Keep existing names. A name already used by another tool is refused, and `update=true` does not override it.
 
-## One-shot self-prompt
+## Install Notify
 
-For a visible message back to this same coordinator, explicitly register `actors_tool_register name=actors_notify from=actors/notify` when authorized. Never spawn it. Once callable, use the tool’s own schema. `followUp` waits for settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary. A new accepted request replaces the pending one. Input or shutdown cancels it. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
+`actors/notify` is a maintained Skill Recipe, not a built-in tool. Reuse an active installation. To install it on request, make sure the `actors` Skill is active and call:
+
+```text
+actors_tool_register name=actors_notify from=actors/notify
+```
+
+This creates the user Recipe `~/.pi/agent/recipes/actors_notify.json`:
+
+```json
+{"template":"actors/notify"}
+```
+
+The filename gives the tool its name (`actors_notify`). Its `template` delegates to the Skill Recipe, which owns the inputs and delivery behavior. To set a one-minute default at installation, add `defaults={"delay":60000}` to the same registration. Only that override is added to the file. Do not copy the source, use named imports or spawn a Run.
+
+Check `callable_now: true` before using `actors_notify`. If false, stop at the reported activation boundary. Installation does not schedule a message.
+
+### Request one visible self-prompt
+
+Call the installed tool with literal `prompt` text for this coordinator. `followUp` waits for settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary.
+
+A new accepted request replaces the pending one. Input or shutdown cancels it. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
 
 ## Run workflow
 
@@ -143,7 +166,7 @@ Recipes stay with the Skill that owns their behavior. Load that Skill for select
 
 | Owner | Recipe families |
 | --- | --- |
-| `actors` | `notify` (registered tool only), `command-validate`, [`file-write`](./references/recipes.md#named-import-composition), `recipe-validate`, `jsonl-tail`, `run-summary`, `run-state-files`, `run-ops-snapshot`, [`resource-locker` and `resource-locker-snapshot`](./references/services.md#resource-locker) |
+| `actors` | [`notify`](#install-notify) (registered tool only), `command-validate`, [`file-write`](./references/recipes.md#named-import-composition), `recipe-validate`, `jsonl-tail`, `run-summary`, `run-state-files`, `run-ops-snapshot`, [`resource-locker` and `resource-locker-snapshot`](./references/services.md#resource-locker) |
 | `swarm` | Lens and quorum reviews, research synthesis, architecture, development tasking, readiness, and supporting `subagent-*` components |
 | `project-work` | Repository health, docs maintenance, release readiness/summary, Run reports, and supporting deterministic snapshots |
 | `music-player` | The controlled `playback` singleton |

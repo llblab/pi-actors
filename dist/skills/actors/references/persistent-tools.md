@@ -1,6 +1,6 @@
 # Persistent Tools
 
-Use a persistent tool when the agent should call a trusted capability by name across turns or sessions. Use `actors_spawn` instead for one-off Recipe execution.
+Use a persistent tool when the agent should call a trusted capability by name across turns or sessions. Use `actors_spawn` instead for one-off command execution. [Install Notify](../SKILL.md#install-notify) by direct delegation only. Calling the installed tool requests a self-prompt without launching a Run.
 
 ## Select the capability, not the execution mode
 

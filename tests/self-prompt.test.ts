@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { createSelfPromptDelivery } from "../lib/self-prompt.ts";
@@ -159,6 +159,15 @@ for (const variant of ["source", "compiled"]) {
       const alias = name + "_slow";
       const slow = await call("actors_tool_register", { name: alias, from: "actors/notify", defaults: { delay: 60000 } });
       assert.equal(slow.details.callable_now, true);
+      const saved = (id: string) => JSON.parse(readFileSync(join(root, "recipes", id + ".json"), "utf8"));
+      const skill = readFileSync(resolve(dir, "skills/actors/SKILL.md"), "utf8");
+      const install = skill.split("## Install Notify")[1]?.split("\n## ")[0] ?? "";
+      assert.ok(install.includes("actors_tool_register name=actors_notify from=actors/notify"));
+      assert.ok(install.includes("~/.pi/agent/recipes/actors_notify.json"));
+      const example = install.match(/```json\s+([^\x60]+)```/);
+      assert.ok(example, "Include the persisted Notify Recipe in the installation instructions");
+      assert.deepEqual(JSON.parse(example[1]), saved(name));
+      assert.deepEqual(saved(alias), { template: "actors/notify", defaults: { delay: 60000 } });
       assert.match(tools.get(alias).parameters.properties.delay.description, /60000/);
       assert.match(tools.get(alias).promptSnippet, /default 60000/);
       assert.doesNotMatch(tools.get(alias).promptSnippet, /default 3000/);

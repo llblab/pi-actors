@@ -224,7 +224,7 @@ test("Packaged Skill descriptions are stable routing triggers", () => {
     ]),
   );
   assert.deepEqual(descriptions, {
-    actors: "Use for pi-actors operation, diagnosis, or development involving Recipes, persistent tools, Run launch and inspection, Trace, Control, capability specialization, or activation.",
+    actors: "Use for pi-actors operation, diagnosis, or development involving Recipes, persistent tool setup and activation, Notify self-prompts, Run launch and inspection, Trace, Control, or capability specialization.",
     "music-player": "Use for starting, resuming, inspecting, and controlling one persistent local music playback actor from caller-approved files, directories, URLs, or playlists.",
     "project-work": "Use for repository health inspection, project summaries, documentation maintenance, release-readiness evidence, or bounded run-operation reports.",
     swarm: "Use when work needs multiple actors or subagents for independent implementation, artifact generation, review, delegated audit, research, or coordinated decomposition and integration.",

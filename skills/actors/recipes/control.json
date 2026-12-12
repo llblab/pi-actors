@@ -1,0 +1,6 @@
+{
+  "description": "Apply one Control action to a Run: kill, or an action the Run declares. This is not chat. Queued or delivered does not prove handling; check uncertain effects before retrying.",
+  "template": {
+    "native": "control"
+  }
+}

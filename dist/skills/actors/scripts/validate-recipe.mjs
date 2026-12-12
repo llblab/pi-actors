@@ -271,7 +271,7 @@ function validateKnownRecipeKeys(config) {
     visit(value.recover, `${path}.recover`);
   };
   // The resolver validates the complete native effect before QA.
-  if (config.template?.notify !== true) visit(config.template, "template");
+  if (!config.template?.native && config.template?.notify !== true) visit(config.template, "template");
   visit(config.recover, "recover");
   return diagnostics;
 }
@@ -462,7 +462,7 @@ function validateFile(
             },
           }
         : {}),
-      template: config.notify ? "notify" : templateKind(config.template),
+      template: config.native?.operation ?? templateKind(config.template),
     };
   } catch (error) {
     return {

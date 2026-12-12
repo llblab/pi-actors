@@ -1223,6 +1223,30 @@ test("packed artifact first session preserves agent-native Skill and tool parity
     ].sort();
     assert.deepEqual(loaded.music.schemaProperties, expectedSchema);
     assert.doesNotMatch(stderr, /ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING/);
+
+    // Only this disposable archive is touched. A broken protected definition cannot
+    // borrow a user/Skill file or publish a partial set of canonical tools.
+    const { default: load } = await import(pathToFileURL(join(packageDir, "dist/pi-actors/index.js")).href);
+    const registered: string[] = [];
+    const bootstrap = () => load({
+      on() {}, registerCommand() {}, registerMessageRenderer() {},
+      registerTool: (tool: { name: string }) => registered.push(tool.name),
+    });
+    for (const operation of ["register", "spawn", "control", "inspect"]) {
+      const file = join(packageDir, "dist/skills/actors/recipes", operation + ".json");
+      const original = await readFile(file, "utf8");
+      assert.deepEqual(JSON.parse(original).template, { native: operation });
+      for (const template of ["echo no", { native: "notify" }, { native: operation === "register" ? "inspect" : "register" }]) {
+        await writeFile(file, JSON.stringify({ description: "Wrong source", template }));
+        assert.throws(bootstrap, /native|protected core/i);
+      }
+      await rm(file);
+      assert.throws(bootstrap, /protected core/i);
+      assert.deepEqual(registered, []);
+      await writeFile(file, original);
+    }
+    bootstrap();
+    assert.deepEqual(registered, loaded.tools.slice(0, 8).map((tool: any) => tool.name));
   } finally {
     await removeTreeEventually(root);
   }
@@ -2475,7 +2499,7 @@ test("installed Skill Recipe QA matches the source capability inventory", async 
       ...args,
     ]);
     assert.deepEqual(JSON.parse(installed.stdout), JSON.parse(source.stdout));
-    assert.equal(JSON.parse(installed.stdout).total, 58);
+    assert.equal(JSON.parse(installed.stdout).total, 62);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

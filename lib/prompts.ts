@@ -11,10 +11,6 @@ export function registrationNextActions(tool: string, callableNow: boolean): str
     : `Check session activation for ${tool}; do not overwrite or spawn.`];
 }
 
-export const REGISTER_TOOL_DESCRIPTION =
-  "List registered names with {} or register a persistent custom tool with name and one source: from, template or draft. " +
-  "The list is not proof of callability. Registration reports activation separately.";
-
 export const REGISTER_TOOL_PROMPT_SNIPPET =
   "List registered names with {} or persist Recipes, command templates or drafts as tools";
 

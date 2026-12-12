@@ -5,6 +5,7 @@
  */
 import * as AsyncRuns from "./async-runs.js";
 import * as Control from "./control.js";
+import { readCoreToolRecipe } from "./recipes-references.js";
 import * as Schema from "./schema.js";
 import * as ToolsAccess from "./tools-access.js";
 import * as Limits from "./limits.js";
@@ -117,9 +118,8 @@ function runNextActions(run, result) {
 }
 export function createControlToolDefinition() {
     return {
-        name: "actors_control_apply",
+        ...readCoreToolRecipe("control"),
         label: "Control",
-        description: "Apply one Control action to a Run: kill, or an action the Run declares. This is not chat. Queued or delivered does not prove handling; check uncertain effects before retrying.",
         parameters: Schema.objectSchema({
             target: Schema.stringSchema("Use run:<id> for a Run in this session. Find declared actions with actors_inspect."),
             action: Schema.stringSchema("Lowercase ASCII Control action, at most 64 characters."),

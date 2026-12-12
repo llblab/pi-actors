@@ -4,7 +4,7 @@ A Recipe is a reusable executable definition. Address a maintained component as 
 
 ## Write and prove a Recipe
 
-These steps apply to command Recipes. [Notify](../SKILL.md#install-notify) is a registered-only effect: never spawn it or embed it in a command graph.
+These steps apply to command Recipes. A `template.native` selector is a standalone operation, not a command, import or Run. Use `actors_tool_register`, `actors_spawn`, `actors_inspect` and `actors_control_apply` directly; their package Recipes are protected. [Notify](../SKILL.md#install-notify) is the user-specializable exception: delegate with `from=actors/notify`.
 
 1. Name the reusable outcome and its caller inputs. Put the definition in an explicit project file while testing; move it into the owning Skill's `recipes/` only if the Skill should ship it. A JSON Recipe holds the definition directly. A Markdown Recipe can put fields in YAML frontmatter and the command in a `template` fence.
 2. Give it a short `description`, typed `args` such as `text:string` and `report:path`, and `defaults` only for declared inputs. Use placeholders for values, not shell interpolation: commands run without a shell. Start with one command; use an ordered array for a pipeline and named imports for maintained steps. Use `{skill_dir}` for a helper shipped by the owning Skill, not an installed absolute path.

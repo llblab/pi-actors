@@ -3,6 +3,7 @@
  * Zones: tool set, reserved tool names, pi-facing tool wiring
  * Owns public tool-family composition without owning individual tool behavior
  */
+import { CORE_RECIPE_TOOLS } from "./recipes-references.js";
 import * as ToolsInspect from "./tools-inspect.js";
 import * as ToolsMessage from "./tools-message.js";
 import * as ToolsRegister from "./tools-register.js";
@@ -15,10 +16,7 @@ export const RESERVED_TOOL_NAMES = new Set([
     "find",
     "grep",
     "ls",
-    "actors_tool_register",
-    "actors_spawn",
-    "actors_control_apply",
-    "actors_inspect",
+    ...Object.values(CORE_RECIPE_TOOLS),
     "register_tool",
     "message",
     "spawn",
@@ -27,10 +25,10 @@ export const RESERVED_TOOL_NAMES = new Set([
 // Compatibility dispatch is registered but omitted from model declarations and normal
 // callable listings. Active legacy names still execute saved native tool calls.
 export const LEGACY_TOOL_NAMES = {
-    register_tool: "actors_tool_register",
-    spawn: "actors_spawn",
-    message: "actors_control_apply",
-    inspect: "actors_inspect",
+    register_tool: CORE_RECIPE_TOOLS.register,
+    spawn: CORE_RECIPE_TOOLS.spawn,
+    message: CORE_RECIPE_TOOLS.control,
+    inspect: CORE_RECIPE_TOOLS.inspect,
 };
 export function createLegacyActorToolDefinitions(definitions) {
     return Object.entries(LEGACY_TOOL_NAMES).map(([name, canonical]) => {

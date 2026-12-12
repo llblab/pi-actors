@@ -57,6 +57,19 @@ A disabled Recipe stays persisted, leaves the active tool set, and refuses `acto
 
 A registered Recipe with an authored `description` projects that description into the host tool context as its `promptSnippet`, condensed to one line. Only when the description is absent or empty does the generic `Start async template recipe: <name>` form appear. This is presentation of the Recipe's own description, not a second registry or extra authority.
 
+## Protected core Recipes
+
+Before the first Skill snapshot, the extension reads four [native definitions](template-recipes.md#native-operations) from its own package, relative to the loaded module. In the source checkout this is `skills/actors/recipes/`; the compiled package uses `dist/skills/actors/recipes/`. No lookup in the working directory, active Skills or user registry substitutes for those files.
+
+| Definition | Protected tool |
+| --- | --- |
+| `register.json` | `actors_tool_register` |
+| `spawn.json` | `actors_spawn` |
+| `control.json` | `actors_control_apply` |
+| `inspect.json` | `actors_inspect` |
+
+The resolver checks the selector against the expected operation and projects the protected name and authored description. The corresponding typed factory still owns its schema, executor, host hints and runtime checks. Bootstrap constructs the whole set before publishing any tools. A missing or mismatched package definition fails construction: repair the package, not the user registry. These definitions are not copied into user storage, do not appear in the user tool list and cannot be captured by a same-named Skill. Pi still controls exposure.
+
 ## Bundled Skill bootstrap
 
 At `before_agent_start`, the extension uses the current active Skill snapshot to seed two ordinary user Recipes. It does not scan all Skill components for tools. The short list in `lib/runtime.ts` selects starters; it is not a second registry.
@@ -70,11 +83,11 @@ Each starter resolves independently. A missing or ambiguous source, a reserved o
 
 Use `actors_tool_register name=actors_notify update=true disabled=true` to keep Notify off. Deleting a starter is temporary: it can return at the next agent start. An inactive Skill leaves its wrapper on disk but cannot supply that capability. An existing alias is independent of the default name. Enrolling subagent profiles belongs to the `swarm` Skill.
 
-### Which tools should be Recipes?
+### Choosing a binding
 
 Separate the reusable interface from the operation it invokes. A default is justified when it gives agents a broadly useful capability with a stable contract, no effect at installation, and a user-owned off switch. Tools for a specific workflow stay in the owning Skill until selected. New defaults should delegate by logical identity rather than copying parameters or implementing a second execution path.
 
-- **Register:** keep `actors_tool_register` available independently of user Recipes. Listing names and managing user definitions must not require a working Recipe for the registry itself. A Recipe that could replace its own recovery path would weaken that guarantee.
+- **Register:** bootstrap `actors_tool_register` independently of user Recipes. Listing names and managing user definitions must not require a working Recipe for the registry itself. A Recipe that could replace its own recovery path would weaken that guarantee.
 - **Spawn:** keep `actors_spawn` for one-off commands, drafts and Runs. For a reusable launcher, specialize an async Recipe. Both use the same launch and coordinator-forwarding paths; nesting a second spawn adds no execution capability.
 - **Inspect:** keep `actors_inspect` for the current session’s checked inventory and exact-generation evidence. Use report Recipes for explicit file trees; those reports cannot establish live ownership. A narrower read-only projection is worth adding only for a repeated query that needs the same live evidence.
 - **Control:** keep `actors_control_apply` for a declared action or kill against a live, owned generation. A default target or action can be overridden. It is not a permission boundary. A specialized control would need fixed bindings and fresh owner, generation and action checks at invocation.

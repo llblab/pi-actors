@@ -203,22 +203,13 @@ Scope: `actors/notify` provides visible session-local delivery, independent of d
 
 Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship useful applications without requiring the kernel for standalone work. Let pi-actors construct its own tool surface through Recipes. Keep host policy and execution semantics native. Existing [registration](docs/tool-registry.md) and [input contracts](docs/template-recipes.md) remain authoritative until each change is verified.
 
-### H1 — Prove two different native operations
+### H2 — Converge projection and prove compatibility
 
-Exit: the same static native selector supports a user-owned notification and protected inspection, without expanding authority or changing either result.
+Exit: the protected core and user tools reuse every compatible contract and projection step without coupling recovery to a healthy user registry.
 
-- [ ] **H1.1 — Normalize Notify.** Accept the existing standalone spelling and `template.native` through one resolver. Preserve direct delegation, schema/defaults, one-slot timing, legacy errors and no Run. Reject mixed selectors, dynamic names, command flags, nested nodes and imports. Verify with self-prompt, resolver and Recipe QA tests.
-- [ ] **H1.2 — Bind protected Inspect.** Resolve the bundled definition before Skill discovery, retain checked session/generation ports and existing public and saved-call schemas. Reject substitution by user files, aliases, command execution or a same-named Skill. Verify source/packed SDK with exclusions, unavailable scope and foreign-name collisions.
-
-### H2 — Project the protected core
-
-Exit: core and user definitions share contract resolution and projection without coupling registration to a healthy user registry.
-
-- [ ] **H2.1 — Freeze compatibility evidence.** Compare against `1e7ceee` on a clean agent root. Record core names, schemas, snippets, legacy dispatch, filtered loadouts, receipt shapes, prompt bytes and startup cost. Use tool-names SDK, registration-truth, tools and installed-package journeys. Separate measured changes from model usability claims.
-- [ ] **H2.2 — Consolidate projection.** Reuse the effective Recipe bindings for schema, activation and execution; bind executors at the composition root. Remove duplicate native selection, not operation-specific validation. Verify unknown/mismatched operations, no import cycle, no ambient fallback, source/packed parity and no double registration.
-- [ ] **H2.3 — Self-host Register.** Bootstrap the protected `actors_tool_register` without invoking itself. Keep listing, source modes, collision rules, disabled state, partial-effect diagnostics and rollback. Prove recovery with an invalid user Recipe and no active Skills using registry, runtime and installed tests.
-- [ ] **H2.4 — Bind Spawn.** Preserve exact-name allocation, draft capture, correlation, launch receipts, nested forwarding and cancellation. Verify tools-spawn, async-runs and real SDK lifecycle fixtures; no nested execution authority.
-- [ ] **H2.5 — Bind Control.** Keep target normalization, ownership, generation, declared actions, delivery uncertainty and kill semantics. Replay tools-message, runs-control-delivery and installed tests. Reject rebinding through an untrusted wrapper or stale host handle.
+- [ ] **H2.1 — Extend compatibility evidence.** Compare first request context and cold startup against `1e7ceee` on clean agent roots. Separate actual model-facing context and cold startup from serialized tool definitions and warm factory timing. Include filtered loadouts and inspect exposure after reload.
+- [ ] **H2.2 — Review the remaining split.** Core definitions now supply protected names and descriptions to typed factories; user tools still have a distinct projection path. Audit schema generation and host binding for real duplication. Prove an improvement with preserved validation, activation, saved-call dispatch and result shapes or keep the two lifetimes separate. No extra registry or new authority.
+- [ ] **H2.3 — Exercise recovery across host lifetimes.** Replay invalid user state, missing or replaced package resources, inactive and shadowed Skills, reload and restricted tool lists on supported source and installed SDKs. Verify no partial or duplicate core registration, no stale callable wrapper, and no authority gained by alternate names. Include registry rollback, nested forwarding, generation-fenced Control and self-prompt cancellation.
 
 ### H3 — Earn composition through applications
 

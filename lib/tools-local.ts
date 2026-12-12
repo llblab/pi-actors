@@ -194,11 +194,12 @@ export function createRuntimeToolDefinition(
     paramSchema[arg] = typedArgSchema(arg, cfg.argTypes?.[arg]);
     if (requiredArgs.has(arg)) required.push(arg);
   }
-  if (cfg.recipe?.notify) {
+  if (cfg.recipe?.native && cfg.recipe.native.operation !== "notify") throw new Error("Protected core Recipe requires bootstrap");
+  if (cfg.recipe?.native?.operation === "notify") {
     paramSchema.prompt = Schema.stringSchema("Nonblank text for this session; not user input or a slash command.");
     paramSchema.delivery = { ...paramSchema.delivery, description: "followUp after settlement or steer at an active boundary.",
       default: cfg.defaults.delivery };
-    const { argument, delay } = cfg.recipe.notify;
+    const { argument, delay } = cfg.recipe.native;
     if (argument) {
       const ms = cfg.defaults[argument];
       description += ` followUp: ${argument} in milliseconds (${MIN_IDLE_MS}–${MAX_IDLE_MS}, ${ms === undefined ? "required" : `default ${ms}`}).`;
@@ -256,10 +257,10 @@ export function createRuntimeToolDefinition(
           }
         };
         if (!isAsyncRecipe) requireReadableSource();
-        if (cfg.recipe?.notify) {
+        if (cfg.recipe?.native?.operation === "notify") {
           if (signal?.aborted || !ctx.requestSelfPrompt) throw new Error("Self-prompt delivery unavailable");
           const input = params as Record<string, unknown>;
-          const { delay, argument } = cfg.recipe.notify;
+          const { delay, argument } = cfg.recipe.native;
           if (Object.hasOwn(input, "after_seconds")) throw new Error("Replace after_seconds with delay in milliseconds (seconds × 1000)");
           if (Object.keys(input).some(key => !cfg.args.includes(key))) throw new Error("Unexpected notify input");
           const delivery = input.delivery === undefined ? cfg.defaults.delivery : input.delivery;

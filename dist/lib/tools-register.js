@@ -5,6 +5,7 @@
  */
 import * as Prompts from "./prompts.js";
 import * as Registry from "./registry.js";
+import { readCoreToolRecipe } from "./recipes-references.js";
 import * as Schema from "./schema.js";
 const stringSchema = Schema.stringSchema;
 const booleanSchema = Schema.booleanSchema;
@@ -15,9 +16,8 @@ const objectSchema = Schema.objectSchema;
 const looseObjectSchema = Schema.looseObjectSchema;
 export function createRegisterToolDefinition(deps) {
     return {
-        name: "actors_tool_register",
+        ...readCoreToolRecipe("register"),
         label: "Register Tool",
-        description: Prompts.REGISTER_TOOL_DESCRIPTION,
         promptSnippet: Prompts.REGISTER_TOOL_PROMPT_SNIPPET,
         promptGuidelines: Prompts.REGISTER_TOOL_GUIDELINES,
         parameters: objectSchema({

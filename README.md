@@ -53,7 +53,7 @@ Before moving from the old `runs/` layout, finish or stop its Runs and settle pe
 
 ## Public Tools
 
-The four core tools are `actors_tool_register`, `actors_spawn`, `actors_control_apply`, and `actors_inspect`. Recipe tools are exposed separately. Explicit legacy `register_tool`, `spawn`, `message`, and `inspect` dispatch remains compatible with saved calls through the same schemas and executors. Saved Recipe identities and completion text are not migrated. Control applies Run/runtime actions, not chat. See [Tool Registry](docs/tool-registry.md#public-names-and-compatible-dispatch) for compatibility visibility, namespace and collision rules; this change does not reload an already running host.
+Four [protected package Recipes](docs/tool-registry.md#protected-core-recipes) define `actors_tool_register`, `actors_spawn`, `actors_control_apply`, and `actors_inspect`. User Recipe tools are exposed separately. Explicit legacy `register_tool`, `spawn`, `message`, and `inspect` dispatch remains compatible with saved calls through the same schemas and executors. Saved Recipe identities and completion text are not migrated. Control applies Run/runtime actions, not chat. See [Tool Registry](docs/tool-registry.md#public-names-and-compatible-dispatch) for compatibility visibility, namespace and collision rules; this change does not reload an already running host.
 
 ### `actors_spawn`
 

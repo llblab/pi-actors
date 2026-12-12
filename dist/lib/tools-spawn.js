@@ -9,7 +9,7 @@ import { withFileMutationLock, writeTextAtomic } from "./file-state.js";
 import * as Limits from "./limits.js";
 import * as ModelContext from "./model-context.js";
 import * as Paths from "./paths.js";
-import { MAX_RECIPE_FILE_BYTES } from "./recipes-references.js";
+import { MAX_RECIPE_FILE_BYTES, readCoreToolRecipe } from "./recipes-references.js";
 import * as Schema from "./schema.js";
 import { observeOptionalStateJson } from "./state-readers.js";
 import * as ToolsResponse from "./tools-response.js";
@@ -131,9 +131,8 @@ function runIdFromTarget(target) {
 }
 export function createSpawnToolDefinition() {
     return {
-        name: "actors_spawn",
+        ...readCoreToolRecipe("spawn"),
         label: "Spawn",
-        description: "Start one Run from a command Recipe or inline template. Finite Runs normally report back; do not poll. Singleton services need a readiness check.",
         parameters: Schema.objectSchema({
             artifacts: Schema.looseObjectSchema("Optional named artifact paths for the spawned Run."),
             as: Schema.stringSchema("Optional exact run:<id>. Omit for automatic naming; ordinary names are single-use per session."),

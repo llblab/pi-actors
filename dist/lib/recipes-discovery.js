@@ -104,6 +104,8 @@ function readDiscoveredRecipe(root, file, priority, defaultTool = false, userReg
             ...(userRegistry ? { recipeRoot: root } : {}),
             skillContext: resolutionContext?.activeSkills,
         });
+        if ((userRegistry || defaultTool) && config)
+            assertUserToolAllowed(config);
         const invalid = !config;
         const disabled = config?.disabled === true;
         return {
@@ -266,7 +268,12 @@ export function discoverRecipeSources(sources) {
     }
     return { active, entries, diagnostics };
 }
+function assertUserToolAllowed(cfg) {
+    if (cfg.native && cfg.native.operation !== "notify")
+        throw new Error("Protected core Recipes cannot be registered as user tools");
+}
 function projectRegisteredTool(identity, path, cfg, userRegistry) {
+    assertUserToolAllowed(cfg);
     const description = cfg.description ?? `Execute template recipe: ${identity}`;
     const argTemplate = cfg.template;
     const argTemplateConfig = typeof argTemplate === "object" && !Array.isArray(argTemplate)
@@ -321,7 +328,7 @@ export function summarizeRegisteredToolArgs(tool) {
     const requiredSet = new Set(required);
     const optional = publicArgs.filter((arg) => !requiredSet.has(arg));
     const recipe = tool.recipe;
-    if (recipe?.notify)
+    if (recipe?.native?.operation === "notify")
         return { required: ["prompt"], optional: publicArgs.filter(arg => arg !== "prompt") };
     if (recipe?.async === true) {
         if (recipe.singleton !== true)

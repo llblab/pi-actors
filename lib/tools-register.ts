@@ -6,6 +6,7 @@
 
 import * as Prompts from "./prompts.ts";
 import * as Registry from "./registry.ts";
+import { readCoreToolRecipe } from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 export type RegisterToolRuntimeDeps<TContext> =
   Registry.RegisterToolRuntimeDeps<TContext>;
@@ -22,9 +23,8 @@ export function createRegisterToolDefinition<TContext>(
   deps: RegisterToolRuntimeDeps<TContext>,
 ) {
   return {
-    name: "actors_tool_register",
+    ...readCoreToolRecipe("register"),
     label: "Register Tool",
-    description: Prompts.REGISTER_TOOL_DESCRIPTION,
     promptSnippet: Prompts.REGISTER_TOOL_PROMPT_SNIPPET,
     promptGuidelines: Prompts.REGISTER_TOOL_GUIDELINES,
     parameters: objectSchema(

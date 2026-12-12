@@ -112,6 +112,7 @@ A Run passes on at most 8 different requests.
 
 Use the owner’s Skill to choose inputs. Address each Recipe as `<skill>/<recipe>`.
 
+- `actors` core: `register`, `spawn`, `inspect`, `control` define the four tools above. Call their public names; do not spawn, import or re-register these protected Recipes.
 - `actors`: [`notify`](#install-notify) (registered tool only), `command-validate`, `recipe-validate`, [`file-write`](./references/recipes.md#named-import-composition), `jsonl-tail`.
 - `actors` reports: `run-summary`, `run-state-files`, `run-ops-snapshot`. For one Run here, use `actors_inspect` first.
 - `actors` services: [`resource-locker` and `resource-locker-snapshot`](./references/services.md#resource-locker).

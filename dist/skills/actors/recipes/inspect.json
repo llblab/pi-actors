@@ -1,0 +1,6 @@
+{
+  "description": "Check one Run's state, actions and files, or list this session's Runs. Results arrive on their own for ordinary Runs. Use for service checks or diagnosis, not polling.",
+  "template": {
+    "native": "inspect"
+  }
+}

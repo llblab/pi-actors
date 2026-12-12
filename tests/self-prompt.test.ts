@@ -67,6 +67,14 @@ test("self-prompt: native delegation rejects Run flags, imports, graph nesting a
   const active = createActiveSkillRecipeContext([{ name: "actors", baseDir: resolve("skills/actors") }]);
   const ctx = createRecipeResolutionContext("notification", process.cwd(), active);
   for (const raw of [
+    { template: { native: "notify", notify: true } }, { template: { native: "{operation}" } },
+    { template: { native: "not-an-operation" } }, { template: { native: "notify", template: "echo ignored" } },
+    { template: { native: "notify" }, retry: 2 }, { template: { native: "notify" }, imports: {} },
+    { template: [{ native: "notify", template: "echo no" }] },
+    { template: "echo outer", recover: { native: "notify", template: "echo no" } },
+    { description: "Not trusted", template: { native: "inspect" } },
+    { template: "actors/inspect" }, { template: ["actors/inspect", "echo no"] },
+    { imports: { nested: "actors/inspect" }, template: { name: "nested" } },
     { template: "actors/notify", async: true }, { template: "actors/notify", defaults: { other: true } },
     { template: "actors/notify", defaults: { delivery: "later" } }, { template: { notify: true, repeat: 2 } },
     { template: ["actors/notify", "echo test"] }, { imports: { nested: "actors/notify" }, template: { name: "nested" } },
@@ -77,7 +85,11 @@ test("notify binds only the selected millisecond input and leaves prompts opaque
   const active = createActiveSkillRecipeContext([{ name: "actors", baseDir: resolve("skills/actors") }]);
   const ctx = createRecipeResolutionContext("notification", process.cwd(), active);
   const admit = (raw: Record<string, unknown>) => admitUserRecipe(resolve("example.json"), ctx, raw, false);
-  const template = { notify: true };
+  const template = { native: "notify" };
+  const legacy = admit({ template: { notify: true } });
+  assert.equal(legacy.validated, true);
+  assert.deepEqual(admit({ template }).effectiveRecipe, legacy.effectiveRecipe);
+  assert.equal(admit({ template }).validated, true);
   for (const raw of [
     { template, delay: "{wait_ms}", args: ["other:number"] },
     { template, delay: "{prompt}" }, { template, delay: "{delivery}" },
@@ -177,6 +189,15 @@ for (const variant of ["source", "compiled"]) {
       const inventory = () => readdirSync(getExtensionTmpDir(), { recursive: true }).sort();
       const before = inventory();
       await assert.rejects(call("actors_spawn", { recipe: "actors/notify" }), /registered tool/);
+      for (const native of ["register", "spawn", "control", "inspect"]) {
+        const recipe = "actors/" + native;
+        const id = name + "_" + native;
+        await assert.rejects(call("actors_spawn", { recipe }), /protected|core/i);
+        await assert.rejects(call("actors_spawn", { template: { native, template: "echo no" } }), /native/i);
+        await assert.rejects(call("actors_tool_register", { name: id, from: recipe }), /protected|core/i);
+        assert.equal(tools.has(id), false);
+      }
+      assert.deepEqual(inventory(), before);
       t.mock.timers.enable({ apis: ["setTimeout"] });
       const result = await call("actors_notify", { prompt: "/not-a-command", delivery: "steer" });
       assert.equal(result.details.accepted, true);

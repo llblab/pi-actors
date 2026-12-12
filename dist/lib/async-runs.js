@@ -130,8 +130,10 @@ function readRecipeFile(file, cwd, options) {
     if (!config) {
         throw new Error(`Template recipe must define template: ${path}`);
     }
-    if (config.notify)
-        throw new Error("notify requires a registered tool; it cannot start a Run. Use the installed self-prompt tool, or see Install Notify in the actors Skill.");
+    if (config.native)
+        throw new Error(config.native.operation === "notify"
+            ? "notify requires a registered tool; it cannot start a Run. Use the installed self-prompt tool, or see Install Notify in the actors Skill."
+            : "Protected core Recipes cannot start a Run");
     if (config.disabled === true) {
         throw new Error(`Template recipe is disabled: ${path}`);
     }
@@ -148,6 +150,7 @@ function getRunIdFromFile(file) {
     return name || undefined;
 }
 function resolveStartParams(params, cwd, options) {
+    RecipesReferences.assertCommandGraph(params.template);
     if (!params.file)
         return params;
     const fileParams = readRecipeFile(params.file, cwd, options);

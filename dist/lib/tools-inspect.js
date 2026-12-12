@@ -4,6 +4,7 @@
  * Owns presentation of already admitted Run facts; evidence admission and privacy stay in domain readers.
  */
 import { RUN_DELIVERY_MODEL_MAX_BYTES } from "./limits.js";
+import { readCoreToolRecipe } from "./recipes-references.js";
 import * as Schema from "./schema.js";
 import * as ToolsAccess from "./tools-access.js";
 import * as ToolsResponse from "./tools-response.js";
@@ -87,9 +88,8 @@ function summarizeRun(run, ports, context) {
 }
 export function createInspectToolDefinition() {
     return {
-        name: "actors_inspect",
+        ...readCoreToolRecipe("inspect"),
         label: "Inspect",
-        description: "Check one Run's state, actions and files, or list this session's Runs. Results arrive on their own for ordinary Runs. Use for service checks or diagnosis, not polling.",
         parameters: Schema.objectSchema({ run: Schema.stringSchema("Run name from a launch receipt. Omit to list this session's Runs.") }, []),
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
             const input = asRecord(params);

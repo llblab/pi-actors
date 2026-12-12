@@ -44,12 +44,23 @@ export interface TemplateRecipeDefinition {
     env?: Record<string, string | null>;
     result_extract?: CommandTemplates.CommandTemplateResultExtract;
 }
+/** The selector describes semantics, never registration authority. */
+export declare const CORE_RECIPE_TOOLS: Readonly<{
+    readonly register: "actors_tool_register";
+    readonly spawn: "actors_spawn";
+    readonly control: "actors_control_apply";
+    readonly inspect: "actors_inspect";
+}>;
+type CoreOperation = keyof typeof CORE_RECIPE_TOOLS;
+type NativeBinding = {
+    operation: CoreOperation;
+} | {
+    operation: "notify";
+    delay: number | string;
+    argument?: string;
+};
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
-    /** Native registered-tool effect. Never execute it as a command graph. */
-    notify?: {
-        delay: number | string;
-        argument?: string;
-    };
+    native?: NativeBinding;
     name?: string;
     async?: boolean;
     recipe_dir?: string;
@@ -100,9 +111,17 @@ export declare function diagnoseRawRecipeConfigFailure(path: string): string | u
 export declare function parseRawRecipeConfigText(path: string, content: string): Record<string, unknown> | undefined;
 export declare function readRawRecipeConfig(path: string): Record<string, unknown> | undefined;
 export declare function getRecipeIdFromPath(file: string): string;
+/** Examine only executable positions, never arbitrary argument data. */
+export declare function assertCommandGraph(value: unknown): void;
+/** Bootstrap never consults an active Skill, a user registry or an import for a core definition. */
+export declare function readCoreToolRecipe(operation: CoreOperation): {
+    name: string;
+    description: string;
+};
 export declare function readResolvedRecipeConfig(file: string, stack?: string[], options?: ReadResolvedRecipeConfigOptions): TemplateRecipeConfig | undefined;
 export declare function buildRecipeContextRecords(file: string, context?: ActiveSkillRecipeContext, recipeRoot?: string): TemplateRecipeContextRecord[];
 export declare function getRecipeTemplate(value: unknown): CommandTemplateValue | undefined;
 export declare function isRecipeReference(value: unknown): boolean;
 export declare function isAsyncRecipeReference(value: unknown): boolean;
 export declare function isRecipeTool(template: unknown, recipe: TemplateRecipeConfig | undefined): boolean;
+export {};

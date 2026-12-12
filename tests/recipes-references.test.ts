@@ -1015,21 +1015,25 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
     .filter((identity) => identity.startsWith("actors/"));
   assert.deepEqual(identities, [
     "actors/command-validate",
+    "actors/control",
     "actors/file-write",
+    "actors/inspect",
     "actors/jsonl-tail",
     "actors/notify",
     "actors/recipe-validate",
+    "actors/register",
     "actors/resource-locker",
     "actors/resource-locker-snapshot",
     "actors/run-ops-snapshot",
     "actors/run-state-files",
     "actors/run-summary",
+    "actors/spawn",
   ]);
 });
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
   const components = listSkillRecipes(packageSkillContext);
-  assert.equal(components.length, 58);
+  assert.equal(components.length, 62);
   const emptyUserRoot = join(packageRoot, ".qa-empty-user-recipes");
   for (const component of components) {
     const config = readResolvedRecipeConfig(component.file, [], {

@@ -7,9 +7,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import * as Prompts from "../lib/prompts.ts";
+import { readCoreToolRecipe } from "../lib/recipes-references.ts";
 
 test("Register tool prompt copy names the actors_tool_register tool explicitly", () => {
-  assert.match(Prompts.REGISTER_TOOL_DESCRIPTION, /persistent custom tool/);
+  assert.match(readCoreToolRecipe("register").description, /persistent custom tool/);
   assert.match(Prompts.REGISTER_TOOL_PROMPT_SNIPPET, /command templates/);
   assert.equal(
     Prompts.REGISTER_TOOL_GUIDELINES.every((item) =>
@@ -26,7 +27,7 @@ test("Register tool prompt copy names the actors_tool_register tool explicitly",
 
 test("Register tool parameter descriptions cover public input fields", () => {
   assert.match(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.name, /snake_case/);
-  assert.match(Prompts.REGISTER_TOOL_DESCRIPTION, /List registered names with \{\}.*not proof of callability/);
+  assert.match(readCoreToolRecipe("register").description, /List registered names with \{\}.*not proof of callability/);
   assert.match(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.description, /new command template.*from to inherit/);
   assert.doesNotMatch(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.description, /Required unless deleting/);
   assert.match(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.from, /<skill>\/<recipe>/);

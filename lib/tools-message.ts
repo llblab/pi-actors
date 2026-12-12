@@ -6,6 +6,7 @@
 
 import * as AsyncRuns from "./async-runs.ts";
 import * as Control from "./control.ts";
+import { readCoreToolRecipe } from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import * as ToolsAccess from "./tools-access.ts";
 import * as Limits from "./limits.ts";
@@ -136,10 +137,8 @@ function runNextActions(run: string, result: Record<string, unknown>): string[] 
 
 export function createControlToolDefinition<TContext = unknown>(): any {
   return {
-    name: "actors_control_apply",
+    ...readCoreToolRecipe("control"),
     label: "Control",
-    description:
-      "Apply one Control action to a Run: kill, or an action the Run declares. This is not chat. Queued or delivered does not prove handling; check uncertain effects before retrying.",
     parameters: Schema.objectSchema(
       {
         target: Schema.stringSchema("Use run:<id> for a Run in this session. Find declared actions with actors_inspect."),

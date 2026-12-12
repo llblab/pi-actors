@@ -12,7 +12,7 @@ import { withFileMutationLock, writeTextAtomic } from "./file-state.ts";
 import * as Limits from "./limits.ts";
 import * as ModelContext from "./model-context.ts";
 import * as Paths from "./paths.ts";
-import { MAX_RECIPE_FILE_BYTES } from "./recipes-references.ts";
+import { MAX_RECIPE_FILE_BYTES, readCoreToolRecipe } from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import { observeOptionalStateJson } from "./state-readers.ts";
 import * as ToolsResponse from "./tools-response.ts";
@@ -145,10 +145,8 @@ export function createSpawnToolDefinition<
   TContext extends SpawnToolContext,
 >(): any {
   return {
-    name: "actors_spawn",
+    ...readCoreToolRecipe("spawn"),
     label: "Spawn",
-    description:
-      "Start one Run from a command Recipe or inline template. Finite Runs normally report back; do not poll. Singleton services need a readiness check.",
     parameters: Schema.objectSchema(
       {
         artifacts: Schema.looseObjectSchema(

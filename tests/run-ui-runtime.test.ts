@@ -2474,6 +2474,65 @@ test("Terminal activity animates only observed running Runs independently of del
   } finally { harness.runtime.close(); }
 });
 
+test("Notify prefix coexists with the original one-second animation and clears independently", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 0 });
+  t.mock.method(performance, "now", () => Date.now());
+  const ownerId = "notify-activity", flat = await flatSession(ownerId), harness = runtimeHarness();
+  const active = staleContext(ownerId);
+  active.context.mode = "tui"; active.context.hasUI = true;
+  const statuses: Array<string | undefined> = [];
+  active.context.ui.setStatus = (_key: string, text?: string) => statuses.push(text);
+  active.context.ui.theme.fg = (tone: string, text: string) => tone + "(" + text + ")";
+  const current = () => statuses.at(-1);
+  const seed = async (run: string) => {
+    const dir = claimRunStateDirectory(flat.directory(run), run);
+    await writeFile(join(dir, "run.json"), JSON.stringify({ run, ownerId, delivery_owner_id: ownerId,
+      run_instance_id: "generation-" + run, state_dir: dir, pid: process.pid, process_identity: readProcessIdentity(process.pid) }));
+  };
+  try {
+    flat.start(harness, active.context);
+    harness.runtime.setSelfPromptActivity({ phase: "waiting", streak: 7, total: 42 });
+    assert.equal(current(), "warning(∞7/42)");
+    await seed("one");
+    harness.reconciliationInput().reconcile();
+    assert.equal(current(), "warning(∞7/42)  dim(▶)");
+    t.mock.timers.tick(400);
+    harness.runtime.setSelfPromptActivity({ phase: "countdown", deadline: 3400 });
+    assert.equal(current(), "dim(!3.0s)  dim(▶)");
+    t.mock.timers.tick(100);
+    assert.equal(current(), "dim(!2.9s)  dim(▶)");
+    t.mock.timers.tick(500);
+    assert.equal(current(), "dim(!2.4s)  dim(▷)");
+    harness.runtime.setSelfPromptActivity({ phase: "running", streak: 7, total: 42 });
+    assert.equal(current(), "dim(∞7/42)  dim(▷)");
+    const paints = statuses.length;
+    t.mock.timers.tick(100);
+    assert.equal(statuses.length, paints, "no countdown timer remains");
+    t.mock.timers.tick(900);
+    assert.equal(current(), "dim(∞7/42)  dim(▶)");
+    await seed("two"); await seed("three");
+    harness.reconciliationInput().reconcile();
+    assert.equal(current(), "dim(∞7/42)  dim(▶ ▷ ▷)");
+    t.mock.timers.tick(1000);
+    assert.equal(current(), "dim(∞7/42)  dim(▷ ▶ ▷)");
+    harness.runtime.setSelfPromptActivity();
+    assert.equal(current(), "dim(▷ ▶ ▷)");
+    const extra = ["four", "five", "six", "seven", "eight", "nine"];
+    for (const run of extra) await seed(run);
+    harness.reconciliationInput().reconcile();
+    assert.equal(current(), "dim(▶ ▷ ▷ ▷ ▷ ▷ ▷ ▷ +1)");
+    for (const run of ["one", "two", "three", ...extra]) await flat.terminal(run, "generation-" + run);
+    harness.runtime.setSelfPromptActivity({ phase: "countdown", deadline: 6000 });
+    harness.reconciliationInput().reconcile();
+    assert.equal(current(), "dim(!3.0s)");
+    harness.runtime.close();
+    assert.equal(current(), undefined);
+    const closed = statuses.length;
+    t.mock.timers.tick(3000);
+    assert.equal(statuses.length, closed);
+  } finally { harness.runtime.close(); }
+});
+
 test("Terminal activity setter failure cannot disable completion", async () => {
   const ownerId = "terminal-activity-fault", flat = await flatSession(ownerId), harness = runtimeHarness();
   const active = staleContext(ownerId);

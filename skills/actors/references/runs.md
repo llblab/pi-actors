@@ -19,7 +19,7 @@ The owning capability Skill chooses the Recipe and its values. Keep the returned
 
 ## Wait
 
-For ordinary finite Runs, results arrive on their own: at the next step boundary while Pi is busy, or as a follow-up when idle. Silent Runs do not send a completion. Do not poll. In the Pi terminal, `▶` / `▷` show observed running Runs in this session, including singleton services. This is an activity hint, not readiness or an estimate of time remaining.
+For ordinary finite Runs, results arrive on their own: at the next step boundary while Pi is busy, or as a follow-up when idle. Silent Runs do not send a completion. Do not poll. In the Pi terminal, `▶` / `▷` show observed running Runs in this session, including singleton services. The optional prefix `∞7/42` is Notify’s current streak/session total (warning color previews the next start); `!3.0s` counts down to its delivery attempt. These are activity hints, not Run readiness or time to completion.
 
 Run attention is distinct from [Notify self-prompts](../SKILL.md#install-notify). A Run can raise attention before it finishes: `notify` is a visible status, `followup` asks you to look at a checkpoint, `steer` asks for a decision at the next safe step. A visible notice does not prove it reached the model.
 

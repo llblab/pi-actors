@@ -1454,7 +1454,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["trace-tail.ts", "control-records.ts", "runner-completion.ts", "delivery-journal.ts", "run-directory.ts", "flat-launch.ts"]);
     const windows = process.platform === "win32";
     for (const [owner, pattern, total, skips = 0] of [
-      ["run-ui-runtime", ".*", 60, windows ? 4 : 0],
+      ["run-ui-runtime", ".*", 61, windows ? 4 : 0],
       ["observability", ".*", 37],
       ["runs-start", "^Run restart preparation leaves pre-Trace event bytes untouched", 1],
       ["runs-status", "^Accepted natural results derive done/failed status without writes$", 1],

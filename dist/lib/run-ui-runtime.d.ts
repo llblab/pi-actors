@@ -6,8 +6,10 @@
 import * as AsyncRuns from "./async-runs.ts";
 import * as Observability from "./observability.ts";
 import * as Pi from "./pi.ts";
+import type { SelfPromptActivity } from "./self-prompt.ts";
 export interface RunUiRuntime {
     close(): void;
+    setSelfPromptActivity(activity?: SelfPromptActivity): void;
     isCurrentSessionContext(ctx: Pi.ExtensionContext): boolean;
     flushCompletionBatch(ctx: Pi.ExtensionContext): boolean;
     primeDirectAttention(ctx: Pi.ExtensionContext): void;

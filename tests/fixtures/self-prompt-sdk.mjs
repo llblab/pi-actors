@@ -19,7 +19,7 @@ const model = { id: "self-prompt-fixture", name: "Self-prompt fixture", api: "se
 const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
 const name = "fixture_resume";
 let starts = 0, settlements = 0, failure, step = 0, sendOperatorInput;
-const errors = [], observations = [];
+const errors = [], observations = [], statuses = [];
 const actions = [
   ["actors_notify", { prompt: "/literal", delivery: "steer" }],
   ["actors_tool_register", { name, from: "actors/notify" }],
@@ -86,7 +86,10 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
 const runtime = await createAgentSessionRuntime(factory, { cwd: agentDir, agentDir, sessionManager: SessionManager.create(agentDir, join(agentDir, "sessions")) });
 try {
   const { session } = runtime;
-  await session.bindExtensions({ onError: error => errors.push(error.error) });
+  await session.bindExtensions({ onError: error => errors.push(error.error), mode: "tui", uiContext: {
+    setStatus(key, value) { if (key === "zz-pi-actors-runs") statuses.push(value); },
+    theme: { fg: (tone, text) => tone + ":" + text }, setWidget() {}, notify() {},
+  } });
   assert.ok(!session.getActiveToolNames().includes(name));
   const inventory = () => readdirSync(join(agentDir, "tmp", "pi-actors"), { recursive: true }).sort();
   const initial = inventory();
@@ -97,12 +100,17 @@ try {
   if (failure) throw failure;
   assert.deepEqual([starts, settlements, step], [2, 2, 6]);
   assert.equal(session.getLastAssistantText(), "resumed answer");
+  assert.ok(statuses.includes("warning:∞1/1"), JSON.stringify(statuses));
+  assert.ok(statuses.some(s => s?.startsWith("dim:!")), JSON.stringify(statuses));
+  assert.ok(statuses.includes("dim:∞1/1"), JSON.stringify(statuses));
+  assert.equal(statuses.at(-1), undefined);
   assert.equal(observations[1].length, 1);
   assert.equal(observations[2].length, 1);
   assert.equal(observations[4].length, 1);
   assert.deepEqual(observations[5].map(message => [message.role, message.display, message.content.split("\n").at(-1)]),
     [["custom", true, "/literal"], ["custom", true, "fresh"]]);
   await session.prompt("Request a cancellable follow-up.");
+  assert.ok(statuses.includes("warning:∞1/2"));
   const interrupted = afterSettlement(4);
   sendOperatorInput("Stop: do not continue");
   await interrupted;
@@ -110,6 +118,8 @@ try {
   if (failure) throw failure;
   assert.deepEqual([starts, settlements, step], [4, 4, 9]);
   assert.equal(session.getLastAssistantText(), "operator wins");
+  assert.equal(statuses.at(-1), undefined);
+  assert.ok(!statuses.includes("dim:∞1/2"));
   assert.equal(observations.at(-1).length, 2);
   assert.deepEqual(inventory(), initial);
   await session.prompt("Request a message before reload.");
@@ -117,6 +127,7 @@ try {
   await delay(3200);
   if (failure) throw failure;
   assert.deepEqual([starts, settlements, step], [5, 5, 11]);
+  assert.equal(statuses.at(-1), undefined);
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ layout, starts, settlements, step }));
 } finally { await runtime.dispose(); }

@@ -91,63 +91,90 @@ export function createRunUiRuntime(deps) {
         if (!display || display !== activityDisplay)
             return;
         activityDisplay = undefined;
-        if (display.timer)
-            clearInterval(display.timer);
+        if (display.blink)
+            clearInterval(display.blink);
+        if (display.countdown)
+            clearInterval(display.countdown);
         try {
             if (display.ctx.hasUI && display.ctx.mode === "tui")
                 display.ctx.ui.setStatus("zz-pi-actors-runs", undefined);
         }
         catch { /* stale or unavailable terminal UI */ }
     };
-    const paintActivity = (display) => {
+    // Only the one-second blink advances the markers. The countdown paints
+    // from a monotonic deadline, never from tick counts or a second wake timer.
+    const paintActivity = (display, tick = false) => {
         if (activityDisplay !== display)
             return;
         try {
-            if (!display.current()) {
+            const current = tick ? () => isCurrentOwner(display.ctx) && display.ctx.hasUI && display.ctx.mode === "tui" : display.current;
+            if (!current()) {
                 clearActivity(display);
                 return;
             }
-            const shown = Math.min(display.count, 8);
-            const active = display.frame % (shown === 1 ? 2 : shown);
-            const markers = Array.from({ length: shown }, (_, index) => index === active ? "▶" : "▷").join(" ");
-            const ui = display.ctx.ui;
+            const { ui } = display.ctx;
+            const parts = [];
+            const prompt = display.prompt;
+            if (prompt?.phase === "countdown") {
+                const tenths = Math.max(0, Math.ceil((prompt.deadline - performance.now()) / 100));
+                parts.push(ui.theme.fg("dim", `!${(tenths / 10).toFixed(1)}s`));
+            }
+            else if (prompt) {
+                parts.push(ui.theme.fg(prompt.phase === "waiting" ? "warning" : "dim", `∞${prompt.streak}/${prompt.total}`));
+            }
+            if (display.count) {
+                const shown = Math.min(display.count, 8);
+                const markers = Array.from({ length: shown }, (_, index) => index === display.frame ? "▶" : "▷").join(" ");
+                parts.push(ui.theme.fg("dim", markers + (display.count > shown ? ` +${display.count - shown}` : "")));
+            }
             if (activityDisplay !== display)
                 return;
-            const status = ui.theme.fg("dim", markers + (display.count > shown ? ` +${display.count - shown}` : ""));
-            if (activityDisplay !== display)
-                return;
-            if (!display.current()) {
+            if (!current()) {
                 clearActivity(display);
                 return;
             }
-            ui.setStatus("zz-pi-actors-runs", status);
-            display.frame = (display.frame + 1) % (shown === 1 ? 2 : shown);
+            ui.setStatus("zz-pi-actors-runs", parts.join("  "));
         }
         catch {
             clearActivity(display);
         } // Rendering cannot stop delivery or teardown.
     };
-    const showActivity = (ctx, count, current) => {
-        if (!count || !current()) {
+    const showActivity = (ctx, count, current, prompt) => {
+        if ((!count && !prompt) || !current()) {
             clearActivity();
             return;
         }
-        let display = activityDisplay;
-        if (display?.ctx === ctx) {
-            display.current = current;
-            if (display.count === count)
-                return;
-            display.count = count;
-            display.frame = 0;
-        }
-        else {
+        if (activityDisplay?.ctx !== ctx) {
             clearActivity();
             if (!current())
                 return;
-            const next = { ctx, count, frame: 0, current };
-            activityDisplay = display = next;
-            next.timer = setInterval(() => paintActivity(next), 1_000);
-            next.timer.unref?.();
+            activityDisplay = { ctx, count: 0, frame: 0, current };
+        }
+        const display = activityDisplay;
+        display.current = current;
+        if (display.count === count && display.prompt === prompt)
+            return;
+        if (count !== display.count) {
+            display.count = count;
+            display.frame = 0;
+            if (!count && display.blink) {
+                clearInterval(display.blink);
+                display.blink = undefined;
+            }
+            else if (count && !display.blink) {
+                display.blink = setInterval(() => {
+                    display.frame = (display.frame + 1) % (display.count === 1 ? 2 : Math.min(display.count, 8));
+                    paintActivity(display);
+                }, 1_000);
+                display.blink.unref?.();
+            }
+        }
+        if (display.prompt !== prompt) {
+            display.prompt = prompt;
+            if (display.countdown)
+                clearInterval(display.countdown);
+            display.countdown = prompt?.phase === "countdown" ? setInterval(() => paintActivity(display, true), 100) : undefined;
+            display.countdown?.unref?.();
         }
         paintActivity(display);
     };
@@ -268,7 +295,7 @@ export function createRunUiRuntime(deps) {
         try {
             const count = sampledCount ?? Observability.readDirectRunActivity(scope.root, ownerId, scope.current);
             if (ticket === sessionTicket)
-                showActivity(ctx, count, scope.current);
+                showActivity(ctx, count ?? 0, scope.current, activityDisplay?.prompt);
         }
         catch {
             if (ticket === sessionTicket)
@@ -729,6 +756,18 @@ export function createRunUiRuntime(deps) {
     return {
         close,
         isCurrentSessionContext: isCurrentOwner,
+        setSelfPromptActivity(prompt) {
+            const ctx = activeContext, owner = activeOwnerId, ticket = sessionTicket;
+            if (!ctx || !owner || (!prompt && !activityDisplay?.prompt))
+                return;
+            const scope = observeActivityScope(ctx, owner);
+            if (ticket !== sessionTicket)
+                return;
+            if (scope)
+                showActivity(ctx, activityDisplay?.count ?? 0, scope.current, prompt);
+            else
+                clearActivity();
+        },
         flushCompletionBatch,
         primeDirectAttention(ctx) {
             const ownerId = activeOwnerId;

@@ -34,6 +34,7 @@ export interface ActorExtensionRuntime {
   getRunOwnerId(ctx: Pi.ExtensionContext): string;
   onInput(ctx: Pi.ExtensionContext): void;
   onAgentStart(ctx: Pi.ExtensionContext): void;
+  onSelfPromptStart(details: unknown, ctx: Pi.ExtensionContext): void;
   onAgentSettled(ctx: Pi.ExtensionContext, aborted?: boolean): void;
   onTurnEnd(event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext): Pi.TurnEndEventResult | undefined;
   onContext(messages: unknown[], ctx: Pi.ExtensionContext): unknown[];
@@ -101,11 +102,12 @@ export function createActorExtensionRuntime(
   let recipeReload: Runtime.RecipeToolReloadWatcher | undefined;
   let runUiRuntime: RunUiRuntime.RunUiRuntime;
   const selfPrompt = createSelfPromptDelivery(
-    ({ customType, content, display }) => pi.sendMessage({ customType, content, display }, { deliverAs: "followUp", triggerTurn: true }),
+    ({ customType, content, display, details }) => pi.sendMessage({ customType, content, display, details }, { deliverAs: "followUp", triggerTurn: true }),
     ctx => runUiRuntime.flushCompletionBatch(ctx),
+    activity => runUiRuntime.setSelfPromptActivity(activity),
   );
   const closeActiveSessionRuntimes = (): void => {
-    selfPrompt.cancel();
+    selfPrompt.reset();
     const ownerId = activeRunOwnerId;
     activeRunContext = undefined;
     activeRunOwnerId = undefined;
@@ -250,6 +252,9 @@ export function createActorExtensionRuntime(
     onAgentStart(ctx) {
       if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.onBusy();
     },
+    onSelfPromptStart(details, ctx) {
+      if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.onSelfPromptStart(details);
+    },
     onAgentSettled(ctx, aborted) {
       if (!runUiRuntime.isCurrentSessionContext(ctx)) return;
       const blocked = runUiRuntime.flushCompletionBatch(ctx);
@@ -286,7 +291,7 @@ export function createActorExtensionRuntime(
       }
     },
     async onSessionStart(ctx, event) {
-      selfPrompt.cancel();
+      selfPrompt.reset();
       const ticket = {};
       sessionStartTicket = ticket;
       parentSession = undefined;

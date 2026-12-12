@@ -53,11 +53,61 @@ test("self-prompt: stale scope, abort, higher priority delivery, input or cancel
   }
 });
 
+test("Only a matching follow-up start commits the streak and session total", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const displays: unknown[] = [], sent: unknown[] = [];
+  const slot = createSelfPromptDelivery(m => sent.push(m.details), () => false, s => displays.push(s));
+  const ctx = { isIdle: () => true, hasPendingMessages: () => false } as never;
+  const check = (phase: string, streak: number, total: number) =>
+    assert.deepEqual(displays.at(-1), { phase, streak, total });
+  const accept = () => slot.accept(next, () => true);
+  const wake = () => {
+    slot.onSettled(ctx, false);
+    t.mock.timers.tick(3000);
+    slot.onBusy();
+  };
+  accept();
+  accept();
+  check("waiting", 1, 1);
+  wake();
+  check("waiting", 1, 1);
+  slot.onSelfPromptStart({ wakeId: "unrelated" });
+  check("waiting", 1, 1);
+  slot.onSelfPromptStart(sent[0]);
+  slot.onSelfPromptStart(sent[0]);
+  slot.observeTurn({ ...boundary, outcome: "error" } as never, ctx);
+  slot.onBusy(); // retry is not a new continuation
+  check("running", 1, 1);
+  accept();
+  check("waiting", 2, 2);
+  wake();
+  slot.onSelfPromptStart(sent[0]);
+  check("waiting", 2, 2);
+  slot.onSelfPromptStart(sent[1]);
+  check("running", 2, 2);
+  slot.onSettled(ctx, false);
+  assert.equal(displays.at(-1), undefined);
+  accept();
+  check("waiting", 1, 3);
+  slot.cancel();
+  accept();
+  wake();
+  slot.cancel();
+  slot.onSelfPromptStart(sent[2]);
+  assert.equal(displays.at(-1), undefined);
+  accept();
+  check("waiting", 1, 3);
+  slot.reset();
+  accept();
+  check("waiting", 1, 1);
+});
+
 test("self-prompt: an uncertain send is not retried", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let attempts = 0, warnings = 0;
   const ctx = { isIdle: () => true, hasPendingMessages: () => false, ui: { notify: () => warnings++ } } as never;
-  const slot = createSelfPromptDelivery(() => { attempts++; throw Error("uncertain"); }, () => false);
+  const slot = createSelfPromptDelivery(() => { attempts++; throw Error("uncertain"); }, () => false,
+    () => { throw Error("status unavailable"); });
   slot.accept(next, () => true);
   for (let i = 0; i < 2; i++) { slot.onSettled(ctx, false); t.mock.timers.tick(3000); }
   assert.deepEqual([attempts, warnings], [1, 1]);
@@ -150,8 +200,12 @@ for (const variant of ["source", "compiled"]) {
       setActiveTools: (names: string[]) => { active = names; },
       sendMessage: (message: unknown, options: unknown) => sent.push({ message, options }),
     } as never);
+    const statuses: Array<string | undefined> = [];
     const ctx = { cwd: root, sessionManager: { getSessionId: () => `notify-${variant}` },
-      ui: { setStatus() {}, setWidget() {}, notify() {} }, hasPendingMessages: () => false, isIdle: () => idle };
+      hasUI: true, mode: "tui",
+      ui: { theme: { fg: (tone: string, text: string) => tone + ":" + text },
+        setStatus(key: string, text?: string) { if (key === "zz-pi-actors-runs") statuses.push(text); },
+        setWidget() {}, notify() {} }, hasPendingMessages: () => false, isIdle: () => idle };
     const fire = (name: string, event: unknown = {}) => handlers.get(name)!(event, ctx);
     await fire("session_start", { reason: "startup" });
     try {
@@ -207,10 +261,14 @@ for (const variant of ["source", "compiled"]) {
       assert.equal(steer.entries[1].type, "custom_message");
       assert.match(steer.entries[1].content, /\/not-a-command$/);
       assert.equal(fire("turn_end", boundary), undefined);
+      assert.equal(statuses.length, 0, "steer is not a new automatic turn");
       await call(name, { prompt: "cancel me" });
+      assert.equal(statuses.at(-1), "warning:∞1/1");
       idle = true;
       await fire("agent_settled");
+      assert.equal(statuses.at(-1), "dim:!3.0s");
       fire("input", { source: "extension", text: "stop" });
+      assert.equal(statuses.at(-1), undefined);
       t.mock.timers.tick(3001);
       assert.equal(sent.length, 0);
       idle = false;
@@ -218,6 +276,7 @@ for (const variant of ["source", "compiled"]) {
       await assert.rejects(call(name, { prompt: "invalid", delay: 60 }), /milliseconds/);
       idle = true;
       await fire("agent_settled");
+      assert.equal(statuses.at(-1), "dim:!60.0s");
       t.mock.timers.tick(59999);
       assert.equal(sent.length, 0);
       t.mock.timers.tick(1);
@@ -225,6 +284,14 @@ for (const variant of ["source", "compiled"]) {
       assert.deepEqual(sent[0].options, { deliverAs: "followUp", triggerTurn: true });
       assert.equal(sent[0].message.display, true);
       assert.match(sent[0].message.content, /one wake$/);
+      assert.equal(statuses.at(-1), "warning:∞1/1");
+      idle = false;
+      fire("agent_start");
+      fire("message_start", { message: { role: "custom", ...sent[0].message } });
+      assert.equal(statuses.at(-1), "dim:∞1/1");
+      idle = true;
+      await fire("agent_settled");
+      assert.equal(statuses.at(-1), undefined);
       assert.deepEqual(inventory(), before);
       await assert.rejects(call(name, { prompt: "idle" }), /active work/);
       for (const outcome of ["aborted", "error"]) {
@@ -238,6 +305,7 @@ for (const variant of ["source", "compiled"]) {
       }
       idle = false;
       await call(name, { prompt: "cancel at settlement" });
+      assert.equal(statuses.at(-1), "warning:∞1/2");
       idle = true;
       await fire("agent_settled", { aborted: true });
       t.mock.timers.tick(3001);
@@ -255,6 +323,7 @@ for (const variant of ["source", "compiled"]) {
         const reloaded = await tools.get(alias).execute("reload", { prompt: "still specialized" }, undefined, undefined, replacement);
         assert.equal(reloaded.details.delay_ms, 60000);
         await tools.get(name).execute("new-request", { prompt: "pending at quit" }, undefined, undefined, replacement);
+        assert.equal(statuses.at(-1), "warning:∞1/1");
         idle = true;
         await handlers.get("agent_settled")!({}, replacement);
       } finally { await handlers.get("session_shutdown")!({ reason: "quit" }, replacement); }

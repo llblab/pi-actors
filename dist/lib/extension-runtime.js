@@ -62,9 +62,9 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
         : Object.freeze({ state: "unavailable", reason: "session_unavailable" });
     let recipeReload;
     let runUiRuntime;
-    const selfPrompt = createSelfPromptDelivery(({ customType, content, display }) => pi.sendMessage({ customType, content, display }, { deliverAs: "followUp", triggerTurn: true }), ctx => runUiRuntime.flushCompletionBatch(ctx));
+    const selfPrompt = createSelfPromptDelivery(({ customType, content, display, details }) => pi.sendMessage({ customType, content, display, details }, { deliverAs: "followUp", triggerTurn: true }), ctx => runUiRuntime.flushCompletionBatch(ctx), activity => runUiRuntime.setSelfPromptActivity(activity));
     const closeActiveSessionRuntimes = () => {
-        selfPrompt.cancel();
+        selfPrompt.reset();
         const ownerId = activeRunOwnerId;
         activeRunContext = undefined;
         activeRunOwnerId = undefined;
@@ -218,6 +218,10 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             if (runUiRuntime.isCurrentSessionContext(ctx))
                 selfPrompt.onBusy();
         },
+        onSelfPromptStart(details, ctx) {
+            if (runUiRuntime.isCurrentSessionContext(ctx))
+                selfPrompt.onSelfPromptStart(details);
+        },
         onAgentSettled(ctx, aborted) {
             if (!runUiRuntime.isCurrentSessionContext(ctx))
                 return;
@@ -263,7 +267,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             }
         },
         async onSessionStart(ctx, event) {
-            selfPrompt.cancel();
+            selfPrompt.reset();
             const ticket = {};
             sessionStartTicket = ticket;
             parentSession = undefined;

@@ -15,10 +15,13 @@ export interface RuntimeContext {
     };
 }
 /** Bundled logical Skill Recipes seeded as persistent user tools when absent. */
-export declare const DEFAULT_SKILL_TOOLS: readonly Readonly<{
+export declare const DEFAULT_SKILL_TOOLS: readonly (Readonly<{
     from: "swarm/subagent";
     name: "subagent";
-}>[];
+}> | Readonly<{
+    from: "actors/notify";
+    name: "actors_notify";
+}>)[];
 export interface RuntimeToolActivation {
     active_tool: boolean;
     activation: "current_session" | "unverified";

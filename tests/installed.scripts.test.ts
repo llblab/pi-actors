@@ -1105,7 +1105,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
     assert.match(loaded.invocation, /packed-pong/);
     assert.match(loaded.registerDescription, /List registered names with \{\}/);
     const inventory = parseDocument(loaded.inventory).toJS();
-    assert.deepEqual(inventory.registered_tools, ["music_player", "packed_ping"]);
+    assert.deepEqual(inventory.registered_tools, ["actors_notify", "music_player", "packed_ping"]);
     assert.equal(inventory.registered_tools_coverage.omitted, 0);
     assert.equal(Object.hasOwn(inventory, "callable_now"), false);
     assert.deepEqual(
@@ -1168,6 +1168,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       "spawn",
       "message",
       "inspect",
+      "actors_notify",
       "packed_ping",
       "music_player",
     ]);
@@ -1180,6 +1181,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       ["artifacts", "as", "recipe", "template", "transport_context", "values", "verbose"],
       ["action", "input", "target", "verbose"],
       ["run"],
+      ["delay", "delivery", "prompt"],
       [],
       ["loop", "player", "source", "transport_context", "volume"],
     ]);
@@ -1418,7 +1420,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["tools-spawn", ".*", 2],
       ["tools-local", ".*", 6],
       ["registry", ".*", 59],
-      ["runtime", ".*", 16, windows || process.platform === "darwin" ? 1 : 0],
+      ["runtime", ".*", 17, windows || process.platform === "darwin" ? 1 : 0],
       ["tools-response", ".*", 28],
       ["tools-inspect", ".*", 16],
       ["run-delivery", ".*", 61],

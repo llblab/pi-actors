@@ -1,6 +1,6 @@
 # Persistent Tools
 
-Use a persistent tool when the agent should call a trusted capability by name across turns or sessions. Use `actors_spawn` instead for one-off command execution. [Install Notify](../SKILL.md#install-notify) by direct delegation only. Calling the installed tool requests a self-prompt without launching a Run.
+Use a persistent tool when the agent should call a trusted capability by name across turns or sessions. Use `actors_spawn` instead for one-off command execution. [Notify](../SKILL.md#install-notify) is provided by default through direct delegation. Calling the installed tool requests a self-prompt without launching a Run.
 
 ## Select the capability, not the execution mode
 
@@ -75,6 +75,8 @@ Use `template` only for a trusted command definition or a multi-branch/multi-ste
 Use `update=true` only for an intentional replacement. Preserve the existing capability when candidate resolution, validation, persistence, or activation fails. Use the compact deletion form documented by the live `actors_tool_register` schema; do not create a second deletion mechanism.
 
 ## Disable and re-enable
+
+For standard tools (`subagent`, `actors_notify`), deletion is not a permanent opt-out. Before an agent starts, an active owning Skill can seed its missing starter again. To turn off Notify on request, use `actors_tool_register name=actors_notify update=true disabled=true`. Existing disabled, customized or invalid files are not replaced by starters.
 
 `disabled=true` with `update=true` keeps the persisted Recipe file and removes the tool from the active registry: the receipt reports `callable_now: false`, and `actors_spawn` then refuses the disabled Recipe at admission. Re-enable with `disabled=false, update=true`; the persisted file drops its `disabled` field and re-enters the normal admission and activation path with rollback on failure. A Recipe registered with `disabled: true` (new name, or with `from`/`template`/`draft`) persists without activation. Do not edit the Recipe file by hand to toggle this.
 

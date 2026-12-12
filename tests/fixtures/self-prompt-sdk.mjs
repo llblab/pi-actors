@@ -1,6 +1,6 @@
 // Real coordinator lifecycle, scripted provider, no network or Actor workloads.
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -21,10 +21,10 @@ const name = "fixture_resume";
 let starts = 0, settlements = 0, failure, step = 0, sendOperatorInput;
 const errors = [], observations = [];
 const actions = [
+  ["actors_notify", { prompt: "/literal", delivery: "steer" }],
   ["actors_tool_register", { name, from: "actors/notify" }],
-  [name, { prompt: "/literal", delivery: "steer" }],
   [name, { prompt: "stale" }],
-  [name, { prompt: "fresh", delay: 3100 }],
+  ["actors_notify", { prompt: "fresh", delay: 3100 }],
   "first answer",
   "resumed answer",
   [name, { prompt: "cancelled" }],
@@ -54,12 +54,20 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
         pi.registerProvider(model.provider, { api: model.api, apiKey: "synthetic-fixture-only", baseUrl: model.baseUrl, models: [model],
           streamSimple: (_model, context) => {
             const result = (async () => {
+              if (step === 0) {
+                const declarations = context.messages.flatMap(m => m.role === "system" ? m.toolsAdded ?? [] : []);
+                const defaults = declarations.filter(tool => tool.name === "actors_notify");
+                assert.equal(defaults.length, 1, "the first request already advertises Notify without registration");
+                assert.match(defaults[0].description, /self-prompt/);
+                assert.deepEqual(JSON.parse(readFileSync(join(agentDir, "recipes", "actors_notify.json"), "utf8")),
+                  { template: "actors/notify" });
+              }
               const action = actions[step++];
               assert.ok(action, "unexpected extra model step");
               const last = context.messages.findLast(message => message.role === "toolResult");
               if (last) assert.equal(last.isError, false, JSON.stringify({ step, errors, content: last.content }));
-              if (step === 2) assert.match(JSON.stringify(last.content), /callable_now.*true/);
-              if (step === 3) assert.match(JSON.stringify(context.messages), /Agent self-prompt.*literal/);
+              if (step === 2) assert.match(JSON.stringify(context.messages), /Agent self-prompt.*literal/);
+              if (step === 3) assert.match(JSON.stringify(last.content), /callable_now.*true/);
               if (step === 5) assert.match(JSON.stringify(last.content), /delay_ms.*3100/);
               if (step === 6) assert.match(JSON.stringify(context.messages), /Agent self-prompt.*fresh/);
               const tool = Array.isArray(action);
@@ -82,13 +90,14 @@ try {
   assert.ok(!session.getActiveToolNames().includes(name));
   const inventory = () => readdirSync(join(agentDir, "tmp", "pi-actors"), { recursive: true }).sort();
   const initial = inventory();
-  await session.prompt("Register the test capability, then request one active and one deferred message.");
+  await session.prompt("Use default Notify, then register an alias and replace its deferred message.");
   if (failure) throw failure;
   assert.deepEqual([starts, settlements, step], [1, 1, 5]);
   await afterSettlement(2);
   if (failure) throw failure;
   assert.deepEqual([starts, settlements, step], [2, 2, 6]);
   assert.equal(session.getLastAssistantText(), "resumed answer");
+  assert.equal(observations[1].length, 1);
   assert.equal(observations[2].length, 1);
   assert.equal(observations[4].length, 1);
   assert.deepEqual(observations[5].map(message => [message.role, message.display, message.content.split("\n").at(-1)]),

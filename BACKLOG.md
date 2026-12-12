@@ -7,7 +7,7 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 ## Next bounded work
 
 - **Release first:** section 1 is the active plan. F1.7 and U1 supply its loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
-- **Delivery acceptance:** [N1 — `notify` and context inversion](#7-context-inversion-via-notify) still needs host and transport evidence before adoption. No live activation or migration is implied.
+- **Delivery acceptance:** [N1 — `notify` and context inversion](#7-context-inversion-via-notify) still needs host and transport evidence before relying on late cancellation or private-queue priority.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
 
@@ -186,7 +186,7 @@ Outcome: Refine the [recorded design intake](docs/composition-transport.md) sepa
 
 ## 7. Context inversion via `notify`
 
-Outcome: In this design, `pi-actors` provides only the generic `actors/notify` Recipe and its delivery policy, plus a separate investigation of ephemeral execution. The caller supplies **what** to send to its own session; `delivery` selects **when**, independently of storage. No domain-aware scheduler, arbitrary event hooks or automatic tool registration.
+Scope: `actors/notify` provides visible session-local delivery, independent of domain scheduling. The remaining work addresses host evidence, interoperability and a separate investigation of ephemeral execution.
 
 ### N1 — Delivery contract and acceptance
 
@@ -196,8 +196,8 @@ Outcome: In this design, `pi-actors` provides only the generic `actors/notify` R
 
 ### N2 — Optional provider interoperability
 
-- [ ] **N2.1 — Verify unforced tool discovery.** Compare an active renamed `actors/notify` with inactive and competing capabilities using ordinary prompts, not forced invocation. Check correct timing, cancellation, receipt interpretation and no routine provider onboarding. Keep `actors/notify` generic: no Skill-name dispatch, automatic registration or specialized loop Recipes.
-- [ ] **N2.2 — Verify independent installation.** `@llblab/pi-grow-loop` owns `loop`, `while-true`, `grow` and `drying` and only exposes Skills. Check that the four remain usable without a self-prompt provider, that an explicitly activated provider can deliver one justified successor, and that `pi-actors` works without those Skills. In `pi-kit` verify one owner per Skill, no legacy scheduler and no duplicate tools. Do not treat delivery support as authority to schedule work.
+- [ ] **N2.1 — Verify unforced tool discovery.** Compare the default `actors_notify`, a renamed specialization, an inactive tool and competing capabilities using ordinary prompts, not forced invocation. Check correct timing, cancellation, receipt interpretation and no routine provider onboarding. Keep delivery independent of the consuming Skill and avoid duplicate registrations.
+- [ ] **N2.2 — Verify independent installation.** `@llblab/pi-grow-loop` owns `loop`, `while-true`, `grow` and `drying` and only exposes Skills. Check that the four remain usable without a self-prompt provider, that an available provider can deliver one justified successor, and that `pi-actors` works without those Skills. In `pi-kit` verify one owner per Skill, no legacy scheduler and no duplicate tools. Do not treat delivery support as authority to schedule work.
 
 ## Evidence and scope notes
 

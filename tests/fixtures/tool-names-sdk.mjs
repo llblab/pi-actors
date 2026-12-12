@@ -59,6 +59,7 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
                 for (const tool of message.toolsRemoved ?? []) declared.delete(tool.name);
               }
               assert.deepEqual([...declared.keys()].filter(name => canonical.includes(name) || old.includes(name)).sort(), [...canonical].sort(), "Only canonical actor declarations reach requests");
+              assert.equal(declared.has("actors_notify"), false, "host exclusions apply to default Recipe tools");
               assert.equal(declared.has("Audio-Transcribe"), false, "Inactive foreign tools still block normalized collisions");
               let calls;
               if (step === 0) calls = [{ name: "read", arguments: { path: skill } }];
@@ -88,7 +89,7 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
           } });
       }] } });
   assert.deepEqual(services.resourceLoader.getExtensions().errors, []);
-  const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, thinkingLevel: "off" });
+  const created = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model, thinkingLevel: "off", excludeTools: ["actors_notify"] });
   return { ...created, services, diagnostics: services.diagnostics };
 };
 const runtime = await createAgentSessionRuntime(factory, { cwd: agentDir, agentDir, sessionManager: SessionManager.create(agentDir, join(agentDir, "sessions")) });
@@ -100,6 +101,8 @@ try {
   runtime.session.setActiveToolsByName(active.filter(name => name !== "Audio-Transcribe"));
   await runtime.session.prompt("Read the active actors Skill, then verify canonical tool dispatch and saved-call compatibility without starting work.");
   if (providerError) throw providerError;
+  assert.ok(fs.existsSync(join(agentDir, "recipes", "actors_notify.json")), "seed exists independently of host exposure");
+  assert.ok(!runtime.session.getActiveToolNames().includes("actors_notify"));
   assert.deepEqual(errors, []); assert.equal(results.length, pairs.length); assert.equal(declaredRequests, pairs.length + 2);
   assert.deepEqual(JSON.parse(fs.readFileSync(recipe, "utf8")), saved, "Updating the saved name preserves its definition and identity");
   assert.equal(fs.existsSync(join(agentDir, "recipes/audio_transcribe.json")), false);

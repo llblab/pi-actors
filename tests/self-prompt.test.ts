@@ -148,6 +148,8 @@ for (const variant of ["source", "compiled"]) {
       ] } });
       const name = `fixture_${variant}`;
       const call = (tool: string, values: object) => tools.get(tool).execute("test", values, undefined, undefined, ctx);
+      assert.ok(active.includes("actors_notify"));
+      assert.match(tools.get("actors_notify").promptSnippet, /self-prompt/);
       assert.equal(tools.has(name), false);
       const registration = await call("actors_tool_register", { name, from: "actors/notify" });
       assert.equal(registration.details.callable_now, true);
@@ -162,11 +164,12 @@ for (const variant of ["source", "compiled"]) {
       const saved = (id: string) => JSON.parse(readFileSync(join(root, "recipes", id + ".json"), "utf8"));
       const skill = readFileSync(resolve(dir, "skills/actors/SKILL.md"), "utf8");
       const install = skill.split("## Install Notify")[1]?.split("\n## ")[0] ?? "";
-      assert.ok(install.includes("actors_tool_register name=actors_notify from=actors/notify"));
+      assert.ok(install.includes("actors_notify") && install.includes("by default"));
       assert.ok(install.includes("~/.pi/agent/recipes/actors_notify.json"));
       const example = install.match(/```json\s+([^\x60]+)```/);
       assert.ok(example, "Include the persisted Notify Recipe in the installation instructions");
-      assert.deepEqual(JSON.parse(example[1]), saved(name));
+      assert.deepEqual(JSON.parse(example[1]), saved("actors_notify"));
+      assert.deepEqual(saved("actors_notify"), saved(name));
       assert.deepEqual(saved(alias), { template: "actors/notify", defaults: { delay: 60000 } });
       assert.match(tools.get(alias).parameters.properties.delay.description, /60000/);
       assert.match(tools.get(alias).promptSnippet, /default 60000/);
@@ -175,7 +178,7 @@ for (const variant of ["source", "compiled"]) {
       const before = inventory();
       await assert.rejects(call("actors_spawn", { recipe: "actors/notify" }), /registered tool/);
       t.mock.timers.enable({ apis: ["setTimeout"] });
-      const result = await call(name, { prompt: "/not-a-command", delivery: "steer" });
+      const result = await call("actors_notify", { prompt: "/not-a-command", delivery: "steer" });
       assert.equal(result.details.accepted, true);
       const steer = fire("turn_end", boundary);
       assert.equal(steer.continue, true);

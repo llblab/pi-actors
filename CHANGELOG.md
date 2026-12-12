@@ -5,7 +5,7 @@
 ## 2.4.0: One-Shot Self-Prompts
 
 - `Agent experience`: Start with the task in the Actors Skill. Discover registered names with `actors_tool_register {}`, reuse active tools and choose one source for installation. Registration guidance separates activation problems from intentional changes. Compact launch receipts flag silent Runs and singleton services so callers know when not to wait for a completion.
-- `Self-prompts`: Explicitly register `actors/notify` to request one visible, session-local message at an active boundary or after settlement and an idle delay. No Run or per-request files. Observed input cancels pending delivery. Run completions and disputed delivery take precedence. Acceptance is not delivery confirmation. Private transport queue priority is not established.
+- `Self-prompts`: The active `actors` Skill now supplies `actors_notify` by default, using the same user Recipe bootstrap as `subagent`. Existing JSON and Markdown definitions win; disable the starter for a lasting opt-out. Visible coordinator self-prompts require no Run or per-request files. Acceptance is not delivery. Private transport queues and late aborts on Pi 1.0.0 may be invisible.
 - `Recipes`: Commands and self-prompts bind `delay` in milliseconds. Use a fixed duration or expose a numeric argument with a specialized default. Cancelling a command during the wait prevents launch. Follow-ups count uninterrupted idle time after settlement and report `delay_ms`; replace preview `after_seconds` values with milliseconds.
 
 ## 2.3.0: Profile Quorums and Verified Stage Handoffs

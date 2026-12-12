@@ -21,7 +21,7 @@ This topology does not require every task to become a subagent. Short work with 
 
 Design notes for [portable Recipe composition bundles and CodeMode interoperability](docs/composition-transport.md) are recorded separately. JSONL bundle loading is not implemented or included in the current UX/AX release; host CodeMode, when available, calls existing tools rather than replacing the Run kernel.
 
-For a visible, one-shot message back to the same coordinator, [actors/notify](docs/template-recipes.md#native-self-prompt) is an opt-in registered tool, not a Run. It creates no per-invocation files. Its acceptance receipt is not a delivery guarantee.
+For a visible, one-shot message back to the same coordinator, use [`actors_notify`](docs/template-recipes.md#native-self-prompt). Like `subagent`, it is a [default Recipe tool](docs/tool-registry.md#bundled-skill-bootstrap). It does not launch a Run, create per-request files or schedule anything on installation. Acceptance is not delivery confirmation.
 
 ## Where Recipes Live
 
@@ -51,7 +51,7 @@ Before moving from the old `runs/` layout, finish or stop its Runs and settle pe
 
 ## Public Tools
 
-Only `actors_tool_register`, `actors_spawn`, `actors_control_apply`, and `actors_inspect` are advertised for new calls. Explicit legacy `register_tool`, `spawn`, `message`, and `inspect` dispatch remains compatible with saved calls through the same schemas and executors. Saved Recipe identities and completion text are not migrated. Control applies Run/runtime actions, not chat. See [Tool Registry](docs/tool-registry.md#public-names-and-compatible-dispatch) for compatibility visibility, namespace and collision rules; this change does not reload an already running host.
+The four core tools are `actors_tool_register`, `actors_spawn`, `actors_control_apply`, and `actors_inspect`. Recipe tools are exposed separately. Explicit legacy `register_tool`, `spawn`, `message`, and `inspect` dispatch remains compatible with saved calls through the same schemas and executors. Saved Recipe identities and completion text are not migrated. Control applies Run/runtime actions, not chat. See [Tool Registry](docs/tool-registry.md#public-names-and-compatible-dispatch) for compatibility visibility, namespace and collision rules; this change does not reload an already running host.
 
 ### `actors_spawn`
 
@@ -111,7 +111,7 @@ Recipes can declare:
 - artifact paths;
 - `control: ["action"]` only for inputs a service actually consumes.
 
-With the `swarm` Skill active, extension initialization seeds `~/.pi/agent/recipes/subagent.json` from the bundled `swarm/subagent` Recipe when that file does not exist, so `subagent` is a callable tool in every session. Its `description` and `profile:enum(...)` name the enrolled Pi and external-harness profiles; enrolling or updating one belongs to the `swarm` Skill. The seed never overwrites an existing, customized, or disabled file, and deleting it re-seeds the starter, so `disabled: true` is the durable off switch.
+With their owning Skills active, `swarm/subagent` and `actors/notify` supply default tools through ordinary user Recipes. Host restrictions and existing files still apply. Use `disabled: true` for a lasting opt-out; deletion allows a missing starter to return. See [bootstrap and tool boundaries](docs/tool-registry.md#bundled-skill-bootstrap). Enroll or update subagent profiles through the `swarm` Skill.
 
 Example controlled Recipe:
 

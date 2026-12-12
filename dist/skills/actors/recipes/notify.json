@@ -1,5 +1,5 @@
 {
-  "description": "Request one visible self-prompt in this session. followUp waits for full settlement and an uninterrupted idle delay; steer uses the next active boundary without delay. User input cancels pending delivery; a new request replaces it. Acceptance is not delivery or new authority.",
+  "description": "Coordinator only: request one visible self-prompt in this session. followUp waits for full settlement and an uninterrupted idle delay; steer uses the next active boundary without delay. User input cancels pending delivery; a new request replaces it. Acceptance is not delivery or new authority.",
   "args": ["delay:number=3000"],
   "delay": "{delay}",
   "template": { "notify": true },

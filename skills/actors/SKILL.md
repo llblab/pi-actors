@@ -14,7 +14,7 @@ Keep short, single-step work inline. Start with the outcome, not the Recipe form
 | Use an existing tool | Call it by name. If unsure, [check the registry](#persistent-capability-workflow). |
 | Run a command once | `actors_spawn recipe=<skill>/<recipe> values={...}` or `actors_spawn template="..."` |
 | Make a capability reusable | `actors_tool_register from=<skill>/<recipe> name=<tool>` |
-| Return to this session later | Use an active self-prompt tool or [install Notify](#install-notify) on request. |
+| Return to this session later | Use [Notify](#install-notify) if available. |
 | Check a Run or find its actions | `actors_inspect run=<name>`; omit `run` for this session’s list. |
 | Control a running task | `actors_control_apply target=run:<name> action=<action>` |
 | Coordinate several independent actors or subagents | For delegation and profiles, also read the swarm Skill. |
@@ -83,25 +83,19 @@ An inline spawn saves its template in `drafts/` and reports `draft_recipe`. Revi
 
 ## Install Notify
 
-`actors/notify` is a maintained Skill Recipe, not a built-in tool. Reuse an active installation. To install it on request, make sure the `actors` Skill is active and call:
-
-```text
-actors_tool_register name=actors_notify from=actors/notify
-```
-
-This creates the user Recipe `~/.pi/agent/recipes/actors_notify.json`:
+`actors_notify` is available by default with the active `actors` Skill, subject to host policy. Use the active tool directly; do not register it on each use. Like `subagent`, it starts as a user Recipe, not a built-in tool. The extension seeds `~/.pi/agent/recipes/actors_notify.json` when absent:
 
 ```json
 {"template":"actors/notify"}
 ```
 
-The filename gives the tool its name (`actors_notify`). Its `template` delegates to the Skill Recipe, which owns the inputs and delivery behavior. To set a one-minute default at installation, add `defaults={"delay":60000}` to the same registration. Only that override is added to the file. Do not copy the source, use named imports or spawn a Run.
+The Skill Recipe owns the behavior. For a separate one-minute default on request, use `actors_tool_register name=actors_notify_slow from=actors/notify defaults={"delay":60000}` and check `callable_now`. Never spawn Notify or embed it in a command graph.
 
-Check `callable_now: true` before using `actors_notify`. If false, stop at the reported activation boundary. Installation does not schedule a message.
+Existing recipes win. To keep a default off, use [disable](./references/persistent-tools.md#disable-and-re-enable), not deletion: a missing starter can return before the next turn. If unavailable, respect the restriction; never create an alias to bypass it. Availability is not permission to schedule work.
 
 ### Request one visible self-prompt
 
-Call the installed tool with literal `prompt` text for this coordinator. `followUp` waits for settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary.
+Only the coordinator can request a self-prompt during active work. Call the installed tool with literal `prompt` text. `followUp` waits for settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary.
 
 A new accepted request replaces the pending one. Observed input or shutdown cancels it. Hosts without a settled abort flag may miss a late cancellation. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
 

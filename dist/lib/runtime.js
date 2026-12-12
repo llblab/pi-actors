@@ -5,7 +5,7 @@
  */
 import { existsSync, mkdirSync, watch } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { withFileMutationLock, writeJsonAtomic } from "./file-state.js";
+import { withFileMutationLock, writeTextAtomic } from "./file-state.js";
 import * as Identity from "./identity.js";
 import * as Paths from "./paths.js";
 import { registrationNextActions } from "./prompts.js";
@@ -16,6 +16,7 @@ import * as ToolsResponse from "./tools-response.js";
 /** Bundled logical Skill Recipes seeded as persistent user tools when absent. */
 export const DEFAULT_SKILL_TOOLS = Object.freeze([
     Object.freeze({ from: "swarm/subagent", name: "subagent" }),
+    Object.freeze({ from: "actors/notify", name: "actors_notify" }),
 ]);
 export function createAutoToolsRuntime(deps) {
     const tools = new Map();
@@ -177,20 +178,23 @@ export function createAutoToolsRuntime(deps) {
                 if (getToolNameBlocker(entry.name))
                     continue;
                 const targetPath = join(recipeRoot, `${entry.name}.json`);
-                if (existsSync(targetPath))
+                // Discovery prefers JSON; seeding it over an existing Markdown Recipe would shadow the user's choice.
+                const occupied = () => existsSync(targetPath) || existsSync(join(recipeRoot, `${entry.name}.md`));
+                if (occupied())
                     continue;
                 const authored = { template: entry.from };
                 mkdirSync(recipeRoot, { recursive: true });
                 withFileMutationLock(targetPath, () => {
-                    if (existsSync(targetPath))
+                    if (occupied())
                         return;
                     const candidate = RecipesDiscovery.admitUserRecipe(targetPath, resolutionContext, authored);
-                    if (candidate.validated && candidate.tool)
-                        writeJsonAtomic(targetPath, authored);
+                    if (candidate.validated && candidate.tool) {
+                        writeTextAtomic(targetPath, `${JSON.stringify(authored, null, 2)}\n`, { exclusive: true });
+                    }
                 });
             }
             catch {
-                /* Bootstrap is best effort; a later session start retries from the observed tool state. */
+                /* Bootstrap is best effort; the next before_agent_start retries from the observed tool state. */
             }
         }
     }

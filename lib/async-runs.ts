@@ -309,6 +309,9 @@ function readRecipeFile(
   if (!config) {
     throw new Error(`Template recipe must define template: ${path}`);
   }
+  if (config.native) throw new Error(config.native.operation === "notify"
+    ? "notify requires a registered tool; it cannot start a Run. Use the installed self-prompt tool, or see Install Notify in the actors Skill."
+    : "Protected core Recipes cannot start a Run");
   if (config.disabled === true) {
     throw new Error(`Template recipe is disabled: ${path}`);
   }
@@ -330,6 +333,7 @@ function resolveStartParams(
   cwd: string,
   options: AsyncRunStartOptions,
 ): AsyncRunStartParams {
+  RecipesReferences.assertCommandGraph(params.template);
   if (!params.file) return params;
   const fileParams = readRecipeFile(params.file, cwd, options);
   const singleton = fileParams.singleton === true;

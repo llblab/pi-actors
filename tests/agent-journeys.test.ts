@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -152,7 +152,7 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
     );
     assert.equal(registration.details.source, "music-player/playback");
     assert.equal(registration.details.callable_now, true);
-    assert.deepEqual(registration.details.next_actions?.[0], "call tool music_player");
+    assert.deepEqual(registration.details.next_actions?.[0], "If execution was requested, call tool music_player.");
     assert.deepEqual(
       JSON.parse(await readFile(join(fixture.recipeRoot, "music_player.json"), "utf8")),
       { defaults: { source: "~/Music/1MIX" }, template: "music-player/playback" },
@@ -170,6 +170,7 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
     assert.equal(invocation.details.launch_kind, "tool");
 
     assert.equal(runtime.getToolStatus("music_player")?.callable_now, true);
+    assert.deepEqual(runtime.getToolStatus("music_player")?.next_actions, registration.details.next_actions);
     assert.equal(await readFile(fixture.stalePath, "utf8"), staleBefore);
 
     // Journey D: inactive ownership stops at a focused public diagnostic.
@@ -226,7 +227,7 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
   throwFixtureErrors(errors);
 });
 
-test("Recipe authoring example saves the message with evidence and refuses overwrite", { timeout: 10_000 }, async t => {
+test("Recipe authoring example saves the message with evidence and refuses overwrite", { timeout: 30_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-authoring-")));
   const actors = fileURLToPath(new URL("../skills/actors/", import.meta.url));
   const capture = captureFixtureBirths(t), entries: { birth: FixtureBirth; path: string }[] = [];
@@ -243,8 +244,11 @@ test("Recipe authoring example saves the message with evidence and refuses overw
       recipeResolutionContext: createRecipeResolutionContext(owner, root, createActiveSkillRecipeContext([{ name: "actors", baseDir: actors }])) };
     const spawn = createSpawnToolDefinition();
     const recipePath = invocation[1];
-    async function launch(id: string, expectedCode: number, inputs = values) {
-      const receipt = await spawn.execute(id, { recipe: recipePath, values: inputs }, undefined, undefined, context);
+    async function launch(id: string, expectedCode: number, inputs = values, bound?: ReturnType<typeof createSpawnToolDefinition>) {
+      const receipt = bound
+        ? await bound.execute(id, inputs, undefined, undefined, context)
+        : await spawn.execute(id, { recipe: recipePath, values: inputs }, undefined, undefined, context);
+      assert.equal(receipt.details.launch_kind, bound ? "tool" : "spawn");
       const path = join(receipt.details.state_dir, "result.json");
       const entry = { path, birth: bindFixtureBirth(capture.births, receipt.details.pid) };
       entries.push(entry);
@@ -257,12 +261,53 @@ test("Recipe authoring example saves the message with evidence and refuses overw
       assert.equal(result.code, expectedCode, "accepted Recipe outcome");
       return receipt.details.state_dir;
     }
-    await launch("first", 0);
     const target = join(root, values.report);
     const expected = "Hello from a Recipe.\nACTOR_EVIDENCE_REF: steps.json#command-001";
+    // Replay the exact bytes that the named import receives, including Run evidence.
+    // The isolated CLI has no Skill, package imports, registry or inherited Node loader.
+    const script = join(root, "standalone.mjs");
+    await writeFile(script, await readFile(join(actors, "scripts", "file-write.mjs")));
+    const cli = (input: string) => spawnSync(process.execPath, [script, values.report], {
+      cwd: root, input, encoding: "utf8", env: { SystemRoot: process.env.SystemRoot },
+    });
+    const direct = cli(expected);
+    assert.equal(direct.status, 0, direct.stderr);
+    const output = JSON.parse(direct.stdout);
+    assert.deepEqual(output, { path: target, mode: "create", bytes: Buffer.byteLength(expected), written: true });
+    const duplicate = cli("Do not overwrite.");
+    assert.equal(duplicate.status, 1);
+    assert.match(duplicate.stderr, /File already exists:/);
+    assert.equal(await readFile(target, "utf8"), expected);
+    await rm(target);
+    const recipeRoot = join(root, "recipes");
+    await mkdir(recipeRoot);
+    const first = await launch("first", 0);
+    assert.deepEqual(JSON.parse(await readFile(join(first, "stdout.txt"), "utf8")), output);
+    assert.deepEqual(await readdir(recipeRoot), []);
     assert.equal(await readFile(target, "utf8"), expected);
     const failed = await launch("duplicate", 1, { ...values, text: "Do not overwrite." });
-    assert.match(await readFile(join(failed, "stderr.txt"), "utf8"), /File already exists:/);
+    assert.ok((await readFile(join(failed, "stderr.txt"), "utf8")).includes(duplicate.stderr.trim()));
+    assert.equal(await readFile(target, "utf8"), expected);
+    await rm(target);
+
+    const definitions = new Map<string, any>();
+    let active: string[] = [];
+    const host = { configPath: join(root, "registry.json"), recipeRoot, reservedToolNames: new Set<string>(),
+      getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; } };
+    const runtime = createAutoToolsRuntime({ ...host, getAllTools: () => [...definitions.values()],
+      registerTool: tool => definitions.set(tool.name, tool),
+      exec: async () => { throw new Error("The bound pipeline must run asynchronously"); } });
+    const registered = await executeRegisterTool({ name: "save_message", from: recipePath }, context, {
+      ...host, notify() {}, getToolNameBlocker: runtime.getToolNameBlocker, getTools: runtime.getTools,
+      registerRuntimeTool: runtime.registerRuntimeTool,
+    });
+    assert.equal(registered.details.callable_now, true);
+    const tool = definitions.get("save_message");
+    assert.ok(tool);
+    const saved = await launch("bound", 0, values, tool);
+    assert.deepEqual(JSON.parse(await readFile(join(saved, "stdout.txt"), "utf8")), output);
+    const refused = await launch("refused", 1, { ...values, text: "Do not overwrite." }, tool);
+    assert.ok((await readFile(join(refused, "stderr.txt"), "utf8")).includes(duplicate.stderr.trim()));
     assert.equal(await readFile(target, "utf8"), expected);
   } catch (error) { errors.push(error); }
   finally {
@@ -281,6 +326,11 @@ test("Capability guidance separates execution mode, Recipe location and tool reg
   const actors = readFileSync("skills/actors/SKILL.md", "utf8");
   const persistent = readFileSync("skills/actors/references/persistent-tools.md", "utf8");
   assert.match(actors, /Sync\/async is an execution contract, not a usefulness or tool-exposure rule/);
+  assert.ok(actors.indexOf("## Choose the operation") < actors.indexOf("## Run workflow"));
+  assert.match(actors, /actors_tool_register \{\}.*registered_tools.*not callability/);
+  assert.match(actors, /Singleton service.*no completion.*readiness/);
+  assert.match(actors, /installation alone is not a request to invoke it/);
+  assert.match(actors, /run=tests-0.*target=run:tests-0/);
   assert.match(persistent, /Both sync and async Recipes can be tools/);
   assert.match(persistent, /async invocation returns a launch receipt and the eventual result arrives separately/);
   assert.match(persistent, /Synchronous tools execute inline; non-singleton async calls launch Run executions, while singleton attachment follows its existing compatibility contract/);
@@ -469,6 +519,21 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     assert.equal(runtime.getToolStatus("subagent")?.callable_now, true);
     assert.match(String(subagent.description), /Launch an enrolled subagent/);
     assert.match(String(subagent.promptSnippet), /Launch an enrolled subagent/);
+    const starter = runtime.getTools().get("subagent")!;
+    assert.equal(starter.defaults.profile, "pi");
+    assert.equal(starter.defaults.model, "{current_model}");
+    assert.equal(starter.defaults.thinking, "{current_thinking}");
+    for (const [id, thinking] of [["first", "low"], ["second", "high"]]) {
+      const captured = new Error("captured before launch");
+      let values: any;
+      await assert.rejects(subagent.execute("inherit", { prompt: "probe" }, undefined, undefined, {
+        ...launch, model: { provider: "fixture", id }, getThinkingLevel: () => thinking,
+        launchRun(params: any) { values = params.values; throw captured; },
+      }), error => error === captured);
+      assert.equal(values.profile, "pi");
+      assert.equal(values.current_model, "fixture/" + id);
+      assert.equal(values.current_thinking, thinking);
+    }
     const seededBytes = await readFile(subagentJson, "utf8");
     runtime.loadTools(runtimeCtx, context);
     assert.equal(await readFile(subagentJson, "utf8"), seededBytes, "A reload persists the seeded Recipe unchanged");
@@ -591,6 +656,11 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     subagent = definitions.get("subagent");
     assert.ok(subagent);
     assert.match(String(subagent.promptSnippet), /enrolled stub harness profiles/);
+    for (const key of ["model", "thinking", "tools"]) {
+      assert.equal(Object.hasOwn(subagent.parameters.properties, key), false);
+      await assert.rejects(subagent.execute("override", { prompt: "probe", [key]: "other" }, undefined, undefined,
+        { ...launch, launchRun() { throw new Error("unexpected launch"); } }), /Unexpected tool input/);
+    }
     const enrolledRecipe = JSON.parse(await readFile(subagentJson, "utf8"));
     assert.deepEqual(enrolledRecipe.args, ["profile:enum(pi,agy-neon-high,claude-ro,codex-high)", "prompt", "cwd:path"]);
     assert.deepEqual(enrolledRecipe.defaults, { profile: "pi", cwd: "." });
@@ -804,20 +874,24 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
   } finally {
     if (hadGemini) process.env.GEMINI_API_KEY = priorGemini;
     else delete process.env.GEMINI_API_KEY;
-    const settleErrors: unknown[] = [];
-    await Promise.allSettled(entries.map(async ({ birth }) => {
+    // A closed runner's PID may be occupied again during the remaining journeys.
+    // Wait concurrently on disposable observations; never signal or trust historical absence.
+    const settlementModule = "./fixtures/sdk-runner-settlement.mjs";
+    const settled = await Promise.allSettled(entries.map(async ({ birth }) => {
       await birth.closed;
-      try { requireFreshFixtureAbsence(birth); } catch (error) { settleErrors.push(error); }
+      const { settleCapturedRunner } = await import(settlementModule);
+      await settleCapturedRunner({ pid: birth.pid }, () => {});
     }));
+    for (const result of settled) if (result.status === "rejected") errors.push(result.reason);
     try { capture.restore(); } catch (error) { errors.push(error); }
-    if (!errors.length && !settleErrors.length) {
+    if (!errors.length) {
       try {
         assert.equal(entries.length, capture.births.length, "Unbound runner births; retaining fixture root");
+        for (const { birth } of entries) requireFreshFixtureAbsence(birth);
         await rm(root, { force: true, recursive: true });
       } catch (error) { errors.push(error); }
     }
-    if (errors.length || settleErrors.length) t.diagnostic(`Subagent journey fixture retained: ${root}`);
-    errors.push(...settleErrors);
+    if (errors.length) t.diagnostic(`Subagent journey fixture retained: ${root}`);
   }
   throwFixtureErrors(errors);
 });

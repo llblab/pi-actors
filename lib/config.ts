@@ -19,6 +19,8 @@ export interface RegisteredTool {
   argTypes?: Record<string, Schema.ToolArgType>;
   recipe?: RecipesReferences.TemplateRecipeConfig;
   template?: CommandTemplateValue;
+  /** Admission-only: names with a fallback in every use, never a global value override. */
+  inferredOptionalArgs?: ReadonlySet<string>;
   storedArgs?: string[];
   storedDefaults?: Record<string, string>;
   sourcePath?: string;
@@ -120,21 +122,7 @@ export function normalizeStoredTool(
     declarations.provided && Object.keys(declarations.defaults).length > 0
       ? declarations.defaults
       : undefined;
-  const argTemplateConfig: CommandTemplates.CommandTemplateConfig =
-    typeof argTemplate === "object" && !Array.isArray(argTemplate)
-      ? {
-          ...argTemplate,
-          ...(storedArgs !== undefined ? { args: storedArgs } : {}),
-          defaults: {
-            ...(argTemplate.defaults ?? {}),
-            ...declarations.defaults,
-          },
-        }
-      : {
-          args: storedArgs,
-          defaults: declarations.defaults,
-          template: argTemplate,
-        };
+  const argTemplateConfig = Schema.toolArgumentTemplate(argTemplate, storedArgs, declarations.defaults);
   const inferredArgTypes = Schema.getTemplateArgTypes(argTemplateConfig);
   Schema.assertCompatibleToolArgTypes(
     inferredArgTypes,

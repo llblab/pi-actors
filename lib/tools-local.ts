@@ -12,14 +12,19 @@ import type { RegisteredTool } from "./config.ts";
 import * as Execution from "./execution.ts";
 import * as Prompts from "./prompts.ts";
 import * as RecipesContext from "./recipes-context.ts";
+import { summarizeRegisteredToolArgs } from "./recipes-discovery.ts";
 import * as RecipesReferences from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import * as ToolsResponse from "./tools-response.ts";
 import { forwardToolRunRequest, launchToolRun, readRunFileNavigationForContext, type ToolRunLaunchContext } from "./tools-access.ts";
 
+import { assertIdleDelay, MAX_IDLE_MS, MIN_IDLE_MS, type SelfPrompt, type SelfPromptReceipt } from "./self-prompt.ts";
+
 type JsonSchema = Schema.JsonSchema;
 
-export type RuntimeToolContext = ToolRunLaunchContext;
+export type RuntimeToolContext = ToolRunLaunchContext & {
+  requestSelfPrompt?: (request: SelfPrompt) => SelfPromptReceipt;
+};
 
 function typedArgSchema(
   arg: string,
@@ -146,7 +151,9 @@ function formatRuntimeToolArgumentError(
 export function createRuntimeToolDefinition(
   cfg: RegisteredTool,
   exec: Execution.RegisteredToolExec,
+  assertCurrent?: (context: RecipesContext.RecipeResolutionContext | undefined, source?: Record<string, unknown>) => void,
 ): any {
+  let description = cfg.description;
   const paramSchema: Record<string, JsonSchema> = {};
   const required: string[] = [];
   const isRecipe = RecipesReferences.isRecipeTool(cfg.template, cfg.recipe);
@@ -156,38 +163,32 @@ export function createRuntimeToolDefinition(
   const isSingletonRecipe = cfg.recipe?.singleton === true;
   const recipeTemplate =
     cfg.recipe?.template ?? RecipesReferences.getRecipeTemplate(cfg.template);
-  const requiredTemplate = recipeTemplate ?? cfg.template!;
-  const requiredTemplateConfig: CommandTemplates.CommandTemplateConfig =
-    typeof requiredTemplate === "object" && !Array.isArray(requiredTemplate)
-      ? {
-          ...requiredTemplate,
-          args: cfg.args,
-          defaults: { ...(requiredTemplate.defaults ?? {}), ...cfg.defaults },
-        }
-      : {
-          args: cfg.args,
-          defaults: cfg.defaults,
-          template: requiredTemplate,
-        };
-  const recipeInlineDefaults = Schema.getExplicitToolArgDefaults(
-    cfg.recipe?.args,
-  );
-  const requiredArgs =
-    isRecipe && cfg.storedArgs !== undefined
-      ? new Set(
-          cfg.args.filter(
-            (arg) =>
-              !Object.hasOwn(cfg.defaults, arg) &&
-              !Object.hasOwn(recipeInlineDefaults, arg),
-          ),
-        )
-      : !cfg.recipe && RecipesReferences.isRecipeReference(cfg.template) && !recipeTemplate
-        ? new Set(cfg.args.filter((arg) => !Object.hasOwn(cfg.defaults, arg)))
-        : Schema.getRequiredToolArgNames(requiredTemplateConfig);
+  const requiredArgs = isRecipe && (cfg.storedArgs !== undefined || cfg.inferredOptionalArgs !== undefined)
+    ? new Set(summarizeRegisteredToolArgs(cfg).required)
+    : !cfg.recipe && isRecipe && !recipeTemplate
+      ? new Set(cfg.args.filter(arg => !Object.hasOwn(cfg.defaults, arg)))
+      : Schema.getRequiredToolArgNames(Schema.toolArgumentTemplate(recipeTemplate ?? cfg.template, cfg.args, cfg.defaults));
   for (const arg of cfg.args) {
     if (RecipesReferences.isRuntimeOwnedRecipeInput(arg)) continue;
     paramSchema[arg] = typedArgSchema(arg, cfg.argTypes?.[arg]);
     if (requiredArgs.has(arg)) required.push(arg);
+  }
+  if (cfg.recipe?.native && cfg.recipe.native.operation !== "notify") throw new Error("Protected core Recipe requires bootstrap");
+  if (cfg.recipe?.native?.operation === "notify") {
+    paramSchema.prompt = Schema.stringSchema("Nonblank text for this session; not user input or a slash command.");
+    paramSchema.delivery = { ...paramSchema.delivery, description: "followUp after settlement or steer at an active boundary.",
+      default: cfg.defaults.delivery };
+    const { argument, delay } = cfg.recipe.native;
+    if (argument) {
+      const ms = cfg.defaults[argument];
+      description += ` followUp: ${argument} in milliseconds (${MIN_IDLE_MS}–${MAX_IDLE_MS}, ${ms === undefined ? "required" : `default ${ms}`}).`;
+      // A schema default could be injected into a steer request by the host.
+      paramSchema[argument] = { type: "integer", minimum: MIN_IDLE_MS, maximum: MAX_IDLE_MS,
+        description: `Idle delay in milliseconds (${ms === undefined ? "required for followUp" : `followUp default ${ms}`}); omit for steer.` };
+    } else {
+      description += ` followUp: fixed ${delay} idle milliseconds.`;
+      paramSchema.delivery.description = `followUp after settlement and ${delay} idle milliseconds, or steer at an active boundary.`;
+    }
   }
   if (isAsyncRecipe && !isSingletonRecipe)
     paramSchema.run_id = Schema.stringSchema(
@@ -201,9 +202,9 @@ export function createRuntimeToolDefinition(
   return {
     name: cfg.name,
     label: cfg.name,
-    description: cfg.description,
+    description,
     parameters: Schema.objectSchema(paramSchema, required),
-    promptSnippet: Prompts.formatToolPromptSnippet(cfg.description, () =>
+    promptSnippet: Prompts.formatToolPromptSnippet(description, () =>
       isRecipe
         ? Prompts.formatRecipeToolPromptSnippet(
             cfg.recipe?.name ?? String(cfg.template),
@@ -232,8 +233,38 @@ export function createRuntimeToolDefinition(
               `Recipe launch rejected because its source is missing or invalid: ${cfg.sourcePath}. Reload recipe tools after correcting the source.`,
             );
           }
+          if (source.disabled === true) throw new Error("Recipe tool is disabled.");
+          return source;
         };
-        if (!isAsyncRecipe) requireReadableSource();
+        if (assertCurrent) assertCurrent(ctx.recipeResolutionContext, requireReadableSource());
+        else if (!isAsyncRecipe) requireReadableSource();
+        if (cfg.recipe?.native?.operation === "notify") {
+          if (signal?.aborted || !ctx.requestSelfPrompt) throw new Error("Self-prompt delivery unavailable");
+          const input = params as Record<string, unknown>;
+          const { delay, argument } = cfg.recipe.native;
+          if (Object.hasOwn(input, "after_seconds")) throw new Error("Replace after_seconds with delay in milliseconds (seconds × 1000)");
+          if (Object.keys(input).some(key => !cfg.args.includes(key))) throw new Error("Unexpected notify input");
+          const delivery = input.delivery === undefined ? cfg.defaults.delivery : input.delivery;
+          if (delivery !== "steer" && delivery !== "followUp") throw new Error("Invalid notify delivery");
+          if (typeof input.prompt !== "string" || !input.prompt.trim()) throw new Error("notify requires a nonblank prompt");
+          if (argument && Object.hasOwn(input, argument)) {
+            if (delivery === "steer") throw new Error("steer does not accept a delay");
+            assertIdleDelay(input[argument]);
+          }
+          const ms = delivery === "followUp"
+            ? CommandTemplates.resolveNumericControlField(delay, { ...cfg.defaults, ...input }, "delay")
+            : undefined;
+          if (delivery === "followUp") assertIdleDelay(ms);
+          const details = ctx.requestSelfPrompt({ prompt: input.prompt, delivery, delay: ms });
+          return { content: [{ type: "text", text: ToolsResponse.compactYamlDocument(details) }], details };
+        }
+        // A direct handler call need not pass through Pi's JSON Schema validator.
+        // Never let extra caller keys enter an imported step's private bindings.
+        if (!params || typeof params !== "object" || Array.isArray(params) ||
+            Object.keys(params).some(key => !Object.hasOwn(paramSchema, key)))
+          throw new Error("Unexpected tool input; use only the declared arguments.");
+        const missing = cfg.sourcePath && required.find(key => !Object.hasOwn(params, key));
+        if (missing) throw new Error("Missing tool argument value: " + missing);
         if (isAsyncRecipe) {
           const input = params as Record<string, unknown>;
           const { run_id, transport_context, ...values } = input;
@@ -266,7 +297,7 @@ export function createRuntimeToolDefinition(
           dispatchEntered = true;
           const forwarded = forwardToolRunRequest(startParams, ctx, values);
           if (forwarded) return ToolsResponse.nestedLaunchResult(forwarded);
-          requireReadableSource();
+          if (!assertCurrent) requireReadableSource();
           const meta = launchToolRun(startParams, ctx);
           const details = { ...meta, file_navigation: readRunFileNavigationForContext(meta, ctx) };
           return {

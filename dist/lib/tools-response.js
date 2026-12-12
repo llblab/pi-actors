@@ -296,6 +296,10 @@ export function compactAsyncRunStatus(value) {
     }
     if (status.reused === true)
         core.launch = "existing Run reused";
+    if (status.singleton === true)
+        core.service = "No completion. Check readiness with actors_inspect or the service status action.";
+    else if (status.notification_policy === "silent")
+        core.delivery = "Silent Run. Do not wait for a completion.";
     const fields = { ...core, ...launchModelPolicy(status.model_policy ?? progress.model_policy) };
     for (const key of ["tool", "recipe", "retire_when"])
         if (status[key])

@@ -137,6 +137,7 @@ function runtimeHarness(options: {
   sendFailures?: number;
   sendError?: Error;
   onSend?: () => void;
+  onVacantTurn?: () => undefined;
   teardownFailed?: boolean;
 } = {}) {
   let activeContext: any;
@@ -176,6 +177,7 @@ function runtimeHarness(options: {
       };
     }) as any,
     deliveryDebounceMs: options.deliveryDebounceMs ?? 5,
+    onVacantTurn: options.onVacantTurn,
     getActiveContext: () => activeContext,
     notificationDelayMs: options.notificationDelayMs ?? 5,
     onCallbackError: (error) => {
@@ -541,6 +543,31 @@ test("Flat ordinary attention primes retained Trace and fences separate visible 
     retiredLoop.reconcile();
     assert.equal(next.notifications().length, 0);
     assert.deepEqual(harness.callbackFailures(), []);
+  } finally { harness.runtime.close(); }
+});
+
+test("self-prompt: only a proven vacant turn admits lower-priority delivery", async () => {
+  const ownerId = "notify-priority", flat = await flatSession(ownerId), active = staleContext(ownerId);
+  active.context.isIdle = () => false;
+  let vacancies = 0;
+  const harness = runtimeHarness({ onVacantTurn: () => { vacancies++; return undefined; } });
+  flat.start(harness, active.context);
+  const boundary = () => harness.runtime.onTurnEnd(completedBoundary(), active.context);
+  try {
+    assert.equal(boundary(), undefined);
+    assert.equal(vacancies, 1);
+    const dir = await flat.terminal("pending", "notify-priority-generation");
+    appendRunTraceEvent(dir, { kind: "checkpoint", attention: "steer", summary: "first" });
+    assert.equal(boundary(), undefined);
+    assert.equal(harness.sentMessages()[0]?.options.deliverAs, "steer");
+    assert.equal(vacancies, 1);
+    harness.runtime.projectContext([harness.sentMessages()[0].message], active.context);
+    const completion = boundary()!.entries![0] as any;
+    assert.equal(completion.customType, "pi-actors-run-batch");
+    assert.equal(vacancies, 1);
+    active.setSessionBranch([{ ...completion, id: "disputed", parentId: null, content: "conflict" }]);
+    assert.equal(boundary(), undefined);
+    assert.equal(vacancies, 1);
   } finally { harness.runtime.close(); }
 });
 
@@ -1175,7 +1202,15 @@ test("Wrapped flat launch receipts withhold navigation after a same-ID manager r
       assert.ok(readTraceTail(dir).some(event => event.kind === "run.start"));
       const unadmitted = staleContext(ownerId).context;
       const args = source === "spawn" ? { as: "run:must-refuse", template } : { run_id: "must-refuse" };
-      await assert.rejects(tool.execute("unadmitted", args, undefined, undefined, unadmitted), /Flat Run launch session is unavailable or changed/);
+      let current = tool;
+      if (source === "tool") {
+        await assert.rejects(tool.execute("old-binding", args, undefined, undefined, next.context), /Stale Recipe tool binding/);
+        extension.beforeAgentStart("fixture", [], next.context);
+        current = definitions.get(registeredName);
+        assert.notEqual(current, tool);
+        await assert.rejects(tool.execute("old-after-scan", args, undefined, undefined, next.context), /Stale Recipe tool binding/);
+      }
+      await assert.rejects(current.execute("unadmitted", args, undefined, undefined, unadmitted), /Flat Run launch session is unavailable or changed/);
       assert.equal(spawn.mock.callCount(), 2);
       assert.equal(fs.existsSync(join(directory, "must-refuse")), false);
       assert.equal(fs.existsSync(join(getRunStateRoot(), ownerId)), false);
@@ -2444,6 +2479,65 @@ test("Terminal activity animates only observed running Runs independently of del
     assert.equal(harness.sendAttempts(), 0);
     assert.equal(harness.callbackErrors(), 0);
     assert.deepEqual(painted, ["▶", "▷", "▶ ▷", "▷ ▶", "▶", "▶"], "Style each frame, never a cleared status");
+  } finally { harness.runtime.close(); }
+});
+
+test("Notify prefix coexists with the original one-second animation and clears independently", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 0 });
+  t.mock.method(performance, "now", () => Date.now());
+  const ownerId = "notify-activity", flat = await flatSession(ownerId), harness = runtimeHarness();
+  const active = staleContext(ownerId);
+  active.context.mode = "tui"; active.context.hasUI = true;
+  const statuses: Array<string | undefined> = [];
+  active.context.ui.setStatus = (_key: string, text?: string) => statuses.push(text);
+  active.context.ui.theme.fg = (tone: string, text: string) => tone + "(" + text + ")";
+  const current = () => statuses.at(-1);
+  const seed = async (run: string) => {
+    const dir = claimRunStateDirectory(flat.directory(run), run);
+    await writeFile(join(dir, "run.json"), JSON.stringify({ run, ownerId, delivery_owner_id: ownerId,
+      run_instance_id: "generation-" + run, state_dir: dir, pid: process.pid, process_identity: readProcessIdentity(process.pid) }));
+  };
+  try {
+    flat.start(harness, active.context);
+    harness.runtime.setSelfPromptActivity({ phase: "waiting", streak: 7, total: 42 });
+    assert.equal(current(), "warning(∞7/42)");
+    await seed("one");
+    harness.reconciliationInput().reconcile();
+    assert.equal(current(), "warning(∞7/42)  dim(▶)");
+    t.mock.timers.tick(400);
+    harness.runtime.setSelfPromptActivity({ phase: "countdown", deadline: 3400 });
+    assert.equal(current(), "dim(!3.0s)  dim(▶)");
+    t.mock.timers.tick(100);
+    assert.equal(current(), "dim(!2.9s)  dim(▶)");
+    t.mock.timers.tick(500);
+    assert.equal(current(), "dim(!2.4s)  dim(▷)");
+    harness.runtime.setSelfPromptActivity({ phase: "running", streak: 7, total: 42 });
+    assert.equal(current(), "dim(∞7/42)  dim(▷)");
+    const paints = statuses.length;
+    t.mock.timers.tick(100);
+    assert.equal(statuses.length, paints, "no countdown timer remains");
+    t.mock.timers.tick(900);
+    assert.equal(current(), "dim(∞7/42)  dim(▶)");
+    await seed("two"); await seed("three");
+    harness.reconciliationInput().reconcile();
+    assert.equal(current(), "dim(∞7/42)  dim(▶ ▷ ▷)");
+    t.mock.timers.tick(1000);
+    assert.equal(current(), "dim(∞7/42)  dim(▷ ▶ ▷)");
+    harness.runtime.setSelfPromptActivity();
+    assert.equal(current(), "dim(▷ ▶ ▷)");
+    const extra = ["four", "five", "six", "seven", "eight", "nine"];
+    for (const run of extra) await seed(run);
+    harness.reconciliationInput().reconcile();
+    assert.equal(current(), "dim(▶ ▷ ▷ ▷ ▷ ▷ ▷ ▷ +1)");
+    for (const run of ["one", "two", "three", ...extra]) await flat.terminal(run, "generation-" + run);
+    harness.runtime.setSelfPromptActivity({ phase: "countdown", deadline: 6000 });
+    harness.reconciliationInput().reconcile();
+    assert.equal(current(), "dim(!3.0s)");
+    harness.runtime.close();
+    assert.equal(current(), undefined);
+    const closed = statuses.length;
+    t.mock.timers.tick(3000);
+    assert.equal(statuses.length, closed);
   } finally { harness.runtime.close(); }
 });
 

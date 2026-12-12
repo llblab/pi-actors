@@ -8,7 +8,12 @@ The error says why: the Skill is not active, two active Skills share a name, the
 
 ## A tool is not callable
 
-The registration receipt reports whether the tool is callable now and at which boundary it stopped. A saved definition is not proof of a callable tool. Fix the source and register again with `update=true`; do not use a spawn as proof.
+Stop at the reported boundary. Do not use a spawn as proof or rewrite a valid Recipe to test activation.
+
+- **Persisted, activation unverified:** check the current session’s available tools. `actors_tool_register {}` lists registry names only. If the tool is absent from the active tools, report the gap.
+- **Host registration or active tool set:** check the reported collision or host policy. A rollback is not an installation. Do not bypass a restriction by renaming.
+- **Disabled:** leave it disabled unless reactivation was requested. See [disable and re-enable](./persistent-tools.md#disable-and-re-enable).
+- **Invalid source:** correct the named defect. Use `update=true` only when intentionally replacing an existing definition.
 
 ## A Run failed or is silent
 

@@ -15,27 +15,31 @@ export interface RuntimeContext {
     };
 }
 /** Bundled logical Skill Recipes seeded as persistent user tools when absent. */
-export declare const DEFAULT_SKILL_TOOLS: readonly Readonly<{
+export declare const DEFAULT_SKILL_TOOLS: readonly (Readonly<{
     from: "swarm/subagent";
     name: "subagent";
-}>[];
+}> | Readonly<{
+    from: "actors/notify";
+    name: "actors_notify";
+}>)[];
 export interface RuntimeToolActivation {
     active_tool: boolean;
     activation: "current_session" | "unverified";
     callable_now: boolean;
     host_registered: boolean;
 }
+type HostTools = Array<{
+    name: string;
+    sourceInfo?: {
+        path: string;
+    };
+}>;
 export interface ToolRegistryRuntimeDeps {
     configPath: string;
     exec: RegisteredToolExec;
     recipeRoot?: string;
     getActiveTools?: () => string[];
-    getAllTools?: () => Array<{
-        name: string;
-        sourceInfo?: {
-            path: string;
-        };
-    }>;
+    getAllTools?: () => HostTools;
     registerTool: (definition: ReturnType<typeof ToolsLocal.createRuntimeToolDefinition>) => void;
     reservedToolNames: Set<string>;
     setActiveTools?: (toolNames: string[]) => void;
@@ -54,6 +58,7 @@ export interface RecipeRegistryStatus {
     watched_root: string;
 }
 export interface ToolRegistryRuntime {
+    revokeUserTools(): void;
     ensureDefaultSkillTools(resolutionContext?: RecipeResolutionContext): void;
     getStatus(): RecipeRegistryStatus;
     getToolStatus(name: string): Record<string, unknown> | undefined;
@@ -78,3 +83,4 @@ export interface RecipeToolReloadWatcherDeps {
     watchPath?: typeof watch;
 }
 export declare function createRecipeToolReloadWatcher(runtime: Pick<ToolRegistryRuntime, "loadTools"> & Partial<Pick<ToolRegistryRuntime, "setWatchStatus">>, deps?: RecipeToolReloadWatcherDeps): RecipeToolReloadWatcher;
+export {};

@@ -2,6 +2,17 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 3.0.0: Recursive Harness — From Skills to Agent Applications
+
+- `Recursive Harness`: The registration tool itself now comes from a Recipe. The Actors Skill shows how to use optional Grow Loop compositions to shorten delegated tasks and Notify checkpoints without adding permissions or a runtime dependency.
+- `Registration`: Receipts and tool status now match the host schema for inferred optional inputs. Recipe values satisfy required inputs without blocking overrides. Direct tool calls reject undeclared keys before they can replace private import inputs. Core and user tools share one host adapter and reuse a single host inventory per tool check. Saved user-tool handlers can no longer run disabled or changed Recipes before a watcher scan, or resume after re-registration or session replacement.
+- `SDK compatibility`: Source and installed builds now check the tool declarations and prompt received by a scripted provider before and after reload, including restricted sessions and operation without Skills.
+- `Terminal`: Notify follow-ups show a compact streak/session counter and idle countdown before the existing animated Run markers. The countdown repaints independently; only a matching started follow-up advances the counters.
+- `Native Recipes`: Four protected package definitions supply the core tools before user discovery. Their public names, schemas and executors stay unchanged. `template.native` selects a standalone operation; the earlier Notify spelling still works. User definitions cannot remap core operations or embed native effects in command graphs.
+- `Agent experience`: Start with the task in the Actors Skill. Discover registered names with `actors_tool_register {}`, reuse active tools and choose one source for installation. Registration guidance separates activation problems from intentional changes. Compact launch receipts flag silent Runs and singleton services. The save-message example now checks identical output and overwrite refusal through the standalone writer, a composed Recipe and its bound tool.
+- `Self-prompts`: The active `actors` Skill now supplies `actors_notify` by default, using the same user Recipe bootstrap as `subagent`. Existing JSON and Markdown definitions win; disable the starter for a lasting opt-out. Visible coordinator self-prompts require no Run or per-request files. Acceptance is not delivery. Follow-ups require explicit non-aborted settlement (Pi ≥1.1.0); Pi 1.0.x supports steering only. Private transport queues may be invisible.
+- `Recipes`: Commands and self-prompts bind `delay` in milliseconds. Use a fixed duration or expose a numeric argument with a specialized default. Cancelling a command during the wait prevents launch. Follow-ups count uninterrupted idle time after settlement and report `delay_ms`; replace preview `after_seconds` values with milliseconds.
+
 ## 2.3.0: Profile Quorums and Verified Stage Handoffs
 
 - `Profile Quorums`: Give `swarm/quorum-review` or `swarm/subagent-quorum` a nonempty `profiles` list to run one vote per entry. Use `models` instead only with a runner that exposes model selection. Invalid voters and ambiguous lists fail before fanout rather than silently repeating a pinned model.

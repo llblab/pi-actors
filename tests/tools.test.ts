@@ -40,6 +40,44 @@ test("Canonical actor tools have one explicit compatible dispatch map and unchan
   assert.throws(() => createLegacyActorToolDefinitions([]), /Missing canonical/);
 });
 
+test("Protected registration works before Skill discovery and survives a damaged user registry", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-core-"));
+  try {
+    const configPath = join(root, "config.json");
+    const recipeRoot = join(root, "recipes");
+    await mkdir(recipeRoot);
+    const broken = join(recipeRoot, "actors_tool_register.json");
+    await writeFile(broken, "{broken");
+    const host = new Map<string, any>();
+    let active: string[] = [];
+    const context = createRecipeResolutionContext("core", root, createActiveSkillRecipeContext([]));
+    const ports = {
+      configPath, getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; },
+      getRecipeResolutionContext: () => context,
+    };
+    const registryRuntime = createAutoToolsRuntime({
+      ...ports, recipeRoot, reservedToolNames: RESERVED_TOOL_NAMES,
+      registerTool: tool => { host.set(tool.name, tool); }, getAllTools: () => [...host.values()],
+      exec: async () => assert.fail("registration must not run a command"),
+    });
+    const ctx = { cwd: root, hasUI: false, ui: { notify() {} }, recipeResolutionContext: context };
+    const definitions = createCoreActorToolDefinitions<typeof ctx>({ ...ports, registryRuntime });
+    for (const tool of definitions) host.set(tool.name, tool);
+    active = [...host.keys()];
+    registryRuntime.loadTools(ctx, context);
+    const register = host.get("actors_tool_register");
+    const call = (input: unknown) => register.execute("no-skills", input, undefined, undefined, ctx);
+    assert.match((await call({})).content[0].text, /registered_tools/);
+    const result = await call({ name: "example_echo", description: "Echo", template: "echo example" });
+    assert.equal(result.details.callable_now, true);
+    for (const tool of definitions) {
+      await assert.rejects(call({ name: tool.name, update: true, template: null }), /[Rr]eserved/);
+      assert.equal(host.get(tool.name), tool);
+    }
+    assert.equal(await readFile(broken, "utf8"), "{broken");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 function createRegistryDeps() {
   return {
     configPath: "/tmp/tool-registry.json",

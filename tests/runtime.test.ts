@@ -625,10 +625,17 @@ const swarmSubagentRecipe = {
 
 async function createDefaultSkillToolProbe(
   root: string,
-  options: { hostTools?: string[]; skillName?: string } = {},
+  options: { hostTools?: string[]; skillName?: string; actors?: boolean } = {},
 ) {
   const recipeRoot = join(root, "recipes");
   const swarmSkill = join(root, "skills", "swarm");
+  const actorsSkill = join(root, "skills", "actors");
+  if (options.actors) {
+    await mkdir(join(actorsSkill, "recipes"), { recursive: true });
+    await writeFile(join(actorsSkill, "recipes", "notify.json"), JSON.stringify({
+      template: { notify: true }, args: ["delay:number=3000"], delay: "{delay}",
+    }));
+  }
   await mkdir(join(swarmSkill, "recipes"), { recursive: true });
   await writeFile(
     join(swarmSkill, "recipes", "subagent.json"),
@@ -661,6 +668,7 @@ async function createDefaultSkillToolProbe(
     root,
     createActiveSkillRecipeContext([
       { baseDir: join(root, "skills", options.skillName ?? "swarm"), name: options.skillName ?? "swarm" },
+      ...(options.actors ? [{ baseDir: actorsSkill, name: "actors" }] : []),
     ]),
   );
   return {
@@ -757,6 +765,54 @@ test("Runtime skips the default subagent tool for a foreign name or an inactive 
   } finally {
     await rm(root, { force: true, recursive: true });
   }
+});
+
+test("Default tools share admission, respect user ownership and follow the active Skills independently", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-defaults-"));
+  try {
+    const probe = await createDefaultSkillToolProbe(root, { actors: true });
+    const target = join(probe.recipeRoot, "actors_notify.json");
+    const start = (ctx = probe.resolutionContext) => {
+      probe.runtime.ensureDefaultSkillTools(ctx);
+      probe.runtime.loadTools(probe.ctx, ctx);
+    };
+    const swarmOnly = createRecipeResolutionContext("swarm-only", root,
+      createActiveSkillRecipeContext([{ name: "swarm", baseDir: join(root, "skills", "swarm") }]));
+    start(swarmOnly);
+    assert.equal(await readOptional(target), undefined);
+    start();
+    start();
+    assert.deepEqual(JSON.parse(await readFile(target, "utf8")), { template: "actors/notify" });
+    assert.deepEqual(probe.registered.map(tool => tool.name).sort(), ["actors_notify", "subagent"]);
+    assert.equal(probe.runtime.getToolStatus("actors_notify")?.callable_now, true);
+    start(swarmOnly);
+    assert.ok(!probe.activeTools().includes("actors_notify"));
+    assert.ok(probe.activeTools().includes("subagent"));
+    for (const [content, enabled] of [
+      ['{"template":"actors/notify","defaults":{"delay":60000}}', true],
+      ['{"template":"actors/notify","disabled":true}', false],
+      ["{broken", false],
+    ] as const) {
+      await writeFile(target, content);
+      start();
+      assert.equal(await readFile(target, "utf8"), content);
+      assert.equal(probe.activeTools().includes("actors_notify"), enabled);
+      assert.ok(probe.activeTools().includes("subagent"));
+    }
+    await unlink(target);
+    const markdown = join(probe.recipeRoot, "actors_notify.md");
+    await writeFile(markdown, "---\ntemplate: actors/notify\ndisabled: true\n---\n");
+    start();
+    assert.equal(await readOptional(target), undefined, "a JSON seed must not shadow user Markdown");
+    assert.ok(!probe.activeTools().includes("actors_notify"));
+    await unlink(markdown);
+    start();
+    assert.ok(probe.activeTools().includes("actors_notify"), "missing starter returns on the next bootstrap");
+    const foreign = await createDefaultSkillToolProbe(join(root, "foreign"), { actors: true, hostTools: ["Actors-Notify"] });
+    foreign.runtime.ensureDefaultSkillTools(foreign.resolutionContext);
+    assert.equal(await readOptional(join(foreign.recipeRoot, "actors_notify.json")), undefined);
+    assert.ok(await readOptional(foreign.targetPath));
+  } finally { await rm(root, { force: true, recursive: true }); }
 });
 
 test("Stale recipe watcher callbacks cannot close a replacement watcher", async () => {

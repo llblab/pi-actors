@@ -201,6 +201,7 @@ function readDiscoveredRecipe(
       ...(userRegistry ? { recipeRoot: root } : {}),
       skillContext: resolutionContext?.activeSkills,
     });
+    if ((userRegistry || defaultTool) && config) assertUserToolAllowed(config);
     const invalid = !config;
     const disabled = config?.disabled === true;
     return {
@@ -414,25 +415,19 @@ export function discoverRecipeSources(
   return { active, entries, diagnostics };
 }
 
+function assertUserToolAllowed(cfg: TemplateRecipeConfig): void {
+  if (cfg.native && cfg.native.operation !== "notify") throw new Error("Protected core Recipes cannot be registered as user tools");
+}
+
 function projectRegisteredTool(
   identity: string,
   path: string,
   cfg: TemplateRecipeConfig,
   userRegistry: boolean,
 ): RegisteredTool {
+  assertUserToolAllowed(cfg);
   const description = cfg.description ?? `Execute template recipe: ${identity}`;
-  const argTemplate = cfg.template;
-  const argTemplateConfig =
-    typeof argTemplate === "object" && !Array.isArray(argTemplate)
-      ? {
-          ...argTemplate,
-          ...(cfg.args !== undefined ? { args: cfg.args } : {}),
-          defaults: {
-            ...(argTemplate.defaults ?? {}),
-            ...(cfg.defaults ?? {}),
-          },
-        }
-      : { args: cfg.args, defaults: cfg.defaults ?? {}, template: argTemplate };
+  const argTemplateConfig = Schema.toolArgumentTemplate(cfg.template, cfg.args, cfg.defaults);
   const explicitArgTypes = Object.fromEntries(
     (cfg.args ?? []).map((arg) => {
       const parsed = Schema.parseToolArgToken(String(arg));
@@ -461,10 +456,16 @@ function projectRegisteredTool(
   const storedArgs = cfg.args?.filter((arg) =>
     callerArgSet.has(Schema.parseToolArgToken(String(arg)).arg),
   );
+  // Classify implicit parameters before activation, not while rendering a receipt
+  // after effects. Keep per-use defaults on their leaves, not in tool.defaults.
+  const inferredRequired = storedArgs === undefined && args.length
+    ? Schema.getRequiredToolArgNames({ ...argTemplateConfig, args })
+    : undefined;
   return {
     name: identity,
     description,
     template: path,
+    ...(inferredRequired ? { inferredOptionalArgs: new Set(args.filter(arg => !inferredRequired.has(arg))) } : {}),
     recipe: cfg,
     args,
     defaults: Object.fromEntries(
@@ -494,15 +495,19 @@ export function summarizeRegisteredToolArgs(tool: RegisteredTool): {
     (arg) => !RecipesReferences.isRuntimeOwnedRecipeInput(arg),
   );
   const inlineDefaults = Schema.getExplicitToolArgDefaults(tool.recipe?.args);
+  const recipe = tool.recipe;
   const required = publicArgs.filter(
     (arg) =>
       !Object.hasOwn(tool.defaults, arg) &&
-      !Object.hasOwn(inlineDefaults, arg),
+      !Object.hasOwn(recipe?.values ?? {}, arg) &&
+      !Object.hasOwn(inlineDefaults, arg) &&
+      !tool.inferredOptionalArgs?.has(arg),
   );
   const requiredSet = new Set(required);
   const optional = publicArgs.filter((arg) => !requiredSet.has(arg));
-  if (tool.recipe?.async === true) {
-    if (tool.recipe.singleton !== true) optional.push("run_id");
+  if (recipe?.native?.operation === "notify") return { required: ["prompt"], optional: publicArgs.filter(arg => arg !== "prompt") };
+  if (recipe?.async === true) {
+    if (recipe.singleton !== true) optional.push("run_id");
     optional.push("transport_context");
   }
   return { optional, required };

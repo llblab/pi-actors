@@ -52,7 +52,7 @@ test("Maintained invocation guidance uses complete current inspect and Control s
     }
     assert.doesNotMatch(source, /body\.scope/);
     // Current operating guidance; design records keep their historical invocations.
-    if (/[\\/]skills[\\/]|README\.md$|docs[\\/](?:inspection|capability-memory|tool-registry|recipe-library|async-runs|actor-inspector)\.md$/.test(path)) {
+    if (/[\\/](?:skills|lib)[\\/]|README\.md$|docs[\\/](?:inspection|capability-memory|tool-registry|recipe-library|async-runs|actor-inspector)\.md$/.test(path)) {
       assert.doesNotMatch(source, /actors_inspect target=/, path);
     }
     assert.doesNotMatch(source, /actors_inspect target=run:[^\s`"']+ view=(?:artifacts|messages|turns|communications)/);

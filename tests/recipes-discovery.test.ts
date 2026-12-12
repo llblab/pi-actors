@@ -28,6 +28,17 @@ test("Recipe discovery exposes tool recipes by location and filename identity", 
     assert.equal(recipe.tool, true);
     assert.equal(recipe.config?.name, "docs-review");
     assert.equal(recipe.config?.description, "Docs review");
+    for (const native of ["register", "spawn", "inspect", "control"]) {
+      await writeRecipe(root, native, { description: "Not a package tool", template: { native } });
+    }
+    const observed = discoverRecipeSources([{ root, defaultTool: true, userRegistry: true }]);
+    for (const native of ["register", "spawn", "inspect", "control"]) {
+      const copy = observed.entries.find(entry => entry.id === native)!;
+      assert.equal(copy.invalid, true);
+      assert.match(copy.diagnostics.join(" "), /Protected core/);
+      assert.equal(toRegisteredTool(copy), undefined);
+    }
+    assert.ok(observed.active.get("docs-review")?.tool);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -4,13 +4,22 @@
  * Owns detection, loading, and recipe-layer expansion for template recipe files
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { basename, dirname, extname, isAbsolute, relative, resolve } from "node:path";
 import * as CommandTemplates from "./command-templates.js";
 import * as Paths from "./paths.js";
 import * as RecipeControl from "./recipe-control.js";
 import * as Schema from "./schema.js";
+import { assertIdleDelay, MIN_IDLE_MS } from "./self-prompt.js";
 export const MAX_RECIPE_FILE_BYTES = 1024 * 1024;
 const MAX_RECIPE_IMPORT_DEPTH = 32;
+/** The selector describes semantics, never registration authority. */
+export const CORE_RECIPE_TOOLS = Object.freeze({
+    register: "actors_tool_register",
+    spawn: "actors_spawn",
+    control: "actors_control_apply",
+    inspect: "actors_inspect",
+});
 const RESERVED_AUTHORED_RECIPE_VALUE_NAMES = new Set([
     "recipe_dir",
     "skill_dir",
@@ -147,7 +156,7 @@ function findOwningSkillDir(recipeFile) {
 function assertRecipeHasNoDeclaredName(raw) {
     if (!Object.hasOwn(raw, "name"))
         return;
-    throw new Error("Recipe.name was removed in pi-actors 0.46. File-backed Recipe identity is derived from its file name. Next: remove the name field, keep the intended filename stem, then actors_inspect target=recipes view=doctor.");
+    throw new Error('Recipe.name was removed in pi-actors 0.46. The filename defines the Recipe identity. Next: remove the name field and keep the intended filename stem. To validate the file without running it, use actors_spawn recipe=actors/recipe-validate values={"target":"<file-path>"}.');
 }
 function assertRuntimeRecipeValuesNotDeclared(raw) {
     const args = Array.isArray(raw.args)
@@ -304,6 +313,8 @@ function validateRecipeExecutionContext(value) {
     if (!isRecord(value))
         return;
     const node = value;
+    if (hasNativeSelector(node))
+        throw new Error("Native effects require a standalone Recipe");
     if (node.cwd !== undefined && typeof node.cwd !== "string")
         throw new Error("Recipe cwd must be a string.");
     if (node.stdin !== undefined && typeof node.stdin !== "string")
@@ -765,6 +776,8 @@ function loadDelegatedRecipe(value, currentRecipeFile, stack, options) {
     return config;
 }
 function applyDelegatedRecipeToNode(delegated, overrides = {}) {
+    if (delegated.native)
+        throw new Error("Native effects cannot be embedded in a command graph");
     const nodeDefaults = isRecord(overrides.defaults)
         ? overrides.defaults
         : undefined;
@@ -888,6 +901,105 @@ function expandImportNodes(value, imports, options = {}) {
     }
     return value;
 }
+function hasNativeSelector(node) {
+    return Object.hasOwn(node, "native") || Object.hasOwn(node, "notify");
+}
+/** Examine only executable positions, never arbitrary argument data. */
+export function assertCommandGraph(value) {
+    if (Array.isArray(value)) {
+        for (const step of value)
+            assertCommandGraph(step);
+    }
+    else if (isRecord(value)) {
+        if (hasNativeSelector(value))
+            throw new Error("Native effects require a standalone Recipe");
+        assertCommandGraph(value.template);
+        assertCommandGraph(value.recover);
+    }
+}
+function resolveNativeRecipe(raw, path) {
+    const selector = raw.template;
+    if (!isRecord(selector) || Object.keys(selector).length !== 1)
+        throw new Error("Expected one static native operation");
+    // Only the original standalone Notify spelling is a compatibility alias.
+    const operation = Object.hasOwn(selector, "native") ? selector.native :
+        Object.hasOwn(selector, "notify") && selector.notify === true ? "notify" : undefined;
+    if (operation === "notify")
+        return notificationRecipe(raw, path);
+    if (typeof operation !== "string" || !Object.hasOwn(CORE_RECIPE_TOOLS, operation))
+        throw new Error("Unknown or dynamic native operation");
+    if (getRecipeIdFromPath(path) !== operation)
+        throw new Error("Protected core Recipe name must match its operation");
+    if (Object.keys(raw).some(key => key !== "description" && key !== "template") ||
+        typeof raw.description !== "string" || !raw.description.trim())
+        throw new Error("Protected core Recipes require only a description and a native selector");
+    return {
+        name: getRecipeIdFromPath(path), recipe_dir: dirname(path), description: raw.description.trim(),
+        native: { operation: operation }, template: {},
+    };
+}
+/** Bootstrap never consults an active Skill, a user registry or an import for a core definition. */
+export function readCoreToolRecipe(operation) {
+    if (!Object.hasOwn(CORE_RECIPE_TOOLS, operation))
+        throw new Error("Unknown core operation");
+    const path = fileURLToPath(new URL(`../skills/actors/recipes/${operation}.json`, import.meta.url));
+    const raw = readRawRecipeConfig(path);
+    const recipe = raw && resolveNativeRecipe(raw, path);
+    if (recipe?.native?.operation !== operation || !recipe.description)
+        throw new Error(`Missing or mismatched protected core Recipe: ${operation}`);
+    return { name: CORE_RECIPE_TOOLS[operation], description: recipe.description };
+}
+function notificationRecipe(raw, path, parent) {
+    const allowed = ["description", "defaults", "disabled", "template"];
+    if (!parent)
+        allowed.push("delay", "args");
+    if (Object.keys(raw).some(key => !allowed.includes(key)) || (parent && typeof raw.template !== "string"))
+        throw new Error("notify requires a standalone native template or direct delegation, not Run or command options");
+    const delay = parent?.native?.operation === "notify" ? parent.native.delay :
+        raw.delay === undefined ? MIN_IDLE_MS : raw.delay;
+    let argument;
+    if (typeof delay === "string") {
+        const names = Schema.getTemplatePlaceholderNames({ delay, template: "" });
+        argument = names[0];
+        if (!argument || delay !== `{${argument}}`)
+            throw new Error("notify delay requires one numeric placeholder");
+        if (isRuntimeOwnedRecipeInput(argument) || ["prompt", "delivery", "after_seconds", "current_model", "current_thinking"].includes(argument) ||
+            argument in Object.prototype || CommandTemplates.isCommandTemplateRepeatPlaceholder(argument)) {
+            throw new Error("Reserved notify delay argument");
+        }
+    }
+    else {
+        assertIdleDelay(delay);
+    }
+    const declarations = raw.args ?? [];
+    if (!Array.isArray(declarations))
+        throw new Error("notify args must be an array");
+    const spec = Schema.parseToolArgDeclarationList(declarations);
+    if (spec.error || (declarations.length && (declarations.length !== 1 || spec.args[0] !== argument ||
+        !argument || spec.argTypes[argument]?.kind !== "number"))) {
+        throw new Error("Only the bound notify delay argument may be declared, with type number");
+    }
+    const defaults = raw.defaults === undefined ? {} : raw.defaults;
+    if (!isRecord(defaults))
+        throw new Error("Invalid notify defaults");
+    if (Object.hasOwn(defaults, "after_seconds"))
+        throw new Error("Replace after_seconds with delay in milliseconds (seconds × 1000)");
+    if (Object.keys(defaults).some(key => key !== "delivery" && key !== argument))
+        throw new Error("Unknown notify default");
+    const args = ["prompt:string", "delivery:enum(followUp,steer)"];
+    if (argument)
+        args.push(`${argument}:number`);
+    const merged = resolveRecipeValueLayers(args, { delivery: "followUp" }, spec.defaults, parent?.defaults, defaults);
+    if (merged.delivery !== "followUp" && merged.delivery !== "steer")
+        throw new Error("Invalid notify delivery");
+    if (argument && Object.hasOwn(merged, argument))
+        assertIdleDelay(Number(merged[argument]));
+    return {
+        name: getRecipeIdFromPath(path), recipe_dir: dirname(path), native: { operation: "notify", delay, argument },
+        description: typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : parent?.description,
+        disabled: raw.disabled === true, args, defaults: merged, template: { args },
+    };
+}
 export function readResolvedRecipeConfig(file, stack = [], options = {}) {
     const path = resolveRecipePath(file, stack.length > 0 ? dirname(stack.at(-1)) : Paths.getRecipeRoot());
     if (stack.includes(path)) {
@@ -907,6 +1019,9 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
     assertRecipeHasNoDeclaredName(raw);
     RecipeControl.assertRecipeHasNoMailbox(raw);
     assertRuntimeRecipeValuesNotDeclared(raw);
+    if (isRecord(raw.template) && hasNativeSelector(raw.template))
+        return resolveNativeRecipe(raw, path);
+    assertCommandGraph(raw);
     assertRecipeArgumentContract(raw);
     if (raw.profile !== undefined)
         CommandTemplates.assertValidCommandTemplateProfile(raw.profile);
@@ -917,6 +1032,8 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
         const config = readResolvedRecipeConfig(importPath, [...stack, path], options);
         if (!config)
             throw new Error(`Recipe import not found: ${alias}`);
+        if (config.native)
+            throw new Error("Native effects cannot be imported into a command graph");
         const bindingDefaults = typeof binding === "string" ? undefined : binding.defaults;
         const bindingValues = typeof binding === "string" ? undefined : binding.values;
         assertRecipeDefaultsDeclared(config.args, bindingDefaults, `Recipe import ${alias} default`);
@@ -944,6 +1061,11 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
         return undefined;
     const expandedImportsTemplate = expandImportNodes(template, imports, options);
     const delegated = getDirectDelegatedRecipe(expandedImportsTemplate, path, stack, options);
+    if (delegated?.native) {
+        if (delegated.native.operation !== "notify")
+            throw new Error("Protected core Recipes cannot be delegated");
+        return notificationRecipe(raw, path, delegated);
+    }
     const expandedTemplate = delegated
         ? applyDelegatedRecipeToNode(delegated, typeof expandedImportsTemplate === "object" &&
             !Array.isArray(expandedImportsTemplate)
@@ -1162,7 +1284,10 @@ export function buildRecipeContextRecords(file, context = EMPTY_ACTIVE_SKILL_REC
     return collectRecipeContextRecords(file, [], [], context, undefined, recipeRoot);
 }
 export function getRecipeTemplate(value) {
-    return readRecipeConfig(value)?.template;
+    const config = readRecipeConfig(value);
+    if (config?.native)
+        throw new Error("Native effects cannot be used as command templates");
+    return config?.template;
 }
 export function isRecipeReference(value) {
     return getRecipePath(value) !== undefined;

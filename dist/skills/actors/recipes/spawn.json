@@ -1,0 +1,6 @@
+{
+  "description": "Start one Run from a command Recipe or inline template. Finite Runs normally report back; do not poll. Singleton services need a readiness check.",
+  "template": {
+    "native": "spawn"
+  }
+}

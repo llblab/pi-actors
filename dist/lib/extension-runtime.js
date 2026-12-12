@@ -15,6 +15,8 @@ import * as RecipesReferences from "./recipes-references.js";
 import * as RunUiRuntime from "./run-ui-runtime.js";
 import * as RunsRetention from "./runs-retention.js";
 import * as Runtime from "./runtime.js";
+import { createSelfPromptDelivery } from "./self-prompt.js";
+import { getProcessDeliveryOwnerId } from "./run-delivery-lineage.js";
 import * as Temp from "./temp.js";
 import { readDirectRunDisplayInventory, readDirectRunInventory } from "./runs-index.js";
 import * as Tools from "./tools.js";
@@ -60,7 +62,10 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
         : Object.freeze({ state: "unavailable", reason: "session_unavailable" });
     let recipeReload;
     let runUiRuntime;
+    const selfPrompt = createSelfPromptDelivery(({ customType, content, display, details }) => pi.sendMessage({ customType, content, display, details }, { deliverAs: "followUp", triggerTurn: true }), ctx => runUiRuntime.flushCompletionBatch(ctx), activity => runUiRuntime.setSelfPromptActivity(activity));
     const closeActiveSessionRuntimes = () => {
+        runtime.revokeUserTools();
+        selfPrompt.reset();
         const ownerId = activeRunOwnerId;
         activeRunContext = undefined;
         activeRunOwnerId = undefined;
@@ -74,9 +79,9 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
     runUiRuntime = RunUiRuntime.createRunUiRuntime({
         getActiveContext: () => activeRunContext,
         onCallbackError: closeActiveSessionRuntimes,
+        onVacantTurn: selfPrompt.onVacantTurn,
         pi,
     });
-    const actorToolDefinitions = new Map();
     const withCurrentThinkingContext = (definition) => {
         if (typeof definition.execute !== "function")
             return definition;
@@ -93,6 +98,17 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
                         ...ctx,
                         recipeResolutionContext: getRecipeResolutionContext(original),
                         getThinkingLevel: () => pi.getThinkingLevel(),
+                        requestSelfPrompt: (request) => {
+                            if (!direct || !runUiRuntime.isCurrentSessionContext(original))
+                                throw new Error("Self-prompt session unavailable");
+                            if (getProcessDeliveryOwnerId())
+                                throw new Error("Self-prompts require the coordinator");
+                            if (original.isIdle() || original.signal?.aborted)
+                                throw new Error("Self-prompts require active work");
+                            if (original.hasPendingMessages())
+                                throw new Error("Pending input takes precedence over self-prompts");
+                            return selfPrompt.accept(request, direct.sessionIsCurrent);
+                        },
                         // Route choice is made by the kernel, never by copied context data or a tool argument.
                         launchRun: (params, cwd, options) => {
                             if (!direct)
@@ -130,16 +146,15 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             },
         };
     };
+    // Bind both lifetimes to the same host context. The registry tracks ownership;
+    // the extension must not keep another copy of a removed user tool.
+    const registerTools = (definitions) => Pi.registerToolDefinitions(pi, definitions.map(withCurrentThinkingContext));
     const runtime = Runtime.createAutoToolsRuntime({
         configPath: Paths.EXTENSION_RUNTIME_PATHS.configPath,
         exec: CommandTemplates.execCommandTemplate,
         getActiveTools: () => pi.getActiveTools(),
         getAllTools: () => pi.getAllTools(),
-        registerTool: (definition) => {
-            const wrapped = withCurrentThinkingContext(definition);
-            actorToolDefinitions.set(wrapped.name, wrapped);
-            pi.registerTool(wrapped);
-        },
+        registerTool: definition => registerTools([definition]),
         reservedToolNames: Tools.RESERVED_TOOL_NAMES,
         setActiveTools: (toolNames) => pi.setActiveTools(toolNames),
     });
@@ -196,12 +211,27 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             return Object.freeze({ isCurrent,
                 observeList: () => observeDirectActorInspectorList(binding.root, binding.ownerId, isCurrent, killDirectRun) });
         },
-        onAgentSettled(ctx) {
+        onInput(ctx) {
+            if (runUiRuntime.isCurrentSessionContext(ctx))
+                selfPrompt.cancel();
+        },
+        onAgentStart(ctx) {
+            if (runUiRuntime.isCurrentSessionContext(ctx))
+                selfPrompt.onBusy();
+        },
+        onSelfPromptStart(details, ctx) {
+            if (runUiRuntime.isCurrentSessionContext(ctx))
+                selfPrompt.onSelfPromptStart(details);
+        },
+        onAgentSettled(ctx, aborted) {
             if (!runUiRuntime.isCurrentSessionContext(ctx))
                 return;
-            runUiRuntime.flushCompletionBatch(ctx);
+            const blocked = runUiRuntime.flushCompletionBatch(ctx);
+            selfPrompt.onSettled(ctx, blocked || aborted !== false);
         },
         onTurnEnd(event, ctx) {
+            if (runUiRuntime.isCurrentSessionContext(ctx))
+                selfPrompt.observeTurn(event, ctx);
             return runUiRuntime.onTurnEnd(event, ctx);
         },
         onContext(messages, ctx) {
@@ -238,6 +268,8 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             }
         },
         async onSessionStart(ctx, event) {
+            runtime.revokeUserTools();
+            selfPrompt.reset();
             const ticket = {};
             sessionStartTicket = ticket;
             parentSession = undefined;
@@ -297,7 +329,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
                 setActiveTools: (toolNames) => pi.setActiveTools(toolNames),
             });
             const legacy = Tools.createLegacyActorToolDefinitions(definitions);
-            Pi.registerToolDefinitions(pi, [...definitions, ...legacy].map(withCurrentThinkingContext));
+            registerTools([...definitions, ...legacy]);
         },
     };
 }

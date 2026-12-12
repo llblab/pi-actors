@@ -6,8 +6,10 @@
 import * as AsyncRuns from "./async-runs.ts";
 import * as Observability from "./observability.ts";
 import * as Pi from "./pi.ts";
+import type { SelfPromptActivity } from "./self-prompt.ts";
 export interface RunUiRuntime {
     close(): void;
+    setSelfPromptActivity(activity?: SelfPromptActivity): void;
     isCurrentSessionContext(ctx: Pi.ExtensionContext): boolean;
     flushCompletionBatch(ctx: Pi.ExtensionContext): boolean;
     primeDirectAttention(ctx: Pi.ExtensionContext): void;
@@ -30,6 +32,7 @@ export interface RunUiRuntimeDeps {
     getActiveContext(): Pi.ExtensionContext | undefined;
     notificationDelayMs?: number;
     onCallbackError?: (error: unknown) => void;
+    onVacantTurn?: (event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext) => Pi.TurnEndEventResult | undefined;
     pi: Pi.ExtensionAPI;
 }
 /** Transcript-only view of the exact delivered content; never re-read a Run or infer body labels. */

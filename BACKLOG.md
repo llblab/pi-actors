@@ -6,13 +6,14 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
-- **Release first:** section 1 is the active plan. F1.7 and U1 supply its loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
+- **Release verification is paused:** Section 1 owns the remaining candidate checks. F1.7 and U1 require authorized loaded-host evidence; F1.8 tracks completion-scalar compatibility separately.
+- **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
 
-## 1. Release 2.0.0 — current work
+## 1. Release verification — on hold
 
-Outcome: an almost sterile, connected and verified repository, then the major release. Operator decisions of 2026-11-27 govern these tasks. **Each entity has one place:** no duplicates, no lookalike owners, no overcomplication, so neither an agent nor a reader of the code meets contradictions. Intermediate (non-release) commits on `dev` after each verified step are permitted; push, the release commit, tag, publication and live reload each need explicit permission. Take the tasks in order.
+Preserve the following verification gates for the next authorized release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
 
 - [ ] **K.8 — Release verification.**
   - [ ] Verify the Windows fixture corrections from PR #151 in all three native Windows jobs on the updated head: intentional session-directory moves (owners-a and installed replay), exact recorded artifact spelling and decoded steer references (owners-b). Keep all witnesses enabled.
@@ -42,6 +43,7 @@ Exit: Real loaded rendering is checked separately from source/headless/native pr
 - [ ] **U1.4 — Retest Inspector chronology.** Check newest-higher numbering across 100→101/102, filter gaps without renumbering, scrolling/detail provenance and visible `#?` for unavailable history. Do not promise permanent lifetime ordinals or reconstruct missing offsets. Verify: [chronology contract](docs/actor-inspector.md#chronological-numbering-requested-replacement) on loaded terminal/phone.
 - [ ] **U1.5 — Retest loaded Inspector YAML documents.** After separately authorized reload, verify real block YAML in Recipe, Control, non-agent Trace detail (including process.stderr) and captured Kill fields, with actual sequence shapes, preserved log scalars and independent exact agent Markdown. Check narrow/wide wrapping, stripes, scrolling and unchanged actions on terminal/phone. Source, compiled and independent-review evidence is not already-loaded-host acceptance.
 - [ ] **U1.6 — Retest loaded read-only Control utility.** After separately authorized reload, verify recorded readiness/actions/queue diagnostics, status-first request rows and Enter→redacted YAML on terminal/phone. Check empty/partial history, the20-parsed-record suffix, narrow/low viewports, refresh selection and generation replacement without new Trace reads or actions. Preserve actual status/timestamps and existing Kill guards. Source/compiled/review acceptance is not already-loaded-host proof; no command submission, automatic replay or new protocol.
+- [ ] **U1.7 — Check the combined terminal indicator on a loaded host.** After separately authorized reload, verify the [Notify prefix and Run markers](docs/async-runs.md#status-and-terminal-reconciliation) together and separately, including warning/dim colors, narrow footer, cancellation, blink cadence and clearing. SDK tests with a simulated footer do not prove live rendering.
 
 ### Future Inspector actions — not release work
 
@@ -182,6 +184,29 @@ Outcome: Refine the [recorded design intake](docs/composition-transport.md) sepa
 
 - [ ] **T2.1 — Update actual owning Skills.** Teach optional preflight/conditional chains, bounded awaited fan-out, real-completion fan-in and selective result reading with omission counts. actors owns shared lifecycle mechanics; swarm owns independence/scopes/dissent/integration. Include benefit/overhead/contracts/failure/cancellation and ordinary-tool fallback; docs alone do not complete delivery.
 - [ ] **T2.2 — Validate real host interoperability.** Exercise actual spawn/active registered-tool calls through CodeMode with awaited receipt, independent outcome delivery, context/generation, cancellation before/after materialization and partial effects. Preserve failure/source/omission semantics; no polling, new wait service, abandoned Promise, raised Pi floor or implicit JS Recipe backend. Verify: source/packed host-capability journeys.
+
+## 7. Context inversion via `notify`
+
+Scope: `actors/notify` provides visible session-local delivery, independent of domain scheduling. The remaining work addresses host evidence, interoperability and a separate investigation of ephemeral execution.
+
+### N1 — Delivery contract and acceptance
+
+- [ ] **N1.2a — Future transport integration: verify priority before replacing a scheduler.** The current `pi-telegram` public contract keeps queue admission and dispatch gates private. A Pi input hook sees dispatched messages, not work still waiting inside the bridge. Establish an owner-supported coordination boundary before claiming priority over such work. Exercise queued and interrupted turns including slow reply finalization, with no duplicate, stale or misrouted wake or reply. Live Telegram checks and reload require separate authorization.
+- [ ] **N1.3 — Investigate ephemeral execution separately (research only).** Determine whether workloads beyond in-memory notification need asynchronous execution without per-Run files. Compare existing inline tools and durable Runs for cancellation, bounded output, inspection, recovery and explicit artifacts. Report trade-offs and a concrete use case or recommend no change. Do not select a flag, change defaults or make this a prerequisite for `notify`.
+
+### N2 — Optional provider interoperability
+
+- [ ] **N2.1 — Verify unforced tool discovery.** Compare the default `actors_notify`, a renamed specialization, an inactive tool and competing capabilities using ordinary prompts, not forced invocation. Check correct timing, cancellation, receipt interpretation and no routine provider onboarding. Keep delivery independent of the consuming Skill and avoid duplicate registrations.
+- [ ] **N2.2 — Verify behavior and distribution beyond [SDK discovery](docs/releasing.md#first-request-and-reload).** Replay a scoped task with no provider (useful checkpoint, no scheduling claim), with a provider (one justified successor) and with intervening user input (no stale wake). In an authorized Pi Kit candidate verify one owner per Skill, no legacy scheduler and no duplicate tools.
+
+## 8. Self-hosting and portable agent applications
+
+Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship useful applications without requiring the kernel for standalone work. Let pi-actors construct its own tool surface through Recipes. Keep host policy and execution semantics native. Existing [registration](docs/tool-registry.md) and [input contracts](docs/template-recipes.md) remain authoritative until each change is verified.
+
+### H3 — Earn composition through applications
+
+- [ ] **H3.3 — Control specialization gate.** Only after a concrete service need, review a fixed action against target substitution, generation replacement, host exclusion and partial effects. No action alias, new graph effect or authority expansion without explicit adoption and negative SDK evidence.
+- [ ] **H3.4 — Installation policy.** Compare the existing starter list with ordinary distribution-owned wrapper files only if an independent consumer needs them. Preserve user ownership, filtered Skills and one registry. Reject a second discovery/fallback mechanism.
 
 ## Evidence and scope notes
 

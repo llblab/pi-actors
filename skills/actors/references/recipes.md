@@ -4,10 +4,13 @@ A Recipe is a reusable executable definition. Address a maintained component as 
 
 ## Write and prove a Recipe
 
+These steps apply to command Recipes. A `template.native` selector is a standalone operation, not a command, import or Run. Use `actors_tool_register`, `actors_spawn`, `actors_inspect` and `actors_control_apply` directly; their package Recipes are protected. [Notify](../SKILL.md#install-notify) is the user-specializable exception: delegate with `from=actors/notify`.
+
 1. Name the reusable outcome and its caller inputs. Put the definition in an explicit project file while testing; move it into the owning Skill's `recipes/` only if the Skill should ship it. A JSON Recipe holds the definition directly. A Markdown Recipe can put fields in YAML frontmatter and the command in a `template` fence.
 2. Give it a short `description`, typed `args` such as `text:string` and `report:path`, and `defaults` only for declared inputs. Use placeholders for values, not shell interpolation: commands run without a shell. Start with one command; use an ordered array for a pipeline and named imports for maintained steps. Use `{skill_dir}` for a helper shipped by the owning Skill, not an installed absolute path.
 3. Choose the execution boundary. `actors_spawn` runs either kind as a Run. Set `async: true` when a future registered tool needs to return a Run receipt rather than wait inline. Declare `artifacts` only for files the workload is meant to write; a declaration alone does not create one. Give outputs their own path, not a runtime record such as `steps.json`, `endpoint.json`, `controls.jsonl` or `launch-request-<digest>.json` at the Run root.
-4. Spawn the explicit file with small inputs and a disposable output path. Read the completion, then verify the artifact or refusal you expected. A validation pass alone does not execute the workload. Register or publish only if requested.
+4. To check a definition without executing its workload, use `actors_spawn recipe=actors/recipe-validate values={"target":"./example.json"}`. Check the report for the intended file.
+5. Spawn the explicit file with small inputs and a disposable output path. Read the completion, then verify the artifact or refusal you expected. A validation pass alone does not execute the workload. Register or publish only if requested.
 
 ## Actor profile metadata
 
@@ -41,7 +44,7 @@ music-player/playback
 For agent-facing persistent specialization, use:
 
 ```text
-actors_tool_register from=music-player/playback defaults={"source":"~/Music/1MIX"}
+actors_tool_register from=music-player/playback name=music_player defaults={"source":"~/Music/1MIX"}
 ```
 
 The delegated root inherits async behavior, args and types, defaults, artifacts, Control, and runtime-owned origins. Do not copy those fields into the wrapper.

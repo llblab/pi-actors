@@ -2,7 +2,9 @@
 
 ![pi-actors banner](https://raw.githubusercontent.com/llblab/pi-actors/main/banner.jpg)
 
-A **declarative language for composing subagents** and a local Run kernel for [Pi](https://github.com/earendil-works/pi).
+Build reusable agent tools from Skills, standalone programs and composable Recipes. Use the local Run kernel for [Pi](https://github.com/earendil-works/pi) when a task needs supervision.
+
+[Vision: Skills as applications and a self-hosting tool surface](docs/VISION.md) · [Current Recipe contract](docs/template-recipes.md) · [Tool registry](docs/tool-registry.md)
 
 Write a command once, bind it to a profile, then use that profile for a single task or as one voter in a review. Change the harness without rewriting the reviewers. [How composition works](docs/subagent-composition.md).
 
@@ -21,13 +23,15 @@ This topology does not require every task to become a subagent. Short work with 
 
 Design notes for [portable Recipe composition bundles and CodeMode interoperability](docs/composition-transport.md) are recorded separately. JSONL bundle loading is not implemented or included in the current UX/AX release; host CodeMode, when available, calls existing tools rather than replacing the Run kernel.
 
+For a visible, one-shot message back to the same coordinator, use [`actors_notify`](docs/template-recipes.md#native-self-prompt). Like `subagent`, it is a [default Recipe tool](docs/tool-registry.md#bundled-skill-bootstrap). It does not launch a Run, create per-request files or schedule anything on installation. Acceptance is not delivery confirmation.
+
 ## Where Recipes Live
 
 A Recipe is part of a Skill, a file in `~/.pi/agent/recipes/` (then it is an agent tool), a file in its `drafts/` folder (a draft), or written on the fly and passed to `actors_spawn` as `template`. There is no separate saved-but-hidden library. See [capability memory](docs/capability-memory.md).
 
 ## Install
 
-Requires Node.js 22.19.0 or newer and Pi 1.0.0 or newer.
+Requires Node.js 22.19.0 or newer and Pi 1.0.0 or newer. Notify `followUp` needs Pi 1.1.0 or newer for cancellation evidence. On Pi 1.0.x only `steer` can deliver a self-prompt.
 
 From npm:
 
@@ -49,7 +53,7 @@ Before moving from the old `runs/` layout, finish or stop its Runs and settle pe
 
 ## Public Tools
 
-Only `actors_tool_register`, `actors_spawn`, `actors_control_apply`, and `actors_inspect` are advertised for new calls. Explicit legacy `register_tool`, `spawn`, `message`, and `inspect` dispatch remains compatible with saved calls through the same schemas and executors. Saved Recipe identities and completion text are not migrated. Control applies Run/runtime actions, not chat. See [Tool Registry](docs/tool-registry.md#public-names-and-compatible-dispatch) for compatibility visibility, namespace and collision rules; this change does not reload an already running host.
+Four [protected package Recipes](docs/tool-registry.md#protected-core-recipes) define `actors_tool_register`, `actors_spawn`, `actors_control_apply`, and `actors_inspect`. User Recipe tools are exposed separately. Explicit legacy `register_tool`, `spawn`, `message`, and `inspect` dispatch remains compatible with saved calls through the same schemas and executors. Saved Recipe identities and completion text are not migrated. Control applies Run/runtime actions, not chat. See [Tool Registry](docs/tool-registry.md#public-names-and-compatible-dispatch) for compatibility visibility, namespace and collision rules; this change does not reload an already running host.
 
 ### `actors_spawn`
 
@@ -92,6 +96,8 @@ With `run`, one summary: status, recipe, start and finish, exit code, the last e
 
 ### `actors_tool_register`
 
+Check available tools first. `actors_tool_register {}` lists registered names without modifying them. Check `registered_tools_coverage` for omissions; the list does not prove a tool is callable.
+
 Persist a maintained Recipe with `actors_tool_register name=<tool> from=<skill>/<recipe> defaults={...}`, or register a trusted command through the separate `template` mode. Definitions live under `~/.pi/agent/recipes`. Treat an exposed tool as callable in the current session only when the result reports `callable_now: true`; persistence, Recipe spawning, and registered-tool invocation are distinct states. `update=true` with `disabled=true` or `disabled=false` toggles a persisted definition without deleting it. A Recipe with an authored `description` shows that description as the tool's context snippet instead of the generic fallback.
 
 ## Recipe
@@ -107,7 +113,7 @@ Recipes can declare:
 - artifact paths;
 - `control: ["action"]` only for inputs a service actually consumes.
 
-With the `swarm` Skill active, extension initialization seeds `~/.pi/agent/recipes/subagent.json` from the bundled `swarm/subagent` Recipe when that file does not exist, so `subagent` is a callable tool in every session. Its `description` and `profile:enum(...)` name the enrolled Pi and external-harness profiles; enrolling or updating one belongs to the `swarm` Skill. The seed never overwrites an existing, customized, or disabled file, and deleting it re-seeds the starter, so `disabled: true` is the durable off switch.
+With their owning Skills active, `swarm/subagent` and `actors/notify` supply default tools through ordinary user Recipes. Host restrictions and existing files still apply. Use `disabled: true` for a lasting opt-out; deletion allows a missing starter to return. See [bootstrap and tool boundaries](docs/tool-registry.md#bundled-skill-bootstrap). Enroll or update subagent profiles through the `swarm` Skill.
 
 Example controlled Recipe:
 

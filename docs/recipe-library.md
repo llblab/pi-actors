@@ -2,9 +2,13 @@
 
 Active Skills provide maintained execution graphs and service definitions. Skill Recipe identity is `<active Skill name>/<Recipe filename stem>`. Recipe files have no top-level `name`; `SKILL.md` `name` remains Pi host metadata matching the Skill directory, and pi-actors introduces no additional Skill identity field. Skill components are outside user Recipe discovery and never become tools merely because a Skill is active.
 
+The four [protected native Recipes](tool-registry.md#protected-core-recipes) are package inputs to bootstrap. They are listed for QA and provenance, not as reusable command components.
+
 ## Recommended Entry Points
 
 ### Repository and delivery
+
+`actors/notify` supplies the default `actors_notify` tool, a [registered-only self-prompt](template-recipes.md#native-self-prompt), not a command graph or a spawn target.
 
 - `project-work/repo-health` — repository status, recent history, docs surface, trusted validation, and bounded report content.
 - `project-work/docs-maintenance` — documentation consistency evidence and a maintenance plan; it does not edit documentation.

@@ -1,0 +1,6 @@
+{
+  "description": "List registered names with {} or register a persistent custom tool with name and one source: from, template or draft. The list is not proof of callability. Registration reports activation separately.",
+  "template": {
+    "native": "register"
+  }
+}

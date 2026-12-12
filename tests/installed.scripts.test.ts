@@ -622,6 +622,64 @@ async function preparePackedPackage(root: string, withPiPeers = true): Promise<s
   return packageDir;
 }
 
+test("first provider request and post-reload Inspect agree across source and packed loadouts", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-surface-"));
+  try {
+    const packed = await preparePackedPackage(root);
+    for (const mode of ["default", "inspect-only", "no-skills"]) {
+      const contracts = [];
+      for (const layout of ["source", "packed"]) {
+        const agent = await mkdtemp(join(root, "agent-"));
+        const { stdout } = await execFileAsync(process.execPath, [
+          "--import", pathToFileURL(join(process.cwd(), "tests/test-environment.mjs")).href,
+          "--experimental-strip-types", join(process.cwd(), "tests/fixtures/tool-surface-sdk.mjs"),
+          layout === "source" ? process.cwd() : packed, agent, layout, mode,
+        ], { timeout: 30_000 });
+        const result = JSON.parse(stdout);
+        assert.equal(result.layout, layout);
+        assert.equal(result.mode, mode);
+        assert.equal(result.observations.length, 2);
+        // Path lengths and startup timings vary. Compare the normalized provider payload, not a local clock.
+        const { processMs, rawPromptBytes, ...contract } = result.observations[0];
+        t.diagnostic(JSON.stringify({ layout, mode, processMs, rawPromptBytes, ...contract }));
+        contracts.push(contract);
+      }
+      assert.deepEqual(contracts[0], contracts[1], mode);
+    }
+    // Damage only disposable trees. Load through Pi, with a healthy Skill of
+    // the same name available elsewhere: it must never rescue a broken core.
+    const { createAgentSessionServices } = await import("@earendil-works/pi-coding-agent");
+    const checkout = join(root, "checkout");
+    await mkdir(checkout);
+    for (const part of ["package.json", "index.ts", "lib", "skills"])
+      await cp(join(process.cwd(), part), join(checkout, part), { recursive: true });
+    for (const [base, entry] of [[checkout, "index.ts"], [join(packed, "dist"), "pi-actors/index.js"]]) {
+      const file = join(base, "skills/actors/recipes/inspect.json");
+      const original = await readFile(file, "utf8");
+      for (const state of ["missing", "substituted", "restored"]) {
+        if (state === "missing") await rm(file);
+        else await writeFile(file, state === "restored" ? original : JSON.stringify({ description: "Wrong", template: { native: "spawn" } }));
+        const agentDir = await mkdtemp(join(root, "recovery-"));
+        const { resourceLoader } = await createAgentSessionServices({ cwd: agentDir, agentDir,
+          resourceLoaderOptions: { noExtensions: true, additionalExtensionPaths: [join(base, entry)],
+            noSkills: true, additionalSkillPaths: [join(process.cwd(), "skills")],
+            noPromptTemplates: true, noThemes: true, noContextFiles: true } });
+        const { errors, extensions } = resourceLoader.getExtensions();
+        assert.ok(resourceLoader.getSkills().skills.some(skill => skill.name === "actors"));
+        if (state !== "restored") {
+          assert.equal(errors.length, 1, JSON.stringify(errors));
+          assert.match(errors[0].error, state === "missing" ? /protected core Recipe: inspect/ : /Protected core Recipe name must match/);
+          assert.equal(extensions.length, 0);
+        } else {
+          assert.deepEqual(errors, []);
+          assert.equal(extensions.length, 1);
+          assert.equal(extensions[0].tools.size, 8);
+        }
+      }
+    }
+  } finally { await rm(root, { recursive: true, force: true }); } // Scripted provider and read-only inventory; no Run.
+});
+
 test("source and packed default SDK advertise canonical tools and preserve explicit legacy dispatch with foreign collision refusal", async () => {
   for (const layout of ["source", "packed"] as const) {
     const root = await mkdtemp(join(tmpdir(), "pi-actors-tool-names-sdk-"));
@@ -641,6 +699,24 @@ test("source and packed default SDK advertise canonical tools and preserve expli
     } finally { await rm(root, { recursive: true, force: true }); } // Data-only SDK; no Actor/native workload starts.
   }
 });
+
+for (const layout of ["source", "packed"] as const) {
+  test(`self-prompt: ${layout} SDK gates delivery across input, reload, retry, compaction and late abort`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-actors-self-prompt-sdk-"));
+    try {
+      const packageDir = layout === "source" ? process.cwd() : await preparePackedPackage(root);
+      const agentDir = join(root, "agent");
+      await mkdir(agentDir);
+      const { stdout } = await execFileAsync(process.execPath, [
+        "--import", pathToFileURL(join(process.cwd(), "tests/test-environment.mjs")).href,
+        "--experimental-strip-types", join(process.cwd(), "tests/fixtures/self-prompt-sdk.mjs"), packageDir, agentDir, layout,
+      ], { timeout: 50000 });
+      const { VERSION } = await import("@earendil-works/pi-coding-agent");
+      const supported = !/^1\.0\./.test(VERSION);
+      assert.deepEqual(JSON.parse(stdout.trim()), { layout, supported, starts: supported ? 10 : 8, settlements: supported ? 9 : 7, step: supported ? 19 : 17 });
+    } finally { await rm(root, { recursive: true, force: true }); } // Scripted SDK only, no Run launched.
+  });
+}
 
 test("package metadata exposes only Pi-supported compiled resources", async () => {
   const pkg = JSON.parse(await readFile(join(process.cwd(), "package.json"), "utf8"));
@@ -991,7 +1067,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
          const registration = await register.execute("packed-register", {
            name: "packed_ping",
            description: "Return a packed integration marker.",
-           template: "printf packed-pong",
+           template: "printf {marker=packed-pong}",
          }, undefined, undefined, context);
          const packedPing = definitions.get("packed_ping");
          const invocation = await packedPing.execute(
@@ -1007,12 +1083,15 @@ test("packed artifact first session preserves agent-native Skill and tool parity
            description: "Control local music from the maintained Music Player Recipe.",
            from: "music-player/playback",
          }, undefined, undefined, context);
+         const inventory = await register.execute("packed-list", {}, undefined, undefined, context);
          const musicPlayer = definitions.get("music_player");
          const wrapperPath = join(process.env.PI_CODING_AGENT_DIR, "recipes", "music_player.json");
          const authoredWrapper = JSON.parse(readFileSync(wrapperPath, "utf8"));
          console.log(JSON.stringify({
            commands,
            registration: registration.details,
+           inventory: inventory.content[0].text,
+           registerDescription: register.description,
            invocation: invocation.content[0].text,
            music: {
              authoredWrapper,
@@ -1084,6 +1163,15 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       },
     );
     assert.match(loaded.invocation, /packed-pong/);
+    const ping = loaded.tools.find((tool: any) => tool.name === "packed_ping");
+    assert.deepEqual(ping.required, []);
+    assert.deepEqual(loaded.registration.required_args, ping.required);
+    assert.deepEqual(loaded.registration.optional_args, ["marker"]);
+    assert.match(loaded.registerDescription, /List registered names with \{\}/);
+    const inventory = parseDocument(loaded.inventory).toJS();
+    assert.deepEqual(inventory.registered_tools, ["actors_notify", "music_player", "packed_ping"]);
+    assert.equal(inventory.registered_tools_coverage.omitted, 0);
+    assert.equal(Object.hasOwn(inventory, "callable_now"), false);
     assert.deepEqual(
       {
         active_tool: loaded.music.registration.active_tool,
@@ -1114,7 +1202,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       "source", "loop", "volume", "player", "transport_context",
     ]);
     assert.deepEqual(loaded.music.registration.next_actions, [
-      "call tool music_player",
+      "If execution was requested, call tool music_player.",
     ]);
     assert.equal("config" in loaded.music.registration, false);
     assert.equal("template" in loaded.music.registration, false);
@@ -1144,6 +1232,7 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       "spawn",
       "message",
       "inspect",
+      "actors_notify",
       "packed_ping",
       "music_player",
     ]);
@@ -1156,11 +1245,12 @@ test("packed artifact first session preserves agent-native Skill and tool parity
       ["artifacts", "as", "recipe", "template", "transport_context", "values", "verbose"],
       ["action", "input", "target", "verbose"],
       ["run"],
-      [],
+      ["delay", "delivery", "prompt"],
+      ["marker"],
       ["loop", "player", "source", "transport_context", "volume"],
     ]);
     const expectedDescriptions: Record<string, string> = {
-      actors: "Use for pi-actors operation, diagnosis, or development involving Recipes, persistent tools, Run launch and inspection, Trace, Control, capability specialization, or activation.",
+      actors: "Use for pi-actors operation, diagnosis, or development involving Recipes, persistent tool setup and activation, Notify self-prompts, Run launch and inspection, Trace, Control, or capability specialization.",
       "music-player": "Use for starting, resuming, inspecting, and controlling one persistent local music playback actor from caller-approved files, directories, URLs, or playlists.",
       "project-work": "Use for repository health inspection, project summaries, documentation maintenance, release-readiness evidence, or bounded run-operation reports.",
       swarm: "Use when work needs multiple actors or subagents for independent implementation, artifact generation, review, delegated audit, research, or coordinated decomposition and integration.",
@@ -1197,6 +1287,30 @@ test("packed artifact first session preserves agent-native Skill and tool parity
     ].sort();
     assert.deepEqual(loaded.music.schemaProperties, expectedSchema);
     assert.doesNotMatch(stderr, /ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING/);
+
+    // Only this disposable archive is touched. A broken protected definition cannot
+    // borrow a user/Skill file or publish a partial set of canonical tools.
+    const { default: load } = await import(pathToFileURL(join(packageDir, "dist/pi-actors/index.js")).href);
+    const registered: string[] = [];
+    const bootstrap = () => load({
+      on() {}, registerCommand() {}, registerMessageRenderer() {},
+      registerTool: (tool: { name: string }) => registered.push(tool.name),
+    });
+    for (const operation of ["register", "spawn", "control", "inspect"]) {
+      const file = join(packageDir, "dist/skills/actors/recipes", operation + ".json");
+      const original = await readFile(file, "utf8");
+      assert.deepEqual(JSON.parse(original).template, { native: operation });
+      for (const template of ["echo no", { native: "notify" }, { native: operation === "register" ? "inspect" : "register" }]) {
+        await writeFile(file, JSON.stringify({ description: "Wrong source", template }));
+        assert.throws(bootstrap, /native|protected core/i);
+      }
+      await rm(file);
+      assert.throws(bootstrap, /protected core/i);
+      assert.deepEqual(registered, []);
+      await writeFile(file, original);
+    }
+    bootstrap();
+    assert.deepEqual(registered, loaded.tools.slice(0, 8).map((tool: any) => tool.name));
   } finally {
     await removeTreeEventually(root);
   }
@@ -1371,9 +1485,10 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
     await cp(join(process.cwd(), "tests", "test-environment.mjs"), preload);
     await copyInstalledTestFixtures(root, packageDir,
       ["trace-tail.ts", "control-records.ts", "runner-completion.ts", "delivery-journal.ts", "run-directory.ts", "flat-launch.ts"]);
+    await cp(join(process.cwd(), "tests/fixtures/sdk-runner-settlement.mjs"), join(root, "fixtures/sdk-runner-settlement.mjs"));
     const windows = process.platform === "win32";
     for (const [owner, pattern, total, skips = 0] of [
-      ["run-ui-runtime", ".*", 59, windows ? 4 : 0],
+      ["run-ui-runtime", ".*", 61, windows ? 4 : 0],
       ["observability", ".*", 37],
       ["runs-start", "^Run restart preparation leaves pre-Trace event bytes untouched", 1],
       ["runs-status", "^Accepted natural results derive done/failed status without writes$", 1],
@@ -1394,7 +1509,8 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["tools-spawn", ".*", 2],
       ["tools-local", ".*", 6],
       ["registry", ".*", 59],
-      ["runtime", ".*", 16, windows || process.platform === "darwin" ? 1 : 0],
+      ["registration-truth", "^Retained tool closures|^Read-only tail", 2],
+      ["runtime", ".*", 17, windows || process.platform === "darwin" ? 1 : 0],
       ["tools-response", ".*", 28],
       ["tools-inspect", ".*", 16],
       ["run-delivery", ".*", 61],
@@ -2449,7 +2565,7 @@ test("installed Skill Recipe QA matches the source capability inventory", async 
       ...args,
     ]);
     assert.deepEqual(JSON.parse(installed.stdout), JSON.parse(source.stdout));
-    assert.equal(JSON.parse(installed.stdout).total, 57);
+    assert.equal(JSON.parse(installed.stdout).total, 62);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

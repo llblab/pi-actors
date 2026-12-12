@@ -163,9 +163,9 @@ test("Session shutdown delegates captured-parent teardown through the run UI run
 
 test("Entrypoint waits for settled Pi lifecycle before completion flush", () => {
   assert.match(indexSource, /pi\.on\("agent_settled"/);
-  assert.match(indexSource, /runtime\.onAgentSettled\(ctx\)/);
+  assert.match(indexSource, /runtime\.onAgentSettled\(ctx, .*aborted/);
   assert.doesNotMatch(indexSource, /pi\.on\("agent_end"/);
-  assert.match(extensionRuntimeSource, /onAgentSettled\(ctx\)/);
+  assert.match(extensionRuntimeSource, /onAgentSettled\(ctx, aborted\)/);
   assert.match(extensionRuntimeSource, /runUiRuntime\.flushCompletionBatch\(ctx\)/);
 });
 

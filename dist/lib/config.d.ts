@@ -14,6 +14,8 @@ export interface RegisteredTool {
     argTypes?: Record<string, Schema.ToolArgType>;
     recipe?: RecipesReferences.TemplateRecipeConfig;
     template?: CommandTemplateValue;
+    /** Admission-only: names with a fallback in every use, never a global value override. */
+    inferredOptionalArgs?: ReadonlySet<string>;
     storedArgs?: string[];
     storedDefaults?: Record<string, string>;
     sourcePath?: string;

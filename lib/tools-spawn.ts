@@ -12,7 +12,7 @@ import { withFileMutationLock, writeTextAtomic } from "./file-state.ts";
 import * as Limits from "./limits.ts";
 import * as ModelContext from "./model-context.ts";
 import * as Paths from "./paths.ts";
-import { MAX_RECIPE_FILE_BYTES } from "./recipes-references.ts";
+import { MAX_RECIPE_FILE_BYTES, readCoreToolRecipe } from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import { observeOptionalStateJson } from "./state-readers.ts";
 import * as ToolsResponse from "./tools-response.ts";
@@ -145,23 +145,21 @@ export function createSpawnToolDefinition<
   TContext extends SpawnToolContext,
 >(): any {
   return {
-    name: "actors_spawn",
+    ...readCoreToolRecipe("spawn"),
     label: "Spawn",
-    description:
-      "Create one controllable Run from a Recipe file or inline command template.",
     parameters: Schema.objectSchema(
       {
         artifacts: Schema.looseObjectSchema(
           "Optional named artifact paths for the spawned Run.",
         ),
         as: Schema.stringSchema(
-          "Optional Run identity in exact run:<id> form.",
+          "Optional exact run:<id>. Omit for automatic naming; ordinary names are single-use per session.",
         ),
         recipe: Schema.stringSchema(
           "Recipe as <skill>/<recipe> or an explicit .json/.md path. Give this or template.",
         ),
         template: Schema.unionSchema([
-          Schema.stringSchema("Inline command template string"),
+          Schema.stringSchema("Executable and arguments, without a shell"),
           Schema.arraySchema(
             "Inline command-template sequence or parallel tree",
           ),

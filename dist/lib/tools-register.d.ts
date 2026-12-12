@@ -8,8 +8,8 @@ import * as Schema from "./schema.ts";
 export type RegisterToolRuntimeDeps<TContext> = Registry.RegisterToolRuntimeDeps<TContext>;
 export declare function createRegisterToolDefinition<TContext>(deps: RegisterToolRuntimeDeps<TContext>): {
     name: string;
-    label: string;
     description: string;
+    label: string;
     promptSnippet: string;
     promptGuidelines: string[];
     parameters: Schema.JsonSchema;

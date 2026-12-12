@@ -92,20 +92,7 @@ export function normalizeStoredTool(key, value, reservedToolNames) {
     const storedDefaults = declarations.provided && Object.keys(declarations.defaults).length > 0
         ? declarations.defaults
         : undefined;
-    const argTemplateConfig = typeof argTemplate === "object" && !Array.isArray(argTemplate)
-        ? {
-            ...argTemplate,
-            ...(storedArgs !== undefined ? { args: storedArgs } : {}),
-            defaults: {
-                ...(argTemplate.defaults ?? {}),
-                ...declarations.defaults,
-            },
-        }
-        : {
-            args: storedArgs,
-            defaults: declarations.defaults,
-            template: argTemplate,
-        };
+    const argTemplateConfig = Schema.toolArgumentTemplate(argTemplate, storedArgs, declarations.defaults);
     const inferredArgTypes = Schema.getTemplateArgTypes(argTemplateConfig);
     Schema.assertCompatibleToolArgTypes(inferredArgTypes, declarations.argTypes);
     const argTypes = { ...inferredArgTypes, ...declarations.argTypes };

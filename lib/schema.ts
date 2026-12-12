@@ -462,6 +462,20 @@ export function getExplicitToolArgDefaults(
   );
 }
 
+/** Overlay caller declarations without losing a command node's own defaults. */
+export function toolArgumentTemplate(
+  template: CommandTemplates.CommandTemplateValue | undefined,
+  args: string[] | undefined,
+  defaults: Record<string, unknown> = {},
+): CommandTemplates.CommandTemplateObjectConfig {
+  if (!template || typeof template === "string" || Array.isArray(template)) return { args, defaults, template };
+  return {
+    ...template,
+    ...(args !== undefined ? { args } : {}),
+    defaults: { ...template.defaults, ...defaults },
+  };
+}
+
 export function getToolArgNames(
   config: CommandTemplates.CommandTemplateConfig,
 ): string[] {

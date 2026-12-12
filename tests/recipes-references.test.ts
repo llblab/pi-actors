@@ -778,7 +778,7 @@ test("Template recipes derive recipe identity from filename", async () => {
 
 test("JSON and Markdown Recipes reject a declared top-level name", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-recipe-name-"));
-  const guidance = /Recipe\.name was removed in pi-actors 0\.46\..*Next: remove the name field.*actors_inspect target=recipes view=doctor/;
+  const guidance = /Recipe\.name was removed in pi-actors 0\.46\..*Next: remove the name field.*filename stem.*actors_spawn recipe=actors\/recipe-validate values=\{"target":"<file-path>"\}/;
   try {
     const json = join(root, "named.json");
     const markdown = join(root, "named.md");
@@ -1015,20 +1015,25 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
     .filter((identity) => identity.startsWith("actors/"));
   assert.deepEqual(identities, [
     "actors/command-validate",
+    "actors/control",
     "actors/file-write",
+    "actors/inspect",
     "actors/jsonl-tail",
+    "actors/notify",
     "actors/recipe-validate",
+    "actors/register",
     "actors/resource-locker",
     "actors/resource-locker-snapshot",
     "actors/run-ops-snapshot",
     "actors/run-state-files",
     "actors/run-summary",
+    "actors/spawn",
   ]);
 });
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
   const components = listSkillRecipes(packageSkillContext);
-  assert.equal(components.length, 57);
+  assert.equal(components.length, 62);
   const emptyUserRoot = join(packageRoot, ".qa-empty-user-recipes");
   for (const component of components) {
     const config = readResolvedRecipeConfig(component.file, [], {

@@ -9,7 +9,7 @@ import { withFileMutationLock, writeTextAtomic } from "./file-state.js";
 import * as Limits from "./limits.js";
 import * as ModelContext from "./model-context.js";
 import * as Paths from "./paths.js";
-import { MAX_RECIPE_FILE_BYTES } from "./recipes-references.js";
+import { MAX_RECIPE_FILE_BYTES, readCoreToolRecipe } from "./recipes-references.js";
 import * as Schema from "./schema.js";
 import { observeOptionalStateJson } from "./state-readers.js";
 import * as ToolsResponse from "./tools-response.js";
@@ -131,15 +131,14 @@ function runIdFromTarget(target) {
 }
 export function createSpawnToolDefinition() {
     return {
-        name: "actors_spawn",
+        ...readCoreToolRecipe("spawn"),
         label: "Spawn",
-        description: "Create one controllable Run from a Recipe file or inline command template.",
         parameters: Schema.objectSchema({
             artifacts: Schema.looseObjectSchema("Optional named artifact paths for the spawned Run."),
-            as: Schema.stringSchema("Optional Run identity in exact run:<id> form."),
+            as: Schema.stringSchema("Optional exact run:<id>. Omit for automatic naming; ordinary names are single-use per session."),
             recipe: Schema.stringSchema("Recipe as <skill>/<recipe> or an explicit .json/.md path. Give this or template."),
             template: Schema.unionSchema([
-                Schema.stringSchema("Inline command template string"),
+                Schema.stringSchema("Executable and arguments, without a shell"),
                 Schema.arraySchema("Inline command-template sequence or parallel tree"),
                 Schema.looseObjectSchema("Inline command-template object with flags such as parallel, repeat, retry, failure, and nested template."),
             ]),

@@ -974,7 +974,7 @@ async function checkDuplicateRegistrationGuard(kind: "ordinary" | "draft") {
   const target = join(h.root, "smoke.json"), draft = join(h.root, "drafts", "candidate.json");
   const cfg: RegisteredTool = Object.freeze({ name: "smoke", description: "Existing", template: "echo prior", args: [], defaults: {}, async: false });
   const before = "PRIVATE_INVALID_TARGET", draftBytes = "PRIVATE_DRAFT_MUST_NOT_BE_READ";
-  const duplicateFields = { result: "Tool already registered.", instruction: "Use update=true to overwrite." };
+  const duplicateFields = { result: "Tool already registered.", instruction: "Check the existing tool first. Use update=true only for intentional changes." };
   const expected = registryDocument({ field: "name", value: "smoke", ...duplicateFields });
   try {
     await mkdir(kind === "draft" ? dirname(draft) : h.root, { recursive: true });
@@ -1304,10 +1304,10 @@ test("AX draft promotion receipt preserves selected flag text and original activ
       assert.equal(result.details.activation_boundary, mode === "void" ? "session_activation_unverified" : mode === "false" ? "host_registration" : ["zero", "toggle"].includes(mode) ? "callability_verification" : "current_session");
       assert.deepEqual(result.details.required_args, ["file"]); assert.deepEqual(result.details.optional_args, ["lang"]);
       const invocation = ["true", "toggle", "opaque"].includes(mode);
-      assert.deepEqual(result.details.next_actions, invocation ? ["call tool promoted"] : ["actors_tool_register name=promoted update=true"]);
+      assert.deepEqual(result.details.next_actions, invocation ? ["If execution was requested, call tool promoted."] : ["Check session activation for promoted; do not overwrite or spawn."]);
       const flag = mode === "opaque" ? opaqueText : mode === "zero" ? "0" : mode === "true" || mode === "toggle" ? "true" : "false";
       assert.deepEqual(registryYaml(result.content[0].text), { tool: "promoted", result: update ? "updated" : "registered", source: "draft", callable_now: flag,
-        instruction: invocation ? "call tool promoted" : "actors_tool_register name=promoted update=true" });
+        instruction: invocation ? "If execution was requested, call tool promoted." : "Check session activation for promoted; do not overwrite or spawn." });
       assert.doesNotMatch(result.content[0].text, /PRIVATE_|activation_boundary:|required_args:|optional_args:|defaults:|persisted:|host_registered:|warnings:/u);
       assert.equal(await readFile(draft, "utf8"), source);
       assert.equal(JSON.parse(await readFile(join(h.root, "promoted.json"), "utf8")).template, "echo {file} {lang}");
@@ -1346,7 +1346,7 @@ test("AX draft promotion receipt bounds the exact selected display without addin
     await run();
     const base = await run();
     value = "false";
-    const falseDisplay = await run(); assert.equal(registryYaml(falseDisplay.content[0].text).callable_now, "false"); assert.equal(registryYaml(falseDisplay.content[0].text).instruction, "call tool bounded");
+    const falseDisplay = await run(); assert.equal(registryYaml(falseDisplay.content[0].text).callable_now, "false"); assert.equal(registryYaml(falseDisplay.content[0].text).instruction, "If execution was requested, call tool bounded.");
     const count = 16384 - Buffer.byteLength(base.content[0].text) + 1;
     value = "x".repeat(count);
     const full = await run(); assert.equal(Buffer.byteLength(full.content[0].text), 16384); assert.equal(registryYaml(full.content[0].text).callable_now, value);
@@ -1387,7 +1387,7 @@ test("AX draft promotion receipt bounds the exact selected display without addin
     const call = { type: "toolCall", id: "host-promotion", name: "actors_tool_register", arguments: { name: "host_promoted", draft } };
     const outcome = await runToolCall(call, { tools: [hostTool], context: { systemPrompt: "", messages: [], tools: [hostTool] }, assistantMessage: { role: "assistant", content: [call] } });
     assert.equal(outcome.isError, false); assert.equal(outcome.result.details.promoted, true); assert.equal(outcome.result.details.callable_now, false);
-    assert.deepEqual(registryYaml(outcome.result.content[0].text), { tool: "host_promoted", result: "registered", source: "draft", callable_now: "false", instruction: "actors_tool_register name=host_promoted update=true" });
+    assert.deepEqual(registryYaml(outcome.result.content[0].text), { tool: "host_promoted", result: "registered", source: "draft", callable_now: "false", instruction: "Check session activation for host_promoted; do not overwrite or spawn." });
   } finally { await h.cleanup(); }
 });
 
@@ -1595,7 +1595,7 @@ test("AX registration receipt preserves activation observations, opaque warnings
       assert.equal(result.details.callable_now, callable);
       assert.equal(result.details.activation_boundary, mode === "unverified" ? "session_activation_unverified" : mode === "toggle" ? "callability_verification" : "current_session");
       assert.deepEqual(result.details.required_args, ["file"]); assert.deepEqual(result.details.optional_args, ["lang"]);
-      assert.deepEqual(result.details.next_actions, callable ? ["call tool receipt"] : ["actors_tool_register name=receipt update=true"]);
+      assert.deepEqual(result.details.next_actions, callable ? ["If execution was requested, call tool receipt."] : ["Check session activation for receipt; do not overwrite or spawn."]);
       assert.equal(result.details.persisted, true); assert.equal(result.details.registry_active, true); assert.equal(result.details.source, "template");
       const warnings = result.details.templateWarnings!;
       assert.equal(warnings.length, 1); assert.ok(warnings[0].startsWith(label + ": invokes bash;"));
@@ -1603,7 +1603,7 @@ test("AX registration receipt preserves activation observations, opaque warnings
         tool: "receipt", result: callable ? update ? "updated" : "registered" : "persisted", source: "template", callable_now: callable,
         ...(callable ? {} : { activation_boundary: mode === "toggle" ? "current_session" : "session_activation_unverified" }),
         required_args: ["file"], optional_args: ["lang"], warnings: [warnings[0]],
-        instruction: callable ? "call tool receipt" : "actors_tool_register name=receipt update=true",
+        instruction: callable ? "If execution was requested, call tool receipt." : "Check session activation for receipt; do not overwrite or spawn.",
       });
       assert.doesNotMatch(result.content[0].text, /PRIVATE_DESCRIPTION|defaults:|host_registered:|registry_active:|validated:|not sandboxed by.*- next:/u);
       const stored = JSON.parse(await readFile(join(h.root, "receipt.json"), "utf8"));
@@ -1708,8 +1708,8 @@ test("AX registration receipt budgets whole argument groups, prioritizes warning
     const outcome = await runToolCall(call, { tools: [hostTool], context: { systemPrompt: "", messages: [], tools: [hostTool] }, assistantMessage: { role: "assistant", content: [call] } });
     assert.equal(outcome.isError, false); assert.equal(outcome.result.details.persisted, true); assert.equal(outcome.result.details.callable_now, false);
     assert.deepEqual(registryYaml(outcome.result.content[0].text), { tool: "host_receipt", result: "persisted", source: "template", callable_now: false,
-      activation_boundary: "session_activation_unverified", required_args: [], optional_args: [], instruction: "actors_tool_register name=host_receipt update=true" });
-    assert.deepEqual(outcome.result.details.required_args, []); assert.deepEqual(outcome.result.details.next_actions, ["actors_tool_register name=host_receipt update=true"]);
+      activation_boundary: "session_activation_unverified", required_args: [], optional_args: [], instruction: "Check session activation for host_receipt; do not overwrite or spawn." });
+    assert.deepEqual(outcome.result.details.required_args, []); assert.deepEqual(outcome.result.details.next_actions, ["Check session activation for host_receipt; do not overwrite or spawn."]);
   } finally { await h.cleanup(); }
 });
 
@@ -1744,7 +1744,7 @@ test("Registry mutations register template-backed tools", async () => {
     assert.deepEqual(result.details.optional_args, ["lang"]);
     assert.equal(result.details.source, "template");
     assert.equal(result.details.activation_boundary, "session_activation_unverified");
-    assert.deepEqual(result.details.next_actions, ["actors_tool_register name=transcribe update=true"]);
+    assert.deepEqual(result.details.next_actions, ["Check session activation for transcribe; do not overwrite or spawn."]);
     assert.equal("config" in result.details, false);
     assert.equal("template" in result.details, false);
   } finally {
@@ -2350,7 +2350,7 @@ test("actors_tool_register disables a persisted tool without deleting its Recipe
       executeRegisterTool({ name: "toggle_case", disabled: true }, {}, h.deps),
       (error: unknown) => {
         assert.ok(error instanceof Error);
-        assert.equal(error.message, registryDocument({ field: "name", value: "toggle_case", result: "Tool already registered.", instruction: "Use update=true to overwrite." }));
+        assert.equal(error.message, registryDocument({ field: "name", value: "toggle_case", result: "Tool already registered.", instruction: "Check the existing tool first. Use update=true only for intentional changes." }));
         return true;
       },
     );
@@ -2414,7 +2414,7 @@ test("actors_tool_register re-enables a disabled Recipe through admission and ac
       activation_boundary: "session_activation_unverified",
       required_args: ["file"],
       optional_args: [],
-      instruction: "actors_tool_register name=toggle_case update=true",
+      instruction: "Check session activation for toggle_case; do not overwrite or spawn.",
     });
     // A failed re-enable rolls back to the disabled Recipe and never registers its shape.
     await executeRegisterTool({ name: "toggle_case", disabled: true, update: true }, {}, h.deps);

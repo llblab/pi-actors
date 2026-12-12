@@ -3,32 +3,30 @@
  * Zones: prompts, onboarding, tool schema copy
  * Owns LLM-facing descriptions, prompt snippets, guidelines, and parameter descriptions
  */
-export const REGISTER_TOOL_DESCRIPTION = "Register a persistent custom tool from one maintained Recipe, command template (optionally composing named Recipe imports), or captured draft. " +
-    "Use from for single-Recipe specialization, template (with optional imports) for trusted commands or multi-branch composition, or draft for promotion. " +
-    "Definitions persist under ~/.pi/agent/recipes; activation is reported separately.";
-export const REGISTER_TOOL_PROMPT_SNIPPET = "Persist command templates or Recipes as tools with actors_tool_register";
+/** Advice for a known registration, never permission to invoke or re-register it. */
+export function registrationNextActions(tool, callableNow) {
+    return [callableNow
+            ? `If execution was requested, call tool ${tool}.`
+            : `Check session activation for ${tool}; do not overwrite or spawn.`];
+}
+export const REGISTER_TOOL_PROMPT_SNIPPET = "List registered names with {} or persist Recipes, command templates or drafts as tools";
 export const REGISTER_TOOL_GUIDELINES = [
-    "Use actors_tool_register from=<skill>/<recipe> with defaults={...} to specialize a maintained Recipe without copying its contract.",
-    "Use actors_tool_register template only for trusted command templates, and use actors_tool_register draft only for captured draft promotion.",
-    "When actors_tool_register requests tool exposure, trust callable_now and activation; persistence alone is not callability.",
-    'Set template=null or template="" in actors_tool_register to delete a persisted tool.',
-    "Set update=true in actors_tool_register to overwrite an existing tool registration.",
+    "Use actors_tool_register name=<tool> from=<skill>/<recipe> with optional defaults. Do not copy its contract.",
+    "Use actors_tool_register template for trusted commands or composition with imports; draft for a reviewed capture.",
+    "For requested tool exposure, check actors_tool_register callable_now. If false, diagnose activation; do not overwrite to test it.",
+    "For actors_tool_register, update=true changes an existing definition; template=null or an empty string deletes it.",
 ];
 export const ONBOARDING_SYSTEM_PROMPT = `pi-actors Skill routing:
 - Treat active bundled Skills as the operating authority.
-- Route actors_tool_register, actors_spawn, actors_control_apply, and actors_inspect to the actors Skill; use canonical tool names for new calls.
-- For non-trivial pi-actors operation, diagnosis, or development, load and read the actors Skill before acting.
-- For work requiring multiple actors or subagents, additionally load and read the swarm Skill.
-- For capability-specific selection or constraints, load the owning capability Skill; actors owns generic mechanics and swarm owns multi-actor methodology.
-- Keep a Skill Recipe distinct from a registered tool and a Recipe spawn distinct from registered-tool invocation; actors owns the proof rules.
-- Treat persistence or registration as distinct from current callability; actors owns activation proof.
-- On failure or disagreement, preserve the logical Recipe identity, stop, and follow actors diagnosis; never bypass the owning Skills with copied contracts, helper paths, shell evaluation, or background-process workarounds.
-- If a capability Skill conflicts with actors about generic mechanics, follow actors and report the stale capability guidance.
-- README and docs are human-facing references, not the normal agent operating path.
-- AGENTS, source, and tests are implementation protocol and evidence; use them when changing or debugging the extension, not as substitutes for operating Skills.`;
+- For non-trivial pi-actors operation, diagnosis, or development, load and read the actors Skill first. Use actors_spawn, actors_tool_register, actors_inspect and actors_control_apply for new calls.
+- For multiple actors or subagents, additionally read the swarm Skill. For capability-specific selection or constraints, read the owning capability Skill.
+- actors owns generic mechanics; swarm owns multi-actor methodology. If a capability Skill conflicts with actors on mechanics, follow actors and report stale capability guidance.
+- Keep a Skill Recipe distinct from a registered tool, a Recipe spawn distinct from registered-tool invocation, and persistence or registration as distinct from current callability.
+- On failure or disagreement, preserve the logical Recipe identity, stop, and follow actors diagnosis; never bypass it with copied contracts, helper paths, shell evaluation, or background-process workarounds.
+- README and docs are human-facing references, not the normal agent operating path. AGENTS, source, and tests are implementation protocol and evidence for development.`;
 export const REGISTER_TOOL_PARAM_DESCRIPTIONS = {
-    name: "Tool name in snake_case under its functional owner's namespace (e.g., 'audio_transcribe' or 'music_player'); keep existing persisted names when updating",
-    description: "Describe what the tool does for the LLM. Required unless deleting; omitted updates keep the old description.",
+    name: "Required for changes. Use owner-prefixed snake_case (e.g. audio_transcribe); keep existing names. Send {} to list names.",
+    description: "Required for a new command template. Omit with from to inherit the Recipe description; updates keep the existing description unless replaced.",
     from: "Recipe to specialize by canonical <skill>/<recipe> identity or explicit .json/.md path. Inherits async, args/types, source defaults, artifacts, Control, and runtime origins.",
     imports: "Optional named Recipe import map ({ alias: '<skill>/<recipe>' | 'user/<recipe>' | explicit .json/.md path | { from, fallback?, defaults?, values? } }) for multi-node template composition. Valid only with template; do not combine with from or draft.",
     defaults: "Optional caller-owned defaults. Keys and values must satisfy the effective source or command-template argument contract.",

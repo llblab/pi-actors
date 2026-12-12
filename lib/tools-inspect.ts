@@ -7,6 +7,7 @@
 import type { DirectRunSummary } from "./inspector.ts";
 import { RUN_DELIVERY_MODEL_MAX_BYTES } from "./limits.ts";
 import type { DirectRunInventory } from "./runs-index.ts";
+import { readCoreToolRecipe } from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import * as ToolsAccess from "./tools-access.ts";
 import * as ToolsResponse from "./tools-response.ts";
@@ -94,10 +95,8 @@ function summarizeRun(run: string, ports: InspectRunPorts, context: unknown): Re
 
 export function createInspectToolDefinition<TContext = unknown>(): any {
   return {
-    name: "actors_inspect",
+    ...readCoreToolRecipe("inspect"),
     label: "Inspect",
-    description:
-      "See what one Run is doing, or list this session's Runs. Results arrive on their own; use this to diagnose or when asked.",
     parameters: Schema.objectSchema(
       { run: Schema.stringSchema("Run name from a launch receipt. Omit to list this session's Runs.") },
       [],

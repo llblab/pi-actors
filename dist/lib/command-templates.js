@@ -1004,6 +1004,20 @@ function resolveCommandTemplateValue(content, values, missingLabel, depth = 0) {
         return expression;
     return undefined;
 }
+/** Shared binding only. The caller owns when (and whether) to wait. */
+export function resolveNumericControlField(value, values, label) {
+    if (value === undefined)
+        return undefined;
+    const resolved = typeof value === "string"
+        ? substituteCommandTemplateToken(value, values, label)
+        : value;
+    if (resolved === "")
+        return undefined;
+    const numeric = Number(resolved);
+    if (!Number.isFinite(numeric) || numeric < 0)
+        throw new Error(`Command template ${label} must be a non-negative number.`);
+    return numeric;
+}
 export function substituteCommandTemplateToken(token, values, missingLabel = "command template", depth = 0) {
     return token.replace(/\{([^{}]+)\}/g, (_match, content) => {
         const resolved = resolveCommandTemplateValue(content, values, missingLabel, depth);

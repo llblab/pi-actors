@@ -1,10 +1,10 @@
 # Template Recipe Standard
 
-A Template Recipe is a file-backed, reusable command-template graph. It adds stable identity, typed inputs, composition, optional detached execution, artifacts, Control, and provenance around the portable [Command Template Standard](./command-templates.md).
+A Recipe is a reusable definition with a file identity. Command Recipes add typed inputs, composition, optional detached execution, artifacts, Control and provenance to the portable [Command Template Standard](./command-templates.md). [Native Recipes](#native-operations) select a coordinator operation instead of a command.
 
 ## Mental Model
 
-A Recipe has three layers:
+A command Recipe has three layers:
 
 1. **Recipe contract**: identity, description, arguments, defaults, imports, lifecycle, artifacts, and Control.
 2. **Command-template graph**: the executable string, sequence, parallel fanout, conditions, retry, and output behavior stored in `template`.
@@ -82,7 +82,7 @@ Planned, not implemented: additional root Run policy fields are specified in [Ru
 | `defaults` | object | `{}` | Supplies fallback values for declared inputs. A default may reference another placeholder and is resolved recursively with a depth bound. Every authored default must correspond to a declared argument. |
 | `values` | object | `{}` | Binds composition values before executing the Recipe graph. Use for authored wiring between wrapper/import context and template nodes, not for caller-owned configuration. |
 | `imports` | object | `{}` | Maps local aliases to other Recipes. Each value is a canonical Skill reference, explicit file path, or binding object with `from`, `defaults`, and/or `values`. Imports are resolved and validated before launch. |
-| `template` | string, array, or command-template object | required | Defines the executable command-template graph. It may directly execute commands, compose nodes, invoke import aliases, or delegate to another Recipe. |
+| `template` | string, array or object | required | Command graph, direct delegation or static native selector. |
 | `async` | boolean | `false` | Selects detached execution when called as a registered tool. See [execution modes](#async-runs-and-singleton-services). |
 | `singleton` | boolean | `false` | Gives one async Skill Recipe a stable `run:<skill>` service slot. Valid only with `async: true`; at most one singleton Recipe may belong to a Skill. |
 | `artifacts` | map of names to paths or descriptors | `{}` | Declares intended outputs; see [Artifacts](#artifacts) for observed and protected paths. |
@@ -214,9 +214,40 @@ Use `defaults` when callers may override the value. Use `values` for authored co
 
 A Recipe may use another Recipe as its entire template. The delegated Recipe remains authoritative while the wrapper may narrow public arguments, defaults, or selected lifecycle metadata. Singleton Run and Recipe identities remain owned by the delegated singleton; wrappers cannot create alternate service identities.
 
+## Native operations
+
+A native selector occupies the entire root `template`. Its identifier is static, not a placeholder, path or extension hook. It selects a contract; it does not grant access. Do not mix selectors, supply a command alongside one, or place a native effect inside a command sequence, recovery step or named import. Native definitions are not Run targets.
+
+- `register`, `spawn`, `inspect` and `control` are [protected package definitions](tool-registry.md#protected-core-recipes). Their only fields are a nonblank `description` and the selector. They cannot be registered, specialized, disabled or replaced through user Recipes. Use the existing canonical tool names.
+- `notify` supports direct delegation through the user registry. Its input, timing and replacement rules are below.
+
+## Native self-prompt
+
+The root template `{"native":"notify"}` declares a registered-tool effect. Existing `{"notify":true}` templates resolve identically without rewriting user files. The [standard bootstrap](tool-registry.md#bundled-skill-bootstrap) exposes `actors/notify` as `actors_notify` by default when permitted. A separate direct specialization can set a different idle delay. Direct wrappers may specialize `description`, `disabled` and `defaults`. Define `delay` and any associated `args` on the native Recipe itself. No Run launch, named imports, child nodes, Control, files, shell expansion or background service. This does not change ordinary Run delivery or Trace attention.
+
+- The tool takes literal nonblank `prompt` text. It appends a visible custom message labeled as agent-originated context, never a user command, new permission or external notification.
+- `followUp` accepts immediately and waits for full settlement, then 3000–3600000 uninterrupted idle milliseconds (integer, default 3000). The receipt reports `delay_ms`. Renewed work resets the delay. `steer` uses the next eligible completed active turn boundary, ignores follow-up defaults and rejects an explicit delay. It never wakes an idle session.
+- Use `delay` in milliseconds on the bundled tool. Migrate calls and saved defaults from `after_seconds: 60` to `delay: 60000`. The old field and mixed units are refused; invalid requests do not replace a pending message.
+- Accept only during active coordinator work without pending input. One in-memory slot per session; a valid later request replaces it. Observed input or abort, scope loss, shutdown or reload discards pending work. A follow-up starts its countdown only on explicit `agent_settled.aborted === false` (Pi ≥1.1.0). Pi 1.0.x cannot distinguish a late abort from success, so it discards even accepted follow-ups at settlement. `steer` remains available for active work, not as a substitute for deferred delivery. Ready Run results and unresolved urgent delivery take precedence. An `accepted` receipt proves only that the slot was set, not presentation or eventual delivery. Do not retry an uncertain send.
+- Native idle and pending checks cannot see a transport's private queue. In particular, `pi-telegram` activity callbacks are observations, not a reservation against new input between the check and delivery. Do not assume precedence over queued Telegram work or replace an existing scheduler on this evidence alone.
+
+Like [command nodes](command-templates.md), notifications resolve a literal or bound duration. Only commands wait before starting. For a fixed minute with no public delay input:
+
+```json
+{"delay":60000,"template":{"native":"notify"}}
+```
+
+For a configurable minute, use a single numeric placeholder:
+
+```json
+{"args":["wait_ms:number=60000"],"delay":"{wait_ms}","template":{"native":"notify"}}
+```
+
+The caller's `wait_ms` overrides a wrapper default, then the Recipe default. Without a default, the binding is required for `followUp` only. No placeholders are expanded in `prompt`.
+
 ## Async Runs and Singleton Services
 
-`actors_spawn` runs a Recipe detached whether or not it declares `async: true`. That flag changes invocation of the Recipe as a registered tool: return a Run receipt instead of waiting for an inline result. A detached Run owns its state, output, Trace, and generation-bound terminal evidence.
+`actors_spawn` runs a command Recipe detached whether or not it declares `async: true`. That flag changes invocation of the Recipe as a registered tool: return a Run receipt instead of waiting for an inline result. A detached Run owns its state, output, Trace, and generation-bound terminal evidence.
 
 A singleton Recipe additionally follows these rules:
 

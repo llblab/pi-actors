@@ -12,6 +12,7 @@ import { withFileMutationLock, writeJsonAtomic, writeTextAtomic, } from "./file-
 import * as Identity from "./identity.js";
 import * as Limits from "./limits.js";
 import * as Paths from "./paths.js";
+import { registrationNextActions } from "./prompts.js";
 import * as RecipesContext from "./recipes-context.js";
 import * as RecipesDiscovery from "./recipes-discovery.js";
 import * as RecipesReferences from "./recipes-references.js";
@@ -62,9 +63,6 @@ function activationBoundary(activation) {
     if (!activation.active_tool)
         return "active_tool_set";
     return "callability_verification";
-}
-function registrationNextActions(tool, callableNow) {
-    return callableNow ? [`call tool ${tool}`] : [`actors_tool_register name=${tool} update=true`];
 }
 const REGISTRY_METADATA_BUDGET = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
 /** Bare block-YAML registry document; builders own whole-value/omission policy and the byte budget. */
@@ -218,7 +216,7 @@ function draftReceiptText(result, tool, callable, next) {
 function duplicateRegistrationText(value) {
     const selected = registrySelected("value", value);
     const render = () => ({ field: "name", ...selected.selected,
-        result: "Tool already registered.", instruction: "Use update=true to overwrite." });
+        result: "Tool already registered.", instruction: "Check the existing tool first. Use update=true only for intentional changes." });
     return growRegistryDocument(render, [selected]);
 }
 function disabledToolReceiptText(tool, next) {

@@ -16,6 +16,8 @@ import * as RecipesReferences from "./recipes-references.ts";
 import * as RunUiRuntime from "./run-ui-runtime.ts";
 import * as RunsRetention from "./runs-retention.ts";
 import * as Runtime from "./runtime.ts";
+import { createSelfPromptDelivery, type SelfPrompt } from "./self-prompt.ts";
+import { getProcessDeliveryOwnerId } from "./run-delivery-lineage.ts";
 import * as Temp from "./temp.ts";
 import { readDirectRunDisplayInventory, readDirectRunInventory, type DirectRunInventory, type DirectRunInventoryFilter } from "./runs-index.ts";
 import * as Tools from "./tools.ts";
@@ -30,7 +32,10 @@ export interface ActorExtensionRuntime {
   ): { systemPrompt: string };
   discoverResources(metaUrl: string): { skillPaths: string[] } | undefined;
   getRunOwnerId(ctx: Pi.ExtensionContext): string;
-  onAgentSettled(ctx: Pi.ExtensionContext): void;
+  onInput(ctx: Pi.ExtensionContext): void;
+  onAgentStart(ctx: Pi.ExtensionContext): void;
+  onSelfPromptStart(details: unknown, ctx: Pi.ExtensionContext): void;
+  onAgentSettled(ctx: Pi.ExtensionContext, aborted?: unknown): void;
   onTurnEnd(event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext): Pi.TurnEndEventResult | undefined;
   onContext(messages: unknown[], ctx: Pi.ExtensionContext): unknown[];
   onSessionShutdown(reason: string, ctx: Pi.ExtensionContext): void;
@@ -96,7 +101,14 @@ export function createActorExtensionRuntime(
       : Object.freeze({ state: "unavailable", reason: "session_unavailable" });
   let recipeReload: Runtime.RecipeToolReloadWatcher | undefined;
   let runUiRuntime: RunUiRuntime.RunUiRuntime;
+  const selfPrompt = createSelfPromptDelivery(
+    ({ customType, content, display, details }) => pi.sendMessage({ customType, content, display, details }, { deliverAs: "followUp", triggerTurn: true }),
+    ctx => runUiRuntime.flushCompletionBatch(ctx),
+    activity => runUiRuntime.setSelfPromptActivity(activity),
+  );
   const closeActiveSessionRuntimes = (): void => {
+    runtime.revokeUserTools();
+    selfPrompt.reset();
     const ownerId = activeRunOwnerId;
     activeRunContext = undefined;
     activeRunOwnerId = undefined;
@@ -109,9 +121,9 @@ export function createActorExtensionRuntime(
   runUiRuntime = RunUiRuntime.createRunUiRuntime({
     getActiveContext: () => activeRunContext,
     onCallbackError: closeActiveSessionRuntimes,
+    onVacantTurn: selfPrompt.onVacantTurn,
     pi,
   });
-  const actorToolDefinitions = new Map<string, Tools.ActorToolDefinition>();
   const withCurrentThinkingContext = <T extends Tools.ActorToolDefinition>(
     definition: T,
   ): T => {
@@ -129,6 +141,13 @@ export function createActorExtensionRuntime(
             ...(ctx as Record<string, unknown>),
             recipeResolutionContext: getRecipeResolutionContext(original),
             getThinkingLevel: () => pi.getThinkingLevel(),
+            requestSelfPrompt: (request: SelfPrompt) => {
+              if (!direct || !runUiRuntime.isCurrentSessionContext(original)) throw new Error("Self-prompt session unavailable");
+              if (getProcessDeliveryOwnerId()) throw new Error("Self-prompts require the coordinator");
+              if (original.isIdle() || original.signal?.aborted) throw new Error("Self-prompts require active work");
+              if (original.hasPendingMessages()) throw new Error("Pending input takes precedence over self-prompts");
+              return selfPrompt.accept(request, direct.sessionIsCurrent);
+            },
             // Route choice is made by the kernel, never by copied context data or a tool argument.
             launchRun: (params: AsyncRunStartParams, cwd: string, options: AsyncRunStartOptions) => {
               if (!direct) throw new Error("Flat Run launch session is unavailable or changed");
@@ -161,16 +180,16 @@ export function createActorExtensionRuntime(
       },
     } as T;
   };
+  // Bind both lifetimes to the same host context. The registry tracks ownership;
+  // the extension must not keep another copy of a removed user tool.
+  const registerTools = (definitions: Tools.ActorToolDefinition[]) =>
+    Pi.registerToolDefinitions(pi, definitions.map(withCurrentThinkingContext));
   const runtime = Runtime.createAutoToolsRuntime({
     configPath: Paths.EXTENSION_RUNTIME_PATHS.configPath,
     exec: CommandTemplates.execCommandTemplate,
     getActiveTools: () => pi.getActiveTools(),
     getAllTools: () => pi.getAllTools(),
-    registerTool: (definition) => {
-      const wrapped = withCurrentThinkingContext(definition);
-      actorToolDefinitions.set(wrapped.name, wrapped);
-      pi.registerTool(wrapped);
-    },
+    registerTool: definition => registerTools([definition]),
     reservedToolNames: Tools.RESERVED_TOOL_NAMES,
     setActiveTools: (toolNames) => pi.setActiveTools(toolNames),
   });
@@ -228,11 +247,22 @@ export function createActorExtensionRuntime(
         return Object.freeze({ isCurrent,
           observeList: () => observeDirectActorInspectorList(binding.root, binding.ownerId, isCurrent, killDirectRun) });
     },
-    onAgentSettled(ctx) {
+    onInput(ctx) {
+      if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.cancel();
+    },
+    onAgentStart(ctx) {
+      if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.onBusy();
+    },
+    onSelfPromptStart(details, ctx) {
+      if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.onSelfPromptStart(details);
+    },
+    onAgentSettled(ctx, aborted) {
       if (!runUiRuntime.isCurrentSessionContext(ctx)) return;
-      runUiRuntime.flushCompletionBatch(ctx);
+      const blocked = runUiRuntime.flushCompletionBatch(ctx);
+      selfPrompt.onSettled(ctx, blocked || aborted !== false);
     },
     onTurnEnd(event, ctx) {
+      if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.observeTurn(event, ctx);
       return runUiRuntime.onTurnEnd(event, ctx);
     },
     onContext(messages, ctx) {
@@ -262,6 +292,8 @@ export function createActorExtensionRuntime(
       }
     },
     async onSessionStart(ctx, event) {
+      runtime.revokeUserTools();
+      selfPrompt.reset();
       const ticket = {};
       sessionStartTicket = ticket;
       parentSession = undefined;
@@ -315,7 +347,7 @@ export function createActorExtensionRuntime(
           setActiveTools: (toolNames) => pi.setActiveTools(toolNames),
         });
       const legacy = Tools.createLegacyActorToolDefinitions(definitions);
-      Pi.registerToolDefinitions(pi, [...definitions, ...legacy].map(withCurrentThinkingContext));
+      registerTools([...definitions, ...legacy]);
     },
   };
 }

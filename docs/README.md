@@ -4,6 +4,7 @@ Living index of all documentation in the `/docs` directory.
 
 ## Documents
 
+- [VISION.md](./VISION.md) — Skills as standalone applications, Recipe binding, self-hosting and the native boundary
 - [agent-experience.md](./agent-experience.md) — Adopted project-wide AX standard: JSON structured inputs, block-YAML runtime-output metadata and unchanged authored text/Markdown; tool receipts and outcomes share the direction, while history/service framing and pending rollout remain explicit
 - [command-templates.md](./command-templates.md) — Portable synchronous command execution standard
 - [template-recipes.md](./template-recipes.md) — Saved JSON/Markdown recipe standard, imports, and reusable command-template graph composition
@@ -13,7 +14,7 @@ Living index of all documentation in the `/docs` directory.
 - [actor-inspector.md](./actor-inspector.md) — Owner-filtered actor-instance navigation through Recipe, Trace, and Status
 - [inspection.md](./inspection.md) — `actors_inspect`: the Run list, one Run's summary, authorization and failures
 - [capability-memory.md](./capability-memory.md) — Where Recipes live: Skill component, agent tool, draft or inline template
-- [tool-registry.md](./tool-registry.md) — Local `pi-actors` registry storage, Active Recipe Memory (`description` → `promptSnippet`), `disabled` lifecycle, and `actors_tool_register` adaptation
+- [tool-registry.md](./tool-registry.md) — Default Recipe tools, core tool boundaries, local `pi-actors` registry storage, Active Recipe Memory (`description` → `promptSnippet`), `disabled` lifecycle, and `actors_tool_register` adaptation
 - [external-harness-actors.md](./external-harness-actors.md) — Unified `subagent` top-level Recipe tool/configurator (`~/.pi/agent/recipes/subagent.json`), harness-agnostic Recipe primitives (`cwd`, `stdin`, `env`, `when ==/!=`, `result_extract`, `profile`, `disabled`), and Antigravity (`agy`) case study
 - [subagent-composition.md](./subagent-composition.md) — Composable subagent DSL: `imports` in `actors_tool_register`, bounded-default `swarm/harness-*` primitives, thin `~/.pi/agent/recipes/subagent.json` profile configurator, `user/<stem>` resolution, `supports_tools_allowlist` guard, and unified `user/subagent` routing across `swarm/*` topologies
 - [recipe-library.md](./recipe-library.md) — Packaged standard recipe library such as async subagents, coordinator pipelines, utilities, and music playback

@@ -158,6 +158,187 @@ test("Retained host declarations allow Recipe restoration after discovery loss b
   }
 });
 
+test("Retained tool closures refuse stale bindings before command, launch or Notify dispatch", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-retained-tool-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const recipeRoot = join(root, "recipes"), source = join(root, "publisher");
+  await mkdir(recipeRoot);
+  await mkdir(join(source, "recipes"), { recursive: true });
+  const path = join(recipeRoot, "check.json");
+  const component = join(source, "recipes", "check.json");
+  const host = new Map<string, any>();
+  const calls: string[] = [];
+  let active: string[] = [], snapshots = 0;
+  const runtime = createAutoToolsRuntime({
+    configPath: join(root, "config.json"), recipeRoot, reservedToolNames: new Set(),
+    getAllTools: () => { snapshots++; return [...host.values()]; }, getActiveTools: () => active,
+    setActiveTools: names => { active = names; },
+    registerTool: definition => host.set(definition.name, { ...definition, sourceInfo: { path: "actors" } }),
+    exec: async command => { calls.push(command); return { stdout: "ok", stderr: "", code: 0, killed: false }; },
+  });
+  const skills = [{ name: "publisher", baseDir: source }];
+  const context = (sources = skills) => createRecipeResolutionContext("retained", root, createActiveSkillRecipeContext(sources));
+  const ctx = { cwd: root, hasUI: false, ui: { notify() {} }, recipeResolutionContext: context(),
+    requestSelfPrompt() { calls.push("notify"); }, launchRun() { calls.push("launch"); } };
+  const load = () => runtime.loadTools(ctx, ctx.recipeResolutionContext);
+  const invoke = (tool: any) => tool.execute("retained", Object.hasOwn(tool.parameters.properties, "prompt") ? { prompt: "probe" } : {}, undefined, undefined, ctx);
+  const saved = JSON.stringify({ template: "publisher/check" });
+  await writeFile(component, JSON.stringify({ template: "first" }));
+  await writeFile(path, saved);
+  load();
+  const first = host.get("check");
+  snapshots = 0;
+  load();
+  const scanReads = snapshots;
+  snapshots = 0;
+  assert.equal(first, host.get("check"), "a stable scan must not re-register");
+  await invoke(first);
+  const callReads = snapshots;
+  snapshots = 0;
+  assert.equal(runtime.getToolStatus("check")?.callable_now, true);
+  assert.deepEqual([scanReads, callReads, snapshots], [1, 1, 1], "one host inventory per stable scan, call and status");
+  await writeFile(path, JSON.stringify({ template: "publisher/check", disabled: true }));
+  await assert.rejects(invoke(first), /disabled|inactive|changed/i, "before the watcher scan");
+  await writeFile(path, saved);
+  await writeFile(component, JSON.stringify({ template: "second" }));
+  await assert.rejects(invoke(first), /changed|stale/i, "changed dependency before the scan");
+  load();
+  const second = host.get("check");
+  await assert.rejects(invoke(first), /changed|stale/i);
+  await invoke(second);
+  active = [];
+  await assert.rejects(invoke(second), /inactive|stale/i);
+  for (const unavailable of [[], [...skills, { name: "publisher", baseDir: join(root, "shadow") }]]) {
+    ctx.recipeResolutionContext = context(unavailable);
+    load();
+    assert.ok(!active.includes("check"));
+    await assert.rejects(invoke(second), /inactive|stale/i);
+    ctx.recipeResolutionContext = context();
+    load();
+    await assert.rejects(invoke(second), /stale/i, "an older handle cannot revive with the same fingerprint");
+  }
+  await invoke(host.get("check"));
+  for (const raw of [{ template: { native: "notify" } }, { async: true, template: "launch" }]) {
+    await writeFile(path, JSON.stringify(raw));
+    load();
+    const old = host.get("check");
+    await writeFile(path, JSON.stringify({ template: "different" }));
+    await assert.rejects(invoke(old), /changed|stale/i);
+    load();
+    await assert.rejects(invoke(old), /changed|stale/i);
+  }
+  const beforeDisable = host.get("check");
+  const mutation = { ...ctx, recipeResolutionContext: context() };
+  const registry = { configPath: join(root, "config.json"), recipeRoot, reservedToolNames: new Set<string>(),
+    getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; },
+    getToolNameBlocker: runtime.getToolNameBlocker, getTools: runtime.getTools, registerRuntimeTool: runtime.registerRuntimeTool,
+    notify() {} };
+  const toggle = (disabled: boolean) => executeRegisterTool({ name: "check", update: true, disabled }, mutation, registry);
+  await toggle(true);
+  await assert.rejects(invoke(beforeDisable), /disabled|inactive|stale/i);
+  await toggle(false);
+  await assert.rejects(invoke(beforeDisable), /stale/i, "immediate re-enable without a scan must not revive the old handler");
+  const last = host.get("check");
+  host.set("check", { name: "check", sourceInfo: { path: "foreign" } });
+  await assert.rejects(invoke(last), /inactive|stale|collision/i);
+  assert.deepEqual(calls, ["first", "second", "second"]);
+});
+
+test("Registration, status and host schema agree on free inputs with inferred, explicit and mixed defaults", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-inputs-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = join(root, "config.json"), recipeRoot = join(root, "recipes");
+  const ctx = { cwd: root, hasUI: false, ui: { notify() {} },
+    recipeResolutionContext: createRecipeResolutionContext("free-args", root, createActiveSkillRecipeContext([])) };
+  let active: string[] = [];
+  const host = new Map<string, any>();
+  const calls: string[][] = [];
+  const ports = { configPath, recipeRoot, reservedToolNames: new Set<string>(),
+    getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; } };
+  const runtime = createAutoToolsRuntime({
+    ...ports, getAllTools: () => [...host.values()],
+    registerTool: definition => host.set(definition.name, definition),
+    exec: async (_command, args) => {
+      calls.push(args);
+      return { stdout: "ok", stderr: "", code: 0, killed: false };
+    },
+  });
+  const deps = { ...ports, getTools: runtime.getTools, registerRuntimeTool: runtime.registerRuntimeTool,
+    getToolNameBlocker: runtime.getToolNameBlocker, notify: runtime.notify };
+  for (const [name, source, required, optional] of [
+    ["inline", { template: "echo {file} {lang=ru}" }, ["file"], ["lang"]],
+    ["explicit", { template: "echo {file} {lang}", args: "file,lang=ru" }, ["file"], ["lang"]],
+    ["mixed", { template: ["echo {lang=ru}", "echo {lang} {file}"] }, ["lang", "file"], []],
+    ["detached", { async: true, template: "echo {file} {lang=ru}" }, ["file"], ["lang", "run_id", "transport_context"]],
+  ] as const) {
+    const registered = await executeRegisterTool({ name, description: "Input projection", ...source }, ctx, deps);
+    assert.equal(registered.details.callable_now, true);
+    for (const receipt of [registered.details, runtime.getToolStatus(name)]) {
+      assert.deepEqual(receipt?.required_args, required, name);
+      assert.deepEqual(receipt?.optional_args, optional, name);
+    }
+    const schema = host.get(name).parameters;
+    assert.deepEqual(schema.required, required, name);
+    assert.deepEqual(Object.keys(schema.properties).filter(key => !schema.required.includes(key)), optional, name);
+  }
+  runtime.loadTools(ctx, ctx.recipeResolutionContext);
+  assert.deepEqual(runtime.getToolStatus("inline")?.optional_args, ["lang"]);
+  await host.get("inline").execute("no-lang", { file: "doc" }, undefined, undefined, ctx);
+  await host.get("inline").execute("override", { file: "doc", lang: "fr" }, undefined, undefined, ctx);
+  assert.deepEqual(calls, [["doc", "ru"], ["doc", "fr"]]);
+  assert.deepEqual(JSON.parse(await readFile(join(recipeRoot, "inline.json"), "utf8")),
+    { description: "Input projection", template: "echo {file} {lang=ru}" });
+});
+
+test("Read-only tail bindings distinguish caller fallbacks from private import inputs", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pi-actors-tail-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const skills = createActiveSkillRecipeContext([{ name: "actors", baseDir: join(process.cwd(), "skills/actors") }]);
+  const ctx = { cwd: root, recipeResolutionContext: createRecipeResolutionContext("tail", root, skills) };
+  const query = "actors/jsonl-tail", file = "events.jsonl";
+  for (const [name, recipe, free] of [
+    ["fallback", { template: query, defaults: { file } }, true],
+    ["value", { template: query, values: { file } }, true],
+    ["imported", { args: ["lines:int"], imports: { log: { from: query, values: { file } } },
+      template: [{ name: "log" }] }, false],
+  ] as const) {
+    const path = join(root, name + ".json");
+    await writeFile(path, JSON.stringify(recipe));
+    const { tool, diagnostics } = admitUserRecipe(path, ctx.recipeResolutionContext);
+    assert.ok(tool, diagnostics.join("; "));
+    const calls: string[][] = [];
+    const definition = createRuntimeToolDefinition(tool, async (command, args) => {
+      calls.push([command, ...args]);
+      return { stdout: "ok", stderr: "", code: 0, killed: false };
+    });
+    const invoke = (input: object) => definition.execute(name, input, undefined, undefined, ctx);
+    assert.deepEqual(Object.keys(definition.parameters.properties), free ? ["file", "lines"] : ["lines"]);
+    assert.deepEqual(definition.parameters.required, free ? [] : ["lines"]);
+    assert.equal(definition.parameters.additionalProperties, false);
+    await invoke({ lines: 3 });
+    assert.deepEqual(calls, [["tail", "-n", "3", file]]);
+    const override = { lines: 3, file: "other.jsonl" };
+    if (free) {
+      await invoke(override);
+      assert.deepEqual(calls[1], ["tail", "-n", "3", override.file]);
+    } else {
+      await assert.rejects(invoke(override), /Unexpected tool input/);
+      await assert.rejects(invoke({}), /Missing/);
+    }
+    await assert.rejects(invoke({ lines: 3, extra: "unused" }), /Unexpected tool input/);
+    assert.equal(calls.length, free ? 2 : 1);
+    if (!free) {
+      let launches = 0;
+      const detached = createRuntimeToolDefinition({ ...tool, recipe: { ...tool.recipe!, async: true } },
+        async () => { throw new Error("unexpected inline execution"); });
+      assert.deepEqual(Object.keys(detached.parameters.properties), ["lines", "run_id", "transport_context"]);
+      await assert.rejects(detached.execute(name, override, undefined, undefined, { ...ctx,
+        launchRun() { launches++; throw new Error("unexpected launch"); } }), /Unexpected tool input/);
+      assert.equal(launches, 0);
+    }
+  }
+});
+
 test("Published role and project wrappers expose no internal bindings or placeholder types", async t => {
   const root = await mkdtemp(join(tmpdir(), "pi-actors-role-schema-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -340,7 +521,7 @@ test("0.46.1 registration truth journey closes the live Skill-wrapper contradict
       "transport_context",
     ]);
     assert.deepEqual(registration.details.next_actions, [
-      "call tool music_player",
+      "If execution was requested, call tool music_player.",
     ]);
     assert.equal("config" in registration.details, false);
     assert.equal("template" in registration.details, false);

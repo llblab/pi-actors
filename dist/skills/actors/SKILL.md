@@ -95,7 +95,7 @@ Existing recipes win. To keep a default off, use [disable](./references/persiste
 
 ### Request one visible self-prompt
 
-Only the coordinator can request a self-prompt during active work. Call the installed tool with literal `prompt` text. `followUp` waits for settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary.
+Only the coordinator can request a self-prompt during active work. Call the installed tool with literal `prompt` text. `followUp` requires Pi ≥1.1.0; on older hosts leave a checkpoint without claiming continuation. It waits for confirmed non-aborted settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, normally 3000). Check `delay_ms` in the receipt. For `steer`, omit the delay: it targets the next eligible active boundary.
 
 A new accepted request replaces the pending one. Observed input or shutdown cancels it. Hosts without a settled abort flag may miss a late cancellation. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
 

@@ -17,7 +17,7 @@ test("self-prompt: waits for settlement, restarts the full idle delay and consum
   const messages: string[] = [];
   const slot = createSelfPromptDelivery(message => messages.push(message.content), () => false);
   const ctx = { isIdle: () => true, hasPendingMessages: () => false } as never;
-  assert.deepEqual(slot.accept(next, () => true), { accepted: true, delivery: "followUp", delay_ms: 3000, replaced: false });
+  assert.deepEqual(slot.accept(next, () => true), { accepted: true, delivery: "followUp", delay_ms: 3000, replaced: false, requires: "Pi >=1.1.0: agent_settled.aborted=false" });
   t.mock.timers.tick(5000);
   assert.equal(messages.length, 0);
   assert.equal(slot.accept({ ...next, prompt: "replacement" }, () => true).replaced, true);
@@ -262,10 +262,17 @@ for (const variant of ["source", "compiled"]) {
       assert.match(steer.entries[1].content, /\/not-a-command$/);
       assert.equal(fire("turn_end", boundary), undefined);
       assert.equal(statuses.length, 0, "steer is not a new automatic turn");
+      await call(name, { prompt: "no abort evidence" });
+      idle = true;
+      await fire("agent_settled");
+      t.mock.timers.tick(3001);
+      assert.equal(sent.length, 0);
+      assert.equal(statuses.at(-1), undefined);
+      idle = false;
       await call(name, { prompt: "cancel me" });
       assert.equal(statuses.at(-1), "warning:∞1/1");
       idle = true;
-      await fire("agent_settled");
+      await fire("agent_settled", { aborted: false });
       assert.equal(statuses.at(-1), "dim:!3.0s");
       fire("input", { source: "extension", text: "stop" });
       assert.equal(statuses.at(-1), undefined);
@@ -275,7 +282,7 @@ for (const variant of ["source", "compiled"]) {
       assert.equal((await call(alias, { prompt: "one wake" })).details.delay_ms, 60000);
       await assert.rejects(call(name, { prompt: "invalid", delay: 60 }), /milliseconds/);
       idle = true;
-      await fire("agent_settled");
+      await fire("agent_settled", { aborted: false });
       assert.equal(statuses.at(-1), "dim:!60.0s");
       t.mock.timers.tick(59999);
       assert.equal(sent.length, 0);
@@ -290,7 +297,7 @@ for (const variant of ["source", "compiled"]) {
       fire("message_start", { message: { role: "custom", ...sent[0].message } });
       assert.equal(statuses.at(-1), "dim:∞1/1");
       idle = true;
-      await fire("agent_settled");
+      await fire("agent_settled", { aborted: false });
       assert.equal(statuses.at(-1), undefined);
       assert.deepEqual(inventory(), before);
       await assert.rejects(call(name, { prompt: "idle" }), /active work/);
@@ -299,7 +306,7 @@ for (const variant of ["source", "compiled"]) {
         await call(name, { prompt: outcome });
         fire("turn_end", { ...boundary, outcome });
         idle = true;
-        await fire("agent_settled");
+        await fire("agent_settled", { aborted: false });
         t.mock.timers.tick(3001);
         assert.equal(sent.length, 1, outcome);
       }
@@ -313,7 +320,7 @@ for (const variant of ["source", "compiled"]) {
       idle = false;
       await call(name, { prompt: "belongs to old session" });
       idle = true;
-      await fire("agent_settled");
+      await fire("agent_settled", { aborted: false });
       const replacement = { ...ctx, sessionManager: { getSessionId: () => `new-${variant}` } };
       const previous = tools.get(alias);
       await handlers.get("session_start")!({ reason: "new" }, replacement);
@@ -332,7 +339,7 @@ for (const variant of ["source", "compiled"]) {
         await tools.get(name).execute("new-request", { prompt: "pending at quit" }, undefined, undefined, replacement);
         assert.equal(statuses.at(-1), "warning:∞1/1");
         idle = true;
-        await handlers.get("agent_settled")!({}, replacement);
+        await handlers.get("agent_settled")!({ aborted: false }, replacement);
       } finally { await handlers.get("session_shutdown")!({ reason: "quit" }, replacement); }
       t.mock.timers.tick(3001);
       assert.equal(sent.length, 1);

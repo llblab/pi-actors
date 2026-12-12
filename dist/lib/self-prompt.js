@@ -83,7 +83,7 @@ export function createSelfPromptDelivery(send, flushHigherPriority, show) {
         discardSlot();
         pending = { request: { prompt, delivery, delay }, current };
         refresh();
-        return { accepted: true, delivery, replaced, ...(delivery === "followUp" ? { delay_ms: delay ?? MIN_IDLE_MS } : {}) };
+        return { accepted: true, delivery, replaced, ...(delivery === "followUp" ? { delay_ms: delay ?? MIN_IDLE_MS, requires: "Pi >=1.1.0: agent_settled.aborted=false" } : {}) };
     }
     function observeTurn(event, ctx) {
         // A retry can follow an error boundary. Keep an already running indicator

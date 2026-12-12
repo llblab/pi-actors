@@ -31,7 +31,7 @@ A Recipe is part of a Skill, a file in `~/.pi/agent/recipes/` (then it is an age
 
 ## Install
 
-Requires Node.js 22.19.0 or newer and Pi 1.0.0 or newer.
+Requires Node.js 22.19.0 or newer and Pi 1.0.0 or newer. Notify `followUp` needs Pi 1.1.0 or newer for cancellation evidence. On Pi 1.0.x only `steer` can deliver a self-prompt.
 
 From npm:
 

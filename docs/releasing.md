@@ -29,6 +29,8 @@ The installed test “first provider request and post-reload Inspect” runs the
 
 Compare like-for-like host versions. The fixture reports UTF-8 bytes and SHA-256 for the prompt (only agent and Skill roots normalized) and the serialized tool declarations. `rawPromptBytes` includes local path lengths. Only the first `processMs` measures Node process start through first provider entry, including Pi initialization. Use alternating fresh processes on one machine; caches may be warm. Neither timing nor a machine-specific digest is a CI threshold.
 
+Run the installed suite’s `^self-prompt: .* SDK` cases on both locked Pi 1.0.0 and an isolated checkout with matching Pi SDK/TUI ≥1.1.0 peers. The baseline must discard follow-ups without an abort flag; the newer host must wake once after threshold compaction. Both must suppress stale requests across retry and cancellation inside `agent_before_settle`. These scripted-provider tests do not observe private transport queues.
+
 Reference comparison: `1e7ceee` vs `36bcc6e`, archived builds with identical dependencies, Linux, Node 24.21.0, Pi SDK 1.0.0. All three profiles matched by normalized prompt and declaration hash across revisions and reload. The default profile measured 6,142 normalized prompt bytes and 10,803 tool bytes. Six interleaved pairs gave medians of 883 and 899.5 ms respectively (ranges 860–931 and 860–969 ms). This small sample does not establish a performance change.
 
 ## One-time npm Trusted Publisher setup

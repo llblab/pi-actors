@@ -25,7 +25,7 @@ export default function toolRegistryExtension(pi: Pi.ExtensionAPI) {
     if (message.role === "custom" && message.customType === "pi-actors-self-prompt")
       runtime.onSelfPromptStart(message.details, ctx);
   });
-  pi.on("agent_settled", async (event, ctx) => runtime.onAgentSettled(ctx, "aborted" in event && event.aborted === true));
+  pi.on("agent_settled", async (event, ctx) => runtime.onAgentSettled(ctx, "aborted" in event ? event.aborted : undefined));
   pi.on("context", async (event, ctx) => ({
     messages: runtime.onContext(event.messages, ctx) as typeof event.messages,
   }));

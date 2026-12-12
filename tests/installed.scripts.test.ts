@@ -701,7 +701,7 @@ test("source and packed default SDK advertise canonical tools and preserve expli
 });
 
 for (const layout of ["source", "packed"] as const) {
-  test(`self-prompt: ${layout} SDK delivers once across settlement and respects operator input and reload`, async () => {
+  test(`self-prompt: ${layout} SDK gates delivery across input, reload, retry, compaction and late abort`, async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-actors-self-prompt-sdk-"));
     try {
       const packageDir = layout === "source" ? process.cwd() : await preparePackedPackage(root);
@@ -710,8 +710,10 @@ for (const layout of ["source", "packed"] as const) {
       const { stdout } = await execFileAsync(process.execPath, [
         "--import", pathToFileURL(join(process.cwd(), "tests/test-environment.mjs")).href,
         "--experimental-strip-types", join(process.cwd(), "tests/fixtures/self-prompt-sdk.mjs"), packageDir, agentDir, layout,
-      ], { timeout: 35000 });
-      assert.deepEqual(JSON.parse(stdout.trim()), { layout, starts: 5, settlements: 5, step: 11 });
+      ], { timeout: 50000 });
+      const { VERSION } = await import("@earendil-works/pi-coding-agent");
+      const supported = !/^1\.0\./.test(VERSION);
+      assert.deepEqual(JSON.parse(stdout.trim()), { layout, supported, starts: supported ? 10 : 8, settlements: supported ? 9 : 7, step: supported ? 19 : 17 });
     } finally { await rm(root, { recursive: true, force: true }); } // Scripted SDK only, no Run launched.
   });
 }

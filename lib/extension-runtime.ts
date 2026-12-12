@@ -35,7 +35,7 @@ export interface ActorExtensionRuntime {
   onInput(ctx: Pi.ExtensionContext): void;
   onAgentStart(ctx: Pi.ExtensionContext): void;
   onSelfPromptStart(details: unknown, ctx: Pi.ExtensionContext): void;
-  onAgentSettled(ctx: Pi.ExtensionContext, aborted?: boolean): void;
+  onAgentSettled(ctx: Pi.ExtensionContext, aborted?: unknown): void;
   onTurnEnd(event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext): Pi.TurnEndEventResult | undefined;
   onContext(messages: unknown[], ctx: Pi.ExtensionContext): unknown[];
   onSessionShutdown(reason: string, ctx: Pi.ExtensionContext): void;
@@ -259,7 +259,7 @@ export function createActorExtensionRuntime(
     onAgentSettled(ctx, aborted) {
       if (!runUiRuntime.isCurrentSessionContext(ctx)) return;
       const blocked = runUiRuntime.flushCompletionBatch(ctx);
-      selfPrompt.onSettled(ctx, blocked || aborted === true);
+      selfPrompt.onSettled(ctx, blocked || aborted !== false);
     },
     onTurnEnd(event, ctx) {
       if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.observeTurn(event, ctx);

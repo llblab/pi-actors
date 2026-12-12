@@ -937,7 +937,7 @@ export class ActorInspectorOverlay {
     const lines: string[] = [], stripes: number[] = [];
     const markdownTheme = { ...getMarkdownTheme(), codeBlockIndent: "" };
     const detailStripe = Object.keys(value as object).indexOf("detail");
-    const append = (rendered: string[], stripe: number) => {
+    const append = (rendered: readonly string[], stripe: number) => {
       lines.push(...rendered); stripes.push(...rendered.map(() => stripe));
     };
     const metadata = (selected: unknown, stripe: number) => {

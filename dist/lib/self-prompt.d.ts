@@ -12,6 +12,7 @@ export type SelfPromptReceipt = {
     delivery: SelfPrompt["delivery"];
     replaced: boolean;
     delay_ms?: number;
+    requires?: string;
 };
 export type SelfPromptActivity = {
     phase: "waiting" | "running";

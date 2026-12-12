@@ -227,7 +227,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
             if (!runUiRuntime.isCurrentSessionContext(ctx))
                 return;
             const blocked = runUiRuntime.flushCompletionBatch(ctx);
-            selfPrompt.onSettled(ctx, blocked || aborted === true);
+            selfPrompt.onSettled(ctx, blocked || aborted !== false);
         },
         onTurnEnd(event, ctx) {
             if (runUiRuntime.isCurrentSessionContext(ctx))

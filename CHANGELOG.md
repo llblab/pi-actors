@@ -5,8 +5,8 @@
 ## 3.1.0: Declarative Inspector Actions
 
 - `Services`: Music Player exposes playback commands and percentage inputs. Resource Locker exposes claim, acquire, renew, release and stop. Optional-input actions stay available through the tool. Existing Runs keep their launch-time declarations.
-- `Inspector`: Press `a` on Status to choose an explicitly declared action, edit required JSON and review before sending. Confirmation stays bound to the displayed Run and endpoint. Delivery is not handling; check request history instead of automatically retrying an uncertain send.
-- `Control`: Recipes can distinguish actions that need input from those that take none. Runs retain the declaration alongside ordered action names. Changing this contract prevents attachment to an incompatible active singleton. Existing string declarations still work without implying that an action needs no input.
+- `Inspector`: Press `a` on Status to choose an action and edit required JSON. Review the full preview, then press `y` to send once or Esc to cancel. Confirmation stays bound to the displayed Run generation and endpoint. Delivery is not handling; check request history instead of automatically retrying an uncertain send.
+- `Control`: Recipes can distinguish actions that need input from those that take none. Runs retain the declaration alongside ordered action names. Changing this contract prevents attachment to an incompatible active singleton. String-only declarations remain callable through the tool but do not appear in the Actions menu.
 
 ## 3.0.0: Recursive Harness — From Skills to Agent Applications
 

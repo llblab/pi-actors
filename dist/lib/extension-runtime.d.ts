@@ -16,7 +16,9 @@ export interface ActorExtensionRuntime {
         skillPaths: string[];
     } | undefined;
     getRunOwnerId(ctx: Pi.ExtensionContext): string;
-    onAgentSettled(ctx: Pi.ExtensionContext): void;
+    onInput(ctx: Pi.ExtensionContext): void;
+    onAgentStart(ctx: Pi.ExtensionContext): void;
+    onAgentSettled(ctx: Pi.ExtensionContext, aborted?: boolean): void;
     onTurnEnd(event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext): Pi.TurnEndEventResult | undefined;
     onContext(messages: unknown[], ctx: Pi.ExtensionContext): unknown[];
     onSessionShutdown(reason: string, ctx: Pi.ExtensionContext): void;

@@ -304,6 +304,8 @@ function validateRecipeExecutionContext(value) {
     if (!isRecord(value))
         return;
     const node = value;
+    if (Object.hasOwn(node, "notify"))
+        throw new Error("notify must be a standalone Recipe");
     if (node.cwd !== undefined && typeof node.cwd !== "string")
         throw new Error("Recipe cwd must be a string.");
     if (node.stdin !== undefined && typeof node.stdin !== "string")
@@ -765,6 +767,8 @@ function loadDelegatedRecipe(value, currentRecipeFile, stack, options) {
     return config;
 }
 function applyDelegatedRecipeToNode(delegated, overrides = {}) {
+    if (delegated.notify)
+        throw new Error("notify cannot be embedded in a command graph");
     const nodeDefaults = isRecord(overrides.defaults)
         ? overrides.defaults
         : undefined;
@@ -888,6 +892,29 @@ function expandImportNodes(value, imports, options = {}) {
     }
     return value;
 }
+function notificationRecipe(raw, path, parent) {
+    if (Object.keys(raw).some(key => !["description", "defaults", "disabled", "template"].includes(key)) ||
+        (parent ? typeof raw.template !== "string" :
+            !isRecord(raw.template) || raw.template.notify !== true || Object.keys(raw.template).length !== 1)) {
+        throw new Error("notify requires a standalone native template or direct delegation, not Run or command options");
+    }
+    const defaults = raw.defaults ?? {};
+    if (!isRecord(defaults) || Object.keys(defaults).some(key => key !== "delivery" && key !== "after_seconds")) {
+        throw new Error("notify permits only delivery and after_seconds defaults");
+    }
+    const merged = { delivery: "followUp", ...parent?.defaults, ...defaults };
+    const delay = merged.after_seconds;
+    if ((merged.delivery !== "followUp" && merged.delivery !== "steer") ||
+        (delay !== undefined && (merged.delivery !== "followUp" || !["number", "string"].includes(typeof delay) ||
+            !(Number(delay) >= 3 && Number(delay) <= 3600))))
+        throw new Error("Invalid notify defaults");
+    const args = ["prompt:string", "delivery:enum(followUp,steer)", "after_seconds:number"];
+    return {
+        name: getRecipeIdFromPath(path), recipe_dir: dirname(path), notify: true,
+        description: typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : parent?.description,
+        disabled: raw.disabled === true, args, defaults: merged, template: { args },
+    };
+}
 export function readResolvedRecipeConfig(file, stack = [], options = {}) {
     const path = resolveRecipePath(file, stack.length > 0 ? dirname(stack.at(-1)) : Paths.getRecipeRoot());
     if (stack.includes(path)) {
@@ -907,6 +934,8 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
     assertRecipeHasNoDeclaredName(raw);
     RecipeControl.assertRecipeHasNoMailbox(raw);
     assertRuntimeRecipeValuesNotDeclared(raw);
+    if (isRecord(raw.template) && Object.hasOwn(raw.template, "notify"))
+        return notificationRecipe(raw, path);
     assertRecipeArgumentContract(raw);
     if (raw.profile !== undefined)
         CommandTemplates.assertValidCommandTemplateProfile(raw.profile);
@@ -917,6 +946,8 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
         const config = readResolvedRecipeConfig(importPath, [...stack, path], options);
         if (!config)
             throw new Error(`Recipe import not found: ${alias}`);
+        if (config.notify)
+            throw new Error("notify cannot be imported into a command graph; use direct delegation");
         const bindingDefaults = typeof binding === "string" ? undefined : binding.defaults;
         const bindingValues = typeof binding === "string" ? undefined : binding.values;
         assertRecipeDefaultsDeclared(config.args, bindingDefaults, `Recipe import ${alias} default`);
@@ -944,6 +975,8 @@ export function readResolvedRecipeConfig(file, stack = [], options = {}) {
         return undefined;
     const expandedImportsTemplate = expandImportNodes(template, imports, options);
     const delegated = getDirectDelegatedRecipe(expandedImportsTemplate, path, stack, options);
+    if (delegated?.notify)
+        return notificationRecipe(raw, path, delegated);
     const expandedTemplate = delegated
         ? applyDelegatedRecipeToNode(delegated, typeof expandedImportsTemplate === "object" &&
             !Array.isArray(expandedImportsTemplate)

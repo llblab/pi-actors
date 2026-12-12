@@ -14,7 +14,9 @@ export default function toolRegistryExtension(pi) {
     }
     pi.on("session_start", async (event, ctx) => runtime.onSessionStart(ctx, event));
     pi.on("turn_end", (event, ctx) => runtime.onTurnEnd(event, ctx));
-    pi.on("agent_settled", async (_event, ctx) => runtime.onAgentSettled(ctx));
+    pi.on("input", (_event, ctx) => runtime.onInput(ctx));
+    pi.on("agent_start", (_event, ctx) => runtime.onAgentStart(ctx));
+    pi.on("agent_settled", async (event, ctx) => runtime.onAgentSettled(ctx, "aborted" in event && event.aborted === true));
     pi.on("context", async (event, ctx) => ({
         messages: runtime.onContext(event.messages, ctx),
     }));

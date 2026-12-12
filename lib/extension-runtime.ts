@@ -16,6 +16,8 @@ import * as RecipesReferences from "./recipes-references.ts";
 import * as RunUiRuntime from "./run-ui-runtime.ts";
 import * as RunsRetention from "./runs-retention.ts";
 import * as Runtime from "./runtime.ts";
+import { createSelfPromptDelivery, type SelfPrompt } from "./self-prompt.ts";
+import { getProcessDeliveryOwnerId } from "./run-delivery-lineage.ts";
 import * as Temp from "./temp.ts";
 import { readDirectRunDisplayInventory, readDirectRunInventory, type DirectRunInventory, type DirectRunInventoryFilter } from "./runs-index.ts";
 import * as Tools from "./tools.ts";
@@ -30,7 +32,9 @@ export interface ActorExtensionRuntime {
   ): { systemPrompt: string };
   discoverResources(metaUrl: string): { skillPaths: string[] } | undefined;
   getRunOwnerId(ctx: Pi.ExtensionContext): string;
-  onAgentSettled(ctx: Pi.ExtensionContext): void;
+  onInput(ctx: Pi.ExtensionContext): void;
+  onAgentStart(ctx: Pi.ExtensionContext): void;
+  onAgentSettled(ctx: Pi.ExtensionContext, aborted?: boolean): void;
   onTurnEnd(event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext): Pi.TurnEndEventResult | undefined;
   onContext(messages: unknown[], ctx: Pi.ExtensionContext): unknown[];
   onSessionShutdown(reason: string, ctx: Pi.ExtensionContext): void;
@@ -96,7 +100,12 @@ export function createActorExtensionRuntime(
       : Object.freeze({ state: "unavailable", reason: "session_unavailable" });
   let recipeReload: Runtime.RecipeToolReloadWatcher | undefined;
   let runUiRuntime: RunUiRuntime.RunUiRuntime;
+  const selfPrompt = createSelfPromptDelivery(
+    ({ customType, content, display }) => pi.sendMessage({ customType, content, display }, { deliverAs: "followUp", triggerTurn: true }),
+    ctx => runUiRuntime.flushCompletionBatch(ctx),
+  );
   const closeActiveSessionRuntimes = (): void => {
+    selfPrompt.cancel();
     const ownerId = activeRunOwnerId;
     activeRunContext = undefined;
     activeRunOwnerId = undefined;
@@ -129,6 +138,13 @@ export function createActorExtensionRuntime(
             ...(ctx as Record<string, unknown>),
             recipeResolutionContext: getRecipeResolutionContext(original),
             getThinkingLevel: () => pi.getThinkingLevel(),
+            requestSelfPrompt: (request: SelfPrompt) => {
+              if (!direct || getProcessDeliveryOwnerId() || original.isIdle() || original.signal?.aborted ||
+                  original.hasPendingMessages() || !runUiRuntime.isCurrentSessionContext(original)) {
+                throw new Error("Self-prompts require an active coordinator turn without pending input");
+              }
+              return selfPrompt.accept(request, direct.sessionIsCurrent);
+            },
             // Route choice is made by the kernel, never by copied context data or a tool argument.
             launchRun: (params: AsyncRunStartParams, cwd: string, options: AsyncRunStartOptions) => {
               if (!direct) throw new Error("Flat Run launch session is unavailable or changed");
@@ -228,12 +244,22 @@ export function createActorExtensionRuntime(
         return Object.freeze({ isCurrent,
           observeList: () => observeDirectActorInspectorList(binding.root, binding.ownerId, isCurrent, killDirectRun) });
     },
-    onAgentSettled(ctx) {
+    onInput(ctx) {
+      if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.cancel();
+    },
+    onAgentStart(ctx) {
+      if (runUiRuntime.isCurrentSessionContext(ctx)) selfPrompt.onBusy();
+    },
+    onAgentSettled(ctx, aborted) {
       if (!runUiRuntime.isCurrentSessionContext(ctx)) return;
-      runUiRuntime.flushCompletionBatch(ctx);
+      const blocked = runUiRuntime.flushCompletionBatch(ctx);
+      selfPrompt.onSettled(ctx, blocked || aborted === true);
     },
     onTurnEnd(event, ctx) {
-      return runUiRuntime.onTurnEnd(event, ctx);
+      const result = runUiRuntime.onTurnEnd(event, ctx);
+      if (!runUiRuntime.isCurrentSessionContext(ctx)) return result;
+      const steer = selfPrompt.onTurnEnd(event, ctx, !!result);
+      return result ?? steer;
     },
     onContext(messages, ctx) {
       return runUiRuntime.projectContext(messages, ctx);
@@ -262,6 +288,7 @@ export function createActorExtensionRuntime(
       }
     },
     async onSessionStart(ctx, event) {
+      selfPrompt.cancel();
       const ticket = {};
       sessionStartTicket = ticket;
       parentSession = undefined;

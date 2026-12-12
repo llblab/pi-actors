@@ -45,6 +45,8 @@ export interface TemplateRecipeDefinition {
     result_extract?: CommandTemplates.CommandTemplateResultExtract;
 }
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
+    /** Native registered-tool effect. Never execute it as a command graph. */
+    notify?: true;
     name?: string;
     async?: boolean;
     recipe_dir?: string;

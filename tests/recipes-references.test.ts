@@ -1017,6 +1017,7 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
     "actors/command-validate",
     "actors/file-write",
     "actors/jsonl-tail",
+    "actors/notify",
     "actors/recipe-validate",
     "actors/resource-locker",
     "actors/resource-locker-snapshot",
@@ -1028,7 +1029,7 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
   const components = listSkillRecipes(packageSkillContext);
-  assert.equal(components.length, 57);
+  assert.equal(components.length, 58);
   const emptyUserRoot = join(packageRoot, ".qa-empty-user-recipes");
   for (const component of components) {
     const config = readResolvedRecipeConfig(component.file, [], {

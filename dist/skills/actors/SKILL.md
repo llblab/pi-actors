@@ -108,6 +108,10 @@ Then:
 
 Name a tool after what owns the behavior (`audio_transcribe`, `repo_check`). Keep existing names. A name already used by another tool is refused, and `update=true` does not override it.
 
+## One-shot self-prompt
+
+For a visible message back to this same coordinator, explicitly register `actors_tool_register name=actors_notify from=actors/notify` when authorized. Never spawn it. Once callable, use the tool’s own schema. `followUp` waits for settlement and the idle delay; `steer` targets the next eligible active boundary. A new accepted request replaces the pending one. Input or shutdown cancels it. Acceptance does not prove delivery, permit replay or authorize new work. Do not rely on precedence over a transport’s private queue.
+
 ## Run workflow
 
 1. Spawn with the exact Recipe name and the values you own. Only a coordinator session launches: see [launches from inside an Actor](#launches-from-inside-an-actor).
@@ -139,7 +143,7 @@ Recipes stay with the Skill that owns their behavior. Load that Skill for select
 
 | Owner | Recipe families |
 | --- | --- |
-| `actors` | `command-validate`, [`file-write`](./references/recipes.md#named-import-composition), `recipe-validate`, `jsonl-tail`, `run-summary`, `run-state-files`, `run-ops-snapshot`, [`resource-locker` and `resource-locker-snapshot`](./references/services.md#resource-locker) |
+| `actors` | `notify` (registered tool only), `command-validate`, [`file-write`](./references/recipes.md#named-import-composition), `recipe-validate`, `jsonl-tail`, `run-summary`, `run-state-files`, `run-ops-snapshot`, [`resource-locker` and `resource-locker-snapshot`](./references/services.md#resource-locker) |
 | `swarm` | Lens and quorum reviews, research synthesis, architecture, development tasking, readiness, and supporting `subagent-*` components |
 | `project-work` | Repository health, docs maintenance, release readiness/summary, Run reports, and supporting deterministic snapshots |
 | `music-player` | The controlled `playback` singleton |

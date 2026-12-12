@@ -21,6 +21,8 @@ This topology does not require every task to become a subagent. Short work with 
 
 Design notes for [portable Recipe composition bundles and CodeMode interoperability](docs/composition-transport.md) are recorded separately. JSONL bundle loading is not implemented or included in the current UX/AX release; host CodeMode, when available, calls existing tools rather than replacing the Run kernel.
 
+For a visible, one-shot message back to the same coordinator, [actors/notify](docs/template-recipes.md#native-self-prompt) is an opt-in registered tool, not a Run. It creates no per-invocation files. Its acceptance receipt is not a delivery guarantee.
+
 ## Where Recipes Live
 
 A Recipe is part of a Skill, a file in `~/.pi/agent/recipes/` (then it is an agent tool), a file in its `drafts/` folder (a draft), or written on the fly and passed to `actors_spawn` as `template`. There is no separate saved-but-hidden library. See [capability memory](docs/capability-memory.md).

@@ -6,6 +6,8 @@ Active Skills provide maintained execution graphs and service definitions. Skill
 
 ### Repository and delivery
 
+`actors/notify` is a [registered-only self-prompt](template-recipes.md#native-self-prompt), not a command graph or a spawn target.
+
 - `project-work/repo-health` — repository status, recent history, docs surface, trusted validation, and bounded report content.
 - `project-work/docs-maintenance` — documentation consistency evidence and a maintenance plan; it does not edit documentation.
 - `project-work/release-readiness` — gathers evidence for a release version, runs the selected validation command and reviews the results. It does not publish.

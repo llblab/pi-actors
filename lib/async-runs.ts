@@ -309,6 +309,7 @@ function readRecipeFile(
   if (!config) {
     throw new Error(`Template recipe must define template: ${path}`);
   }
+  if (config.notify) throw new Error("notify requires a registered tool; it cannot start a Run");
   if (config.disabled === true) {
     throw new Error(`Template recipe is disabled: ${path}`);
   }

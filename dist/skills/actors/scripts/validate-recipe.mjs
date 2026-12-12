@@ -270,7 +270,8 @@ function validateKnownRecipeKeys(config) {
     visit(value.template, `${path}.template`);
     visit(value.recover, `${path}.recover`);
   };
-  visit(config.template, "template");
+  // The resolver validates the complete native effect before QA.
+  if (config.template?.notify !== true) visit(config.template, "template");
   visit(config.recover, "recover");
   return diagnostics;
 }
@@ -461,7 +462,7 @@ function validateFile(
             },
           }
         : {}),
-      template: templateKind(config.template),
+      template: config.notify ? "notify" : templateKind(config.template),
     };
   } catch (error) {
     return {

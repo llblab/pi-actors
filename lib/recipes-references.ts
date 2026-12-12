@@ -61,6 +61,8 @@ export interface TemplateRecipeDefinition {
 }
 
 export interface TemplateRecipeConfig extends TemplateRecipeDefinition {
+  /** Native registered-tool effect. Never execute it as a command graph. */
+  notify?: true;
   name?: string;
   async?: boolean;
   recipe_dir?: string;
@@ -511,6 +513,7 @@ function validateRecipeExecutionContext(
   }
   if (!isRecord(value)) return;
   const node = value as Record<string, unknown>;
+  if (Object.hasOwn(node, "notify")) throw new Error("notify must be a standalone Recipe");
   if (node.cwd !== undefined && typeof node.cwd !== "string")
     throw new Error("Recipe cwd must be a string.");
   if (node.stdin !== undefined && typeof node.stdin !== "string")
@@ -1090,6 +1093,7 @@ function applyDelegatedRecipeToNode(
   delegated: TemplateRecipeConfig,
   overrides: Record<string, unknown> = {},
 ): CommandTemplateValue {
+  if (delegated.notify) throw new Error("notify cannot be embedded in a command graph");
   const nodeDefaults = isRecord(overrides.defaults)
     ? overrides.defaults
     : undefined;
@@ -1322,6 +1326,29 @@ function expandImportNodes(
   return value;
 }
 
+function notificationRecipe(raw: Record<string, unknown>, path: string, parent?: TemplateRecipeConfig): TemplateRecipeConfig {
+  if (Object.keys(raw).some(key => !["description", "defaults", "disabled", "template"].includes(key)) ||
+      (parent ? typeof raw.template !== "string" :
+        !isRecord(raw.template) || raw.template.notify !== true || Object.keys(raw.template).length !== 1)) {
+    throw new Error("notify requires a standalone native template or direct delegation, not Run or command options");
+  }
+  const defaults = raw.defaults ?? {};
+  if (!isRecord(defaults) || Object.keys(defaults).some(key => key !== "delivery" && key !== "after_seconds")) {
+    throw new Error("notify permits only delivery and after_seconds defaults");
+  }
+  const merged: Record<string, unknown> = { delivery: "followUp", ...parent?.defaults, ...defaults };
+  const delay = merged.after_seconds;
+  if ((merged.delivery !== "followUp" && merged.delivery !== "steer") ||
+      (delay !== undefined && (merged.delivery !== "followUp" || !["number", "string"].includes(typeof delay) ||
+        !(Number(delay) >= 3 && Number(delay) <= 3600)))) throw new Error("Invalid notify defaults");
+  const args = ["prompt:string", "delivery:enum(followUp,steer)", "after_seconds:number"];
+  return {
+    name: getRecipeIdFromPath(path), recipe_dir: dirname(path), notify: true,
+    description: typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : parent?.description,
+    disabled: raw.disabled === true, args, defaults: merged, template: { args },
+  };
+}
+
 export function readResolvedRecipeConfig(
   file: string,
   stack: string[] = [],
@@ -1352,6 +1379,7 @@ export function readResolvedRecipeConfig(
   assertRecipeHasNoDeclaredName(raw);
   RecipeControl.assertRecipeHasNoMailbox(raw);
   assertRuntimeRecipeValuesNotDeclared(raw);
+  if (isRecord(raw.template) && Object.hasOwn(raw.template, "notify")) return notificationRecipe(raw, path);
   assertRecipeArgumentContract(raw as unknown as TemplateRecipeDefinition);
   if (raw.profile !== undefined)
     CommandTemplates.assertValidCommandTemplateProfile(raw.profile);
@@ -1370,6 +1398,7 @@ export function readResolvedRecipeConfig(
       options,
     );
     if (!config) throw new Error(`Recipe import not found: ${alias}`);
+    if (config.notify) throw new Error("notify cannot be imported into a command graph; use direct delegation");
     const bindingDefaults =
       typeof binding === "string" ? undefined : binding.defaults;
     const bindingValues =
@@ -1410,6 +1439,7 @@ export function readResolvedRecipeConfig(
     stack,
     options,
   );
+  if (delegated?.notify) return notificationRecipe(raw, path, delegated);
   const expandedTemplate = delegated
     ? applyDelegatedRecipeToNode(
         delegated,

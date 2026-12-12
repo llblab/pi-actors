@@ -214,9 +214,18 @@ Use `defaults` when callers may override the value. Use `values` for authored co
 
 A Recipe may use another Recipe as its entire template. The delegated Recipe remains authoritative while the wrapper may narrow public arguments, defaults, or selected lifecycle metadata. Singleton Run and Recipe identities remain owned by the delegated singleton; wrappers cannot create alternate service identities.
 
+## Native self-prompt
+
+The root template `{"notify":true}` declares a registered-tool effect instead of a command. Specialize the bundled `actors/notify` with `actors_tool_register name=actors_notify from=actors/notify`. The usual persistence and activation checks apply. No automatic registration. Only `description`, `disabled` and `defaults` accompany this template or its direct wrapper. No Run launch, named imports, child nodes, Control, files, shell expansion or background service. This does not change ordinary Run delivery or Trace attention.
+
+- The tool takes literal nonblank `prompt` text. It appends a visible custom message labeled as agent-originated context, never a user command, new permission or external notification.
+- `delivery` and `after_seconds` may have Recipe defaults. `followUp` waits for full settlement and 3–3600 idle seconds (default 3). A new busy phase resets the delay. `steer` uses the next eligible completed active turn boundary and does not accept a delay or wake an idle session.
+- Accept only during active coordinator work without pending input. One in-memory slot per session; a valid later request replaces it. Input, abort, scope loss, shutdown or reload discards pending work. Give ready Run results precedence. An `accepted` receipt proves only that the slot was set, not presentation or eventual delivery. Do not retry an uncertain send.
+- Native idle and pending checks cannot see a transport's private queue. Do not assume precedence over queued Telegram work or replace an existing scheduler on this evidence alone.
+
 ## Async Runs and Singleton Services
 
-`actors_spawn` runs a Recipe detached whether or not it declares `async: true`. That flag changes invocation of the Recipe as a registered tool: return a Run receipt instead of waiting for an inline result. A detached Run owns its state, output, Trace, and generation-bound terminal evidence.
+`actors_spawn` runs a command Recipe detached whether or not it declares `async: true`. That flag changes invocation of the Recipe as a registered tool: return a Run receipt instead of waiting for an inline result. A detached Run owns its state, output, Trace, and generation-bound terminal evidence.
 
 A singleton Recipe additionally follows these rules:
 

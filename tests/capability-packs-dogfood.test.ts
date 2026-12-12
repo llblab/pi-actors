@@ -137,7 +137,7 @@ test("Package helpers and tool discovery preserve Skill boundaries", async () =>
     runtime.loadTools({ hasUI: false, ui: { notify() {} } });
     assert.deepEqual(registered, ["user-tool"]);
     assert.equal(runtime.getTools().has("music-player/playback"), false);
-    assert.equal(listSkillRecipes(packageContext).length, 57);
+    assert.equal(listSkillRecipes(packageContext).length, 58);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

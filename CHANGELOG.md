@@ -2,6 +2,10 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 2.4.0: One-Shot Self-Prompts
+
+- `Self-prompts`: Explicitly register `actors/notify` to request one visible, session-local message at an active boundary or after settlement and an idle delay. No Run or per-request files. Input cancels pending delivery; acceptance is not delivery confirmation. Private transport queue priority is not established.
+
 ## 2.3.0: Profile Quorums and Verified Stage Handoffs
 
 - `Profile Quorums`: Give `swarm/quorum-review` or `swarm/subagent-quorum` a nonempty `profiles` list to run one vote per entry. Use `models` instead only with a runner that exposes model selection. Invalid voters and ambiguous lists fail before fanout rather than silently repeating a pinned model.

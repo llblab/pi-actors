@@ -1,0 +1,5 @@
+{
+  "description": "Request one visible self-prompt in this session. followUp waits for full settlement and an idle delay (3–3600 s); steer uses the next active boundary. User input cancels pending delivery; a new request replaces it. Acceptance is not delivery or new authority.",
+  "template": { "notify": true },
+  "defaults": { "delivery": "followUp" }
+}

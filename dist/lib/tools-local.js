@@ -129,6 +129,14 @@ export function createRuntimeToolDefinition(cfg, exec) {
         if (requiredArgs.has(arg))
             required.push(arg);
     }
+    if (cfg.recipe?.notify) {
+        paramSchema.prompt = Schema.stringSchema("Nonblank text for this session; not user input or a slash command.");
+        paramSchema.delivery = { ...paramSchema.delivery, description: "followUp after settlement or steer at an active boundary.",
+            default: cfg.defaults.delivery };
+        paramSchema.after_seconds = { type: "number", minimum: 3, maximum: 3600,
+            description: `Idle delay for followUp only (default ${cfg.defaults.after_seconds ?? 3} s); omit for steer.` };
+        required.splice(0, required.length, "prompt");
+    }
     if (isAsyncRecipe && !isSingletonRecipe)
         paramSchema.run_id = Schema.stringSchema("Optional exact Run name, single-use within this session; omit it to get <recipe>-<ordinal>.");
     if (isAsyncRecipe) {
@@ -159,6 +167,18 @@ export function createRuntimeToolDefinition(cfg, exec) {
                 };
                 if (!isAsyncRecipe)
                     requireReadableSource();
+                if (cfg.recipe?.notify) {
+                    if (signal?.aborted || !ctx.requestSelfPrompt)
+                        throw new Error("Self-prompt delivery unavailable");
+                    const input = params;
+                    const delivery = input.delivery ?? cfg.defaults.delivery;
+                    const delay = input.after_seconds ?? (delivery === "followUp" ? cfg.defaults.after_seconds : undefined);
+                    const details = ctx.requestSelfPrompt({
+                        prompt: input.prompt, delivery,
+                        ...(delay !== undefined ? { after_seconds: Number(delay) } : {}),
+                    });
+                    return { content: [{ type: "text", text: ToolsResponse.compactYamlDocument(details) }], details };
+                }
                 if (isAsyncRecipe) {
                     const input = params;
                     const { run_id, transport_context, ...values } = input;

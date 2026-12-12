@@ -4,6 +4,8 @@
 
 This is the design direction, not a claim about what is installed today. For working syntax see [Recipes](template-recipes.md), for current exposure see [Tool Registry](tool-registry.md), and for outstanding decisions and acceptance tests see [the backlog](../BACKLOG.md#8-self-hosting-and-portable-agent-applications).
 
+A **Recursive Harness** lets agents use existing capabilities to build, test and improve others. Self-hosting is one example: the registration tool itself comes from a Recipe. Composition can expand what an agent knows how to do, never what it is authorized to do.
+
 ## Start with the smallest useful capability
 
 A Skill can teach judgement without running anything. When a step becomes deterministic, put it in a standalone script or use a command that already exists. The script owns the domain logic. A Recipe makes the operation discoverable, parameterizable and reusable. Binding the Recipe gives the agent a named tool. Only operations that depend on the coordinator itself need the kernel.
@@ -35,6 +37,8 @@ Consider a Skill with `scripts/convert.py`, a CLI that accepts two paths and cre
 With a compatible executor and the Skill active, `actors_tool_register name=document_convert from=document-converter/convert` installs a thin delegation. A pipeline can import the same component. A human-facing app could invoke the same program without constructing an agent session. The standalone script requires its own dependencies; a Recipe needs a compatible executor; a bound Pi tool needs the host. Do not impose the last dependency on the first two.
 
 Real examples range from [a system command](../skills/actors/recipes/jsonl-tail.json) to [a script-backed pipeline step](../skills/actors/recipes/file-write.json) and [a composed subagent](../skills/swarm/recipes/subagent.json). The [music player](../skills/music-player/SKILL.md) illustrates separate agent and human controls sharing domain behavior. A view is not a second service owner.
+
+The [save-message example](../skills/actors/references/recipes.md#named-import-composition) exercises these boundaries with real files. Its [journey test](../tests/agent-journeys.test.ts) copies only the writer into a scratch directory, feeds it the same bytes the pipeline sends on stdin (including the evidence reference), then compares the CLI result with a one-off Recipe and a registered tool. Both agent paths import the same writer. All three must agree on the file, byte count and refusal to overwrite. Registration adds a name, not a second implementation.
 
 An experiment may become a reviewed draft, a user tool, a maintained Skill component and eventually a default. Promotion is an explicit decision at each boundary, not a usage counter or a model-driven background process. A portable script remains useful even if no promotion ever happens.
 

@@ -191,7 +191,7 @@ Scope: `actors/notify` provides visible session-local delivery, independent of d
 
 ### N1 — Delivery contract and acceptance
 
-- [ ] **N1.2a — Verify private transport priority before adoption.** The current `pi-telegram` public contract keeps queue admission and dispatch gates private. A Pi input hook sees dispatched messages, not work still waiting inside the bridge. Establish an owner-supported coordination boundary before claiming priority over such work. Exercise queued and interrupted turns including slow reply finalization, with no duplicate, stale or misrouted wake or reply. Live Telegram checks and reload require separate authorization.
+- [ ] **N1.2a — Future transport integration: verify priority before replacing a scheduler.** The current `pi-telegram` public contract keeps queue admission and dispatch gates private. A Pi input hook sees dispatched messages, not work still waiting inside the bridge. Establish an owner-supported coordination boundary before claiming priority over such work. Exercise queued and interrupted turns including slow reply finalization, with no duplicate, stale or misrouted wake or reply. Live Telegram checks and reload require separate authorization.
 - [ ] **N1.3 — Investigate ephemeral execution separately (research only).** Determine whether workloads beyond in-memory notification need asynchronous execution without per-Run files. Compare existing inline tools and durable Runs for cancellation, bounded output, inspection, recovery and explicit artifacts. Report trade-offs and a concrete use case or recommend no change. Do not select a flag, change defaults or make this a prerequisite for `notify`.
 
 ### N2 — Optional provider interoperability
@@ -205,7 +205,6 @@ Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship usef
 
 ### H3 — Earn composition through applications
 
-- [ ] **H3.1 — Standalone Skill proof.** Use an existing script-backed Skill to demonstrate CLI without Pi, a one-off Recipe, a bound tool and use as a component. Compare outputs and refusal behavior on identical disposable inputs. Verify no script dependency on the registry, no extra model, no installation needed for one-off use. Keep the optional human view independent.
 - [ ] **H3.2 — Specialization inquiry.** Compare existing `args`, `defaults`, `values` and import binding on a real recurring read-only query. Prove public free inputs equal accepted inputs including direct calls. Do not change global precedence. Reject or defer fixed binding if it cannot be enforced without a new contract.
 - [ ] **H3.3 — Control specialization gate.** Only after H3.2 and a concrete service need, review a fixed action against target substitution, generation replacement, host exclusion and partial effects. No action alias, new graph effect or authority expansion without explicit adoption and negative SDK evidence.
 - [ ] **H3.4 — Installation policy.** Compare the existing starter list with ordinary distribution-owned wrapper files only if an independent consumer needs them. Preserve user ownership, filtered Skills and one registry. Reject a second discovery/fallback mechanism.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -227,7 +227,7 @@ test("Agent Journeys A-D preserve one-off, persistent, degraded, and unavailable
   throwFixtureErrors(errors);
 });
 
-test("Recipe authoring example saves the message with evidence and refuses overwrite", { timeout: 10_000 }, async t => {
+test("Recipe authoring example saves the message with evidence and refuses overwrite", { timeout: 30_000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-actors-authoring-")));
   const actors = fileURLToPath(new URL("../skills/actors/", import.meta.url));
   const capture = captureFixtureBirths(t), entries: { birth: FixtureBirth; path: string }[] = [];
@@ -244,8 +244,11 @@ test("Recipe authoring example saves the message with evidence and refuses overw
       recipeResolutionContext: createRecipeResolutionContext(owner, root, createActiveSkillRecipeContext([{ name: "actors", baseDir: actors }])) };
     const spawn = createSpawnToolDefinition();
     const recipePath = invocation[1];
-    async function launch(id: string, expectedCode: number, inputs = values) {
-      const receipt = await spawn.execute(id, { recipe: recipePath, values: inputs }, undefined, undefined, context);
+    async function launch(id: string, expectedCode: number, inputs = values, bound?: ReturnType<typeof createSpawnToolDefinition>) {
+      const receipt = bound
+        ? await bound.execute(id, inputs, undefined, undefined, context)
+        : await spawn.execute(id, { recipe: recipePath, values: inputs }, undefined, undefined, context);
+      assert.equal(receipt.details.launch_kind, bound ? "tool" : "spawn");
       const path = join(receipt.details.state_dir, "result.json");
       const entry = { path, birth: bindFixtureBirth(capture.births, receipt.details.pid) };
       entries.push(entry);
@@ -258,12 +261,53 @@ test("Recipe authoring example saves the message with evidence and refuses overw
       assert.equal(result.code, expectedCode, "accepted Recipe outcome");
       return receipt.details.state_dir;
     }
-    await launch("first", 0);
     const target = join(root, values.report);
     const expected = "Hello from a Recipe.\nACTOR_EVIDENCE_REF: steps.json#command-001";
+    // Replay the exact bytes that the named import receives, including Run evidence.
+    // The isolated CLI has no Skill, package imports, registry or inherited Node loader.
+    const script = join(root, "standalone.mjs");
+    await writeFile(script, await readFile(join(actors, "scripts", "file-write.mjs")));
+    const cli = (input: string) => spawnSync(process.execPath, [script, values.report], {
+      cwd: root, input, encoding: "utf8", env: { SystemRoot: process.env.SystemRoot },
+    });
+    const direct = cli(expected);
+    assert.equal(direct.status, 0, direct.stderr);
+    const output = JSON.parse(direct.stdout);
+    assert.deepEqual(output, { path: target, mode: "create", bytes: Buffer.byteLength(expected), written: true });
+    const duplicate = cli("Do not overwrite.");
+    assert.equal(duplicate.status, 1);
+    assert.match(duplicate.stderr, /File already exists:/);
+    assert.equal(await readFile(target, "utf8"), expected);
+    await rm(target);
+    const recipeRoot = join(root, "recipes");
+    await mkdir(recipeRoot);
+    const first = await launch("first", 0);
+    assert.deepEqual(JSON.parse(await readFile(join(first, "stdout.txt"), "utf8")), output);
+    assert.deepEqual(await readdir(recipeRoot), []);
     assert.equal(await readFile(target, "utf8"), expected);
     const failed = await launch("duplicate", 1, { ...values, text: "Do not overwrite." });
-    assert.match(await readFile(join(failed, "stderr.txt"), "utf8"), /File already exists:/);
+    assert.ok((await readFile(join(failed, "stderr.txt"), "utf8")).includes(duplicate.stderr.trim()));
+    assert.equal(await readFile(target, "utf8"), expected);
+    await rm(target);
+
+    const definitions = new Map<string, any>();
+    let active: string[] = [];
+    const host = { configPath: join(root, "registry.json"), recipeRoot, reservedToolNames: new Set<string>(),
+      getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; } };
+    const runtime = createAutoToolsRuntime({ ...host, getAllTools: () => [...definitions.values()],
+      registerTool: tool => definitions.set(tool.name, tool),
+      exec: async () => { throw new Error("The bound pipeline must run asynchronously"); } });
+    const registered = await executeRegisterTool({ name: "save_message", from: recipePath }, context, {
+      ...host, notify() {}, getToolNameBlocker: runtime.getToolNameBlocker, getTools: runtime.getTools,
+      registerRuntimeTool: runtime.registerRuntimeTool,
+    });
+    assert.equal(registered.details.callable_now, true);
+    const tool = definitions.get("save_message");
+    assert.ok(tool);
+    const saved = await launch("bound", 0, values, tool);
+    assert.deepEqual(JSON.parse(await readFile(join(saved, "stdout.txt"), "utf8")), output);
+    const refused = await launch("refused", 1, { ...values, text: "Do not overwrite." }, tool);
+    assert.ok((await readFile(join(refused, "stderr.txt"), "utf8")).includes(duplicate.stderr.trim()));
     assert.equal(await readFile(target, "utf8"), expected);
   } catch (error) { errors.push(error); }
   finally {

@@ -874,20 +874,24 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
   } finally {
     if (hadGemini) process.env.GEMINI_API_KEY = priorGemini;
     else delete process.env.GEMINI_API_KEY;
-    const settleErrors: unknown[] = [];
-    await Promise.allSettled(entries.map(async ({ birth }) => {
+    // A closed runner's PID may be occupied again during the remaining journeys.
+    // Wait concurrently on disposable observations; never signal or trust historical absence.
+    const settlementModule = "./fixtures/sdk-runner-settlement.mjs";
+    const settled = await Promise.allSettled(entries.map(async ({ birth }) => {
       await birth.closed;
-      try { requireFreshFixtureAbsence(birth); } catch (error) { settleErrors.push(error); }
+      const { settleCapturedRunner } = await import(settlementModule);
+      await settleCapturedRunner({ pid: birth.pid }, () => {});
     }));
+    for (const result of settled) if (result.status === "rejected") errors.push(result.reason);
     try { capture.restore(); } catch (error) { errors.push(error); }
-    if (!errors.length && !settleErrors.length) {
+    if (!errors.length) {
       try {
         assert.equal(entries.length, capture.births.length, "Unbound runner births; retaining fixture root");
+        for (const { birth } of entries) requireFreshFixtureAbsence(birth);
         await rm(root, { force: true, recursive: true });
       } catch (error) { errors.push(error); }
     }
-    if (errors.length || settleErrors.length) t.diagnostic(`Subagent journey fixture retained: ${root}`);
-    errors.push(...settleErrors);
+    if (errors.length) t.diagnostic(`Subagent journey fixture retained: ${root}`);
   }
   throwFixtureErrors(errors);
 });

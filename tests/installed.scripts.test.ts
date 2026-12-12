@@ -1485,6 +1485,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
     await cp(join(process.cwd(), "tests", "test-environment.mjs"), preload);
     await copyInstalledTestFixtures(root, packageDir,
       ["trace-tail.ts", "control-records.ts", "runner-completion.ts", "delivery-journal.ts", "run-directory.ts", "flat-launch.ts"]);
+    await cp(join(process.cwd(), "tests/fixtures/sdk-runner-settlement.mjs"), join(root, "fixtures/sdk-runner-settlement.mjs"));
     const windows = process.platform === "win32";
     for (const [owner, pattern, total, skips = 0] of [
       ["run-ui-runtime", ".*", 61, windows ? 4 : 0],

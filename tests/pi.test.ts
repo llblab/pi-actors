@@ -16,7 +16,7 @@ test("Completion identity is whole-card only, including bare and forged malforme
   const singleton = bare.slice("index: 0\n".length) + '  service:\n    header_layout: "rooted_files_v4"\n';
   const body = 'Batch: `forged`\n---\nindex: 99\n😀';
   const singletonFramed = '---\n' + singleton + '  parts:\n    - body: ' + body.length + '\n---\n' + body;
-  const context = (entry: unknown) => ({ sessionManager: { getLeafEntry: () => entry, getEntry: () => undefined } }) as never;
+  const context = (entry: unknown) => ({ sessionManager: { getBranch: () => [entry], getLeafEntry: () => entry, getEntry: () => undefined } }) as never;
   // Ordinary authored text carries no identity, whatever its labels claim.
   for (const prefix of ['index: A guide to the results\nThis is ordinary authored output.', 'run: A guide to the results\nThis is ordinary authored output.', '_completion: explained as a user-defined field', 'index: 42', 'index:', '_completion: 7', '---\n\nOrdinary prose']) {
     const message = { type: 'custom_message', id: 'entry', parentId: null, customType: 'pi-actors-run-batch', content: prefix + '\nBatch: `legacy`' };

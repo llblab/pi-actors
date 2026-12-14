@@ -26,20 +26,20 @@ export type SessionChronology = Readonly<{
 })>;
 export type ActiveSessionEntryMatch = "present" | "conflict" | undefined;
 export interface ActiveSessionEntryEvidence {
-    examinedBytes: number;
     examinedEntries: number;
     reason?: string;
     status: "present" | "absent" | "conflict" | "unknown";
 }
 export interface ActiveSessionEntryEvidenceInput {
-    getEntry(id: string): unknown;
-    leaf: unknown;
+    entries: readonly unknown[];
     match(entry: Record<string, unknown>): ActiveSessionEntryMatch;
-    maxBytes?: number;
-    maxEntries?: number;
 }
-/** Walk only the active parent chain under exact entry and byte ceilings. */
-export declare function inspectBoundedActiveSessionEntries(input: ActiveSessionEntryEvidenceInput): ActiveSessionEntryEvidence;
+/**
+ * Inspect the host-materialized active branch from leaf to root. Only entry
+ * identity and caller-selected fields are read; bodies are never parsed,
+ * serialized or copied, and long sessions are not truncated to a fixed window.
+ */
+export declare function inspectActiveSessionEntries(input: ActiveSessionEntryEvidenceInput): ActiveSessionEntryEvidence;
 /** Retract a UTF-16 cut only when it would bisect a pair; do not repair source text. */
 export declare function scalarAlignedPrefixLength(text: string, end: number): number;
 export declare function redactSessionEvidenceValue(value: unknown, maxTextChars?: number, seen?: WeakSet<object>): unknown;

@@ -265,9 +265,8 @@ export function inspectRunCompletionBatchSessionEvidence(
   input: { batchId: string; content: string },
 ): SessionEvidence.ActiveSessionEntryEvidence {
   let unidentifiedRecord = false;
-  const evidence = SessionEvidence.inspectBoundedActiveSessionEntries({
-    getEntry: (id) => ctx.sessionManager.getEntry(id),
-    leaf: ctx.sessionManager.getLeafEntry(),
+  const evidence = SessionEvidence.inspectActiveSessionEntries({
+    entries: ctx.sessionManager.getBranch(),
     match: (entry) => {
       const batch = completionBatchMessage(entry);
       if (batch && "malformed" in batch) { unidentifiedRecord = true; return undefined; }
@@ -286,9 +285,8 @@ export function inspectRunSteerSessionEvidence(
   refuseUnidentified = false,
 ): SessionEvidence.ActiveSessionEntryEvidence {
   let unidentifiedRecord = false;
-  const evidence = SessionEvidence.inspectBoundedActiveSessionEntries({
-    getEntry: (id) => ctx.sessionManager.getEntry(id),
-    leaf: ctx.sessionManager.getLeafEntry(),
+  const evidence = SessionEvidence.inspectActiveSessionEntries({
+    entries: ctx.sessionManager.getBranch(),
     match: (entry) => {
       const steer = steerMessage(entry);
       if (refuseUnidentified && !steer && (entry as Record<string, unknown>).customType === RUN_STEER_CUSTOM_TYPE) unidentifiedRecord = true;

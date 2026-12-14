@@ -4,7 +4,7 @@ import * as SessionEvidence from "../lib/session-evidence.ts";
 import { SESSION_EVIDENCE_MAX_BYTES, SESSION_EVIDENCE_MAX_TURNS } from "../lib/limits.ts";
 
 import {
-  inspectBoundedActiveSessionEntries,
+  inspectActiveSessionEntries,
   redactSessionEvidenceValue,
 } from "../lib/session-evidence.ts";
 
@@ -153,38 +153,46 @@ test("Recorded turn detail follows the last branch and correlates redacted resul
   assert.equal(SessionEvidence.projectRecordedAgentMetadata(source + "{malformed", policy.metadataUnredacted), undefined);
 });
 
-test("bounded active session evidence distinguishes presence absence and uncertainty", () => {
-  const entries = new Map<string, Record<string, unknown>>([
-    ["root", { id: "root", parentId: null, type: "message" }],
-    ["batch", { id: "batch", parentId: "root", type: "custom_message" }],
-    ["leaf", { id: "leaf", parentId: "batch", type: "message" }],
-  ]);
-  const inspect = (matchId: string, maxEntries = 10) =>
-    inspectBoundedActiveSessionEntries({
-      getEntry: (id) => entries.get(id),
-      leaf: entries.get("leaf"),
-      match: (item) => item.id === matchId ? "present" : undefined,
-      maxEntries,
-    });
-  assert.deepEqual(inspect("batch").status, "present");
-  assert.deepEqual(inspect("missing").status, "absent");
-  assert.deepEqual(inspect("root", 1).status, "unknown");
-  assert.match(inspectBoundedActiveSessionEntries({
-    getEntry: () => undefined,
-    leaf: { content: "x".repeat(10_000), id: "large", parentId: null },
-    match: () => undefined,
-    maxBytes: 128,
-  }).reason ?? "", /inspection bound/);
-
-  entries.set("batch", { id: "batch", parentId: "missing" });
-  assert.match(inspect("missing").reason ?? "", /parent is unavailable/);
-  entries.set("batch", { id: "batch", parentId: "leaf" });
-  assert.match(inspect("missing").reason ?? "", /cycle/);
-  assert.equal(inspectBoundedActiveSessionEntries({
-    getEntry: () => undefined,
-    leaf: { id: "conflict", parentId: null },
+test("active session branch evidence distinguishes presence absence and uncertainty across long branches", () => {
+  const branch = [
+    { id: "root", parentId: null, type: "message" },
+    { id: "batch", parentId: "root", type: "custom_message" },
+    { id: "leaf", parentId: "batch", type: "message" },
+  ];
+  const inspect = (entries: readonly unknown[], matchId: string) => inspectActiveSessionEntries({
+    entries,
+    match: (item) => item.id === matchId ? (item.type === "custom_message" ? "present" : "conflict") : undefined,
+  });
+  assert.deepEqual(inspect(branch, "batch"), { examinedEntries: 2, status: "present" });
+  assert.deepEqual(inspect(branch, "missing"), { examinedEntries: 3, status: "absent" });
+  assert.deepEqual(inspect([], "missing"), { examinedEntries: 0, status: "absent" });
+  const conflict = inspectActiveSessionEntries({
+    entries: [{ id: "conflict", parentId: null }],
     match: () => "conflict",
-  }).status, "conflict");
+  });
+  assert.deepEqual(conflict, { examinedEntries: 1, status: "conflict" });
+
+  const long = Array.from({ length: 400 }, (_, index) => ({
+    id: `entry-${index}`,
+    parentId: index === 0 ? null : `entry-${index - 1}`,
+    type: "message",
+    content: "x".repeat(10_000),
+  }));
+  assert.deepEqual(inspect(long, "missing"), { examinedEntries: 400, status: "absent" });
+  assert.deepEqual(inspect(long, "entry-0"), { examinedEntries: 400, status: "conflict" });
+
+  for (const [entries, reason] of [
+    [[{ id: "broken", parentId: "missing" }], /parent is unavailable/],
+    [[{ id: "root", parentId: null }, { id: "broken", parentId: "missing" }], /parent chain is inconsistent/],
+    [[{ id: "root", parentId: null }, { id: "root", parentId: "root" }], /cycle/],
+    [[{ parentId: null }], /entry id is malformed/],
+    [[null], /entry is malformed/],
+  ] as const) {
+    const result = inspectActiveSessionEntries({ entries, match: () => undefined });
+    assert.equal(result.status, "unknown");
+    assert.match(result.reason ?? "", reason);
+  }
+  assert.equal(inspectActiveSessionEntries({ entries: null as never, match: () => undefined }).status, "unknown");
 });
 
 test("session evidence redaction handles nested values and circular objects", () => {

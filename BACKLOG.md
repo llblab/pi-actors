@@ -6,10 +6,30 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
+- **Highest priority — Notify and completion delivery reliability:** R1.1–R3.2 in section 0. Decouple Notify from blocked Run delivery, align loop delivery semantics, make blocked causes observable, stabilize the placement fixture and decide recovered-batch age handling before other backlog work.
 - **3.1.0 — Declarative Inspector actions:** U1.8 owns the live Status Actions check; section 1 owns release verification. Keep aliases (H3.3), S1 and supervision separate.
 - **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
+
+## 0. Notify and completion delivery reliability — highest priority
+
+Operator-prioritized follow-up to 3.1.1. Outcome: autonomous loops keep running independently of blocked Run-delivery state, their delivery mode and blocking causes are explicit and observable, and the release gate no longer flakes on the SDK placement fixture. The `notify` domain contract remains section 7.
+
+### R1 — Decouple self-prompt delivery from Run delivery
+
+- [ ] **R1.1 — Blocked Run completion state must not suppress self-prompts.** Suppress a pending `steer`/`followUp` only by actual higher-priority delivery, observed input, abort, scope loss or shutdown, never by a blocked, conflicting or unknown completion batch or a merely deferred idle flush. Preserve existing completion/steer journal and acceptance contracts; make the precedence explicit in docs. Verify: pending steer/followUp still delivers with `conflict`/`unknown` completion evidence, and a delivered completion/steer still yields as before.
+- [ ] **R1.2 — Decide cancel versus defer on delivered higher-priority Run messages.** Decide whether a loop checkpoint should survive a delivered Run completion/steer turn instead of being discarded. If defer is chosen, preserve one pending slot, operator-input cancellation, no duplicate/stale wake and exact delivery evidence. Verify with an SDK scripted-provider turn where a completion batch and a self-prompt coincide.
+
+### R2 — Explicit loop delivery semantics
+
+- [ ] **R2.1 — Align `steer` versus `followUp` for autonomous loops.** State once, in the owning Skill/tool guidance and operator prompt wording, that deferred loops use `followUp` (default 3000 ms after settlement) and `steer` is for urgent checkpoints during active work. Remove the ambiguous "omit for steer" schema wording so omitting `delivery` clearly selects `followUp`; test schema/description/Skill parity. Decide whether steer needs a distinct visible counter/status rather than borrowing the followUp streak.
+- [ ] **R2.2 — Make pending self-prompt and blocking reasons observable.** Surface whether a self-prompt is pending/running/countdown, and why it was suppressed or blocked, through `actors_inspect`/status and durable diagnostics instead of one transient UI warning; investigate exposing self-prompt status outside the TUI as a separate transport-owned capability without leaking private queues. Verify: reload preserves the explanation; blocked completion evidence names the blocking batch and whether Notify is affected.
+
+### R3 — Recovery polish and release-gate stability
+
+- [ ] **R3.1 — Harden the SDK placement fixture against idle completion flushes.** Remove the timing race where a background idle completion flush invokes the fixture's steer-only `sendMessage` assertion on slower Windows/macOS runners. Isolate fixture timers/idle or explicitly admit the expected completion followUp without weakening product idle-delivery behavior; verify repeated Windows/macOS runs.
+- [ ] **R3.2 — Decide age disclosure for recovered pending completion batches.** A recovered pending batch can surface days later after reload. Preserve no-loss recovery, and decide whether to annotate age/staleness or merge it with a newer completion epoch; verify saved batch identity/content and exact-once acceptance remain unchanged.
 
 ## 1. Release verification
 

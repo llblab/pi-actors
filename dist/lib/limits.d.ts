@@ -35,8 +35,6 @@ export declare const RUN_DELIVERY_MODEL_MAX_BYTES: number;
 export declare const RUN_COMPLETION_MEMBER_MAX_ARTIFACTS = 16;
 export declare const RUN_COMPLETION_MODEL_MAX_BYTES: number;
 export declare const RUN_DELIVERY_RECEIPT_LIMIT = 128;
-export declare const RUN_DELIVERY_SESSION_MAX_ENTRIES = 256;
-export declare const RUN_DELIVERY_SESSION_MAX_BYTES: number;
 export declare const RUN_DELIVERY_STEER_MAX_ENVELOPES = 64;
 export declare const RUN_DELIVERY_STEER_MAX_BYTES: number;
 /** Distinct launch requests one Actor Run may pass to its coordinator, and the request text shown with each. */

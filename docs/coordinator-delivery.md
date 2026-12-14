@@ -79,7 +79,7 @@ The runner binds one file per result: `stdout.txt` for a successful Run, and `st
 
 Steer envelopes already store complete content. Both attention and steer now have one canonical new-message formatter with no presentation selector; the redundant legacy formatting branches/path/body helpers are removed where no retained-data consumer needs them. Existing steer identity is reused before formatting and saved content bypasses the formatter in every pending/queued/presented recovery path.
 
-Completion and steer acknowledgments intentionally differ. An active completion overlay remains pending until exact model context or bounded active-session evidence proves its committed entry. Successful idle `sendMessage()` acceptance finalizes an ordinary completion batch immediately; durable queued phase also proves acceptance. Both paths mark members through the existing terminal-handled authority, so a missed context callback cannot block every later epoch. Urgent steer still requires exact model-context presentation. After acceptance, a missing member does not invalidate acceptance or authorize a Run-local marker on a replacement generation.
+Completion and steer acknowledgments intentionally differ. An active completion overlay remains pending until exact model context or active-branch entry evidence proves its committed entry. Successful idle `sendMessage()` acceptance finalizes an ordinary completion batch immediately; durable queued phase also proves acceptance. Both paths mark members through the existing terminal-handled authority, so a missed context callback cannot block every later epoch. Urgent steer still requires exact model-context presentation. After acceptance, a missing member does not invalidate acceptance or authorize a Run-local marker on a replacement generation.
 
 ## Completion Streams: Adopted Contract
 
@@ -144,7 +144,7 @@ It excludes:
 
 Candidates sort by terminal timestamp, then stable Run identity, then `run_instance_id`. Replacement generations with the same logical Run id remain distinct internal members.
 
-While Pi is active, candidates remain durable until the next completed `turn_end`; watchers do not enqueue ordinary terminal follow-ups into the native message queue. The boundary itself reads current Run state, so a missed watcher cannot make the next step stale. A flush snapshots eligible candidates into one immutable batch. While acceptance is pending, newer terminals stay unhandled for the next bounded completion epoch.
+While Pi is active, candidates remain durable until the next completed `turn_end`; watchers do not enqueue ordinary terminal follow-ups into the native message queue and do not admit a pending batch that cannot be delivered while the run is active. The boundary itself reads current Run state, so a missed watcher cannot make the next step stale. A flush snapshots eligible candidates into one immutable batch. While acceptance is pending, newer terminals stay unhandled for the next bounded completion epoch.
 
 ## Batch Flush
 
@@ -185,21 +185,21 @@ Capture copies the declared names and paths without reading their targets. The [
 
 ## Acceptance, Presentation, And Recovery
 
-Returning boundary drafts is a proposal, not an SDK receipt. An active completion batch advances through queued acceptance to finalization only when exact model-bound `context` or a bounded active-session parent-chain read proves the committed entry. If another extension replaces or invalidates the proposed draft chain, the absent batch remains pending and can retry with the same identity. Idle delivery advances immediately after `sendMessage()` returns. Acceptance marks every still-present member generation terminal-handled and retains a bounded owner receipt. The `context` lifecycle adapter also deduplicates completion envelopes and handles exact urgent-steer presentation; presented steer writes `delivery.steer_presented` in the exact Run generation.
+Returning boundary drafts is a proposal, not an SDK receipt. An active completion batch advances through queued acceptance to finalization only when exact model-bound `context` or an active-branch entry read proves the committed entry. If another extension replaces or invalidates the proposed draft chain, the absent batch remains pending and can retry with the same identity. Idle delivery advances immediately after `sendMessage()` returns. Acceptance marks every still-present member generation terminal-handled and retains a bounded owner receipt. The `context` lifecycle adapter also deduplicates completion envelopes and handles exact urgent-steer presentation; presented steer writes `delivery.steer_presented` in the exact Run generation.
 
 The generation-fenced Trace marker prevents a retained historical steer from replaying after bounded owner receipts rotate: suffix compaction cannot retain the older steer while discarding its newer presentation marker. A missing or replaced Run cannot replay the original generation, and no marker is written into its replacement.
 
 Recovery rules:
 
 - Send failure: keep `pending` with failure evidence. Retry only when the recovery rules establish absence.
-- Pending batch after a boundary attempt or restart: inspect the bounded active Pi session chain for the exact batch ID and content. Proven presence finalizes; proven absence permits retry; incomplete or conflicting evidence stays pending with a diagnostic.
+- Pending batch after a boundary attempt or restart: inspect the host-materialized active Pi session branch for the exact batch ID and content. Proven presence finalizes; proven absence permits retry; incomplete or conflicting evidence stays pending with a diagnostic.
 - Completion send accepted: finalize immediately and release the next epoch.
 - Crash leaves a queued completion: queued itself proves `sendMessage()` acceptance, so finalize without resend or content reformatting.
 - Presented urgent steer: never resend.
 - Session or context replacement: close timers and callbacks; never deliver through stale context.
 - Owner mismatch: do not inspect, acknowledge, or deliver the envelope.
 
-Session evidence inspection must reuse the existing bounded owned-session readers rather than adding raw unbounded session parsing.
+Session evidence inspection reuses the owned active-branch entry reader from leaf to root, checking only entry identity and caller-selected fields; it never parses session files or serializes or copies entry bodies, so a long session remains resolvable without a fixed history window.
 
 ## Explicit Urgent Steer
 

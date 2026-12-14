@@ -210,9 +210,8 @@ export function removeRunSteerFromContext(messages, steerId) {
 }
 export function inspectRunCompletionBatchSessionEvidence(ctx, input) {
     let unidentifiedRecord = false;
-    const evidence = SessionEvidence.inspectBoundedActiveSessionEntries({
-        getEntry: (id) => ctx.sessionManager.getEntry(id),
-        leaf: ctx.sessionManager.getLeafEntry(),
+    const evidence = SessionEvidence.inspectActiveSessionEntries({
+        entries: ctx.sessionManager.getBranch(),
         match: (entry) => {
             const batch = completionBatchMessage(entry);
             if (batch && "malformed" in batch) {
@@ -230,9 +229,8 @@ export function inspectRunCompletionBatchSessionEvidence(ctx, input) {
 }
 export function inspectRunSteerSessionEvidence(ctx, input, refuseUnidentified = false) {
     let unidentifiedRecord = false;
-    const evidence = SessionEvidence.inspectBoundedActiveSessionEntries({
-        getEntry: (id) => ctx.sessionManager.getEntry(id),
-        leaf: ctx.sessionManager.getLeafEntry(),
+    const evidence = SessionEvidence.inspectActiveSessionEntries({
+        entries: ctx.sessionManager.getBranch(),
         match: (entry) => {
             const steer = steerMessage(entry);
             if (refuseUnidentified && !steer && entry.customType === RUN_STEER_CUSTOM_TYPE)

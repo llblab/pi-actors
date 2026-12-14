@@ -88,6 +88,7 @@ function staleContext(sessionId = "session-a") {
   let statusCalls = 0;
   const notifications: Array<{ level: string; message: string }> = [];
   let sessionLeaf: Record<string, unknown> | undefined;
+  let sessionBranch: Record<string, unknown>[] = [];
   const sessionEntries = new Map<string, Record<string, unknown>>();
   const ui = {
     notify: (message: string, level: string) => {
@@ -100,6 +101,7 @@ function staleContext(sessionId = "session-a") {
     theme: { fg: (_tone: string, value: string) => value },
   };
   const sessionManager = {
+    getBranch: () => sessionBranch,
     getEntry: (id: string) => sessionEntries.get(id),
     getLeafEntry: () => sessionLeaf,
     getSessionId: () => sessionId,
@@ -123,6 +125,7 @@ function staleContext(sessionId = "session-a") {
     notifications: () => notifications,
     setSessionBranch: (entries: Record<string, unknown>[]) => {
       sessionEntries.clear();
+      sessionBranch = entries;
       for (const entry of entries) sessionEntries.set(String(entry.id), entry);
       sessionLeaf = entries.at(-1);
     },
@@ -1062,8 +1065,8 @@ test("Flat completion epochs: only the pinned lifetime captures or ACKs; saved p
             assert.equal(harness.runtime.onTurnEnd(completedBoundary(), first.context), undefined); held();
           }
           first.setSessionBranch([{ ...entry, id: "exact", parentId: null }]);
-          const leaf = first.context.sessionManager.getLeafEntry;
-          first.context.sessionManager.getLeafEntry = () => { const value = leaf(); replace(); return value; };
+          const branch = first.context.sessionManager.getBranch;
+          first.context.sessionManager.getBranch = () => { const value = branch(); replace(); return value; };
           assert.equal(harness.runtime.onTurnEnd(completedBoundary(), first.context), undefined); held();
           fresh.setSessionBranch([{ ...entry, id: "exact", parentId: null }]);
           assert.equal(harness.runtime.onTurnEnd(completedBoundary(), fresh.context), undefined);
@@ -2985,6 +2988,36 @@ test("a dropped boundary proposal retries the same immutable batch without ackno
   harness.runtime.close();
 });
 
+test("long active branches prove pending completion absence instead of stalling delivery", async () => {
+  const ownerId = "session-long-branch", flat = await flatSession(ownerId);
+  const active = staleContext(ownerId);
+  active.context.isIdle = () => false;
+  let vacancies = 0;
+  const harness = runtimeHarness({ onVacantTurn: () => { vacancies += 1; return undefined; } });
+  flat.start(harness, active.context);
+  const stateDir = await flat.terminal("long-branch", "generation-long-branch");
+  const first = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
+  const entry = first.entries![0] as any;
+  assert.equal(flat.journal().completion_batch?.phase, "pending");
+  const filler = Array.from({ length: 400 }, (_, index) => ({
+    type: "message",
+    id: `history-${index}`,
+    parentId: index === 0 ? null : `history-${index - 1}`,
+    message: { role: "assistant", content: "x".repeat(10_000) },
+  }));
+  active.setSessionBranch(filler);
+  const retry = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
+  assert.deepEqual(retry.entries![0], entry, "proven absence retries the same immutable batch");
+  unhandled(stateDir);
+  active.setSessionBranch([...filler, { ...entry, id: "committed-draft", parentId: "history-399" }]);
+  harness.runtime.projectContext(retry.entries!, active.context);
+  assert.equal(flat.journal().completion_batch, undefined);
+  assert.equal(handledGeneration(stateDir), "generation-long-branch");
+  assert.equal(harness.runtime.onTurnEnd(completedBoundary(), active.context), undefined);
+  assert.equal(vacancies, 1, "an accepted completion epoch leaves the next turn vacant for self-prompts");
+  harness.runtime.close();
+});
+
 test("restart acknowledges a committed boundary entry even when its context callback was missed", async () => {
   for (const strip of [false, true]) {
     const suffix = strip ? "stripped" : "detailed", ownerId = "session-boundary-restart-" + suffix;
@@ -3139,6 +3172,30 @@ test("idle completion debounce snapshots one immutable completion epoch", async 
     t.mock.timers.tick(1); assert.equal(harness.sentMessages().length, 1);
     assert.equal(freshCoreHeaders(harness.sentMessages()[0]!.message.content).filter(row => Number.isSafeInteger(row.index)).length, 2);
     harness.runtime.projectContext([harness.sentMessages()[0]!.message], active.context);
+  } finally { harness.runtime.close(); t.mock.timers.reset(); }
+});
+
+test("idle debounce that fires after work resumes captures no pending completion batch", async (t) => {
+  const ownerId = "session-idle-race", flat = await flatSession(ownerId);
+  const active = staleContext(ownerId);
+  let idle = true;
+  (active.context as any).isIdle = () => idle;
+  const harness = runtimeHarness({ deliveryDebounceMs: 500, notificationDelayMs: 1 });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    flat.start(harness, active.context);
+    await flat.terminal("race-run", "generation-race-run");
+    harness.watcherOnChange()!(); t.mock.timers.tick(1);
+    idle = false;
+    t.mock.timers.tick(500);
+    assert.equal(flat.journal().completion_batch, undefined, "busy sessions never admit an undeliverable pending batch");
+    assert.equal(harness.sentMessages().length, 0);
+    idle = true;
+    assert.equal(harness.runtime.flushCompletionBatch(active.context), true);
+    assert.equal(harness.sentMessages().length, 1);
+    assert.match(harness.sentMessages()[0]!.message.content, /race-run/);
+    harness.runtime.projectContext([harness.sentMessages()[0]!.message], active.context);
+    assert.equal(flat.journal().completion_batch, undefined);
   } finally { harness.runtime.close(); t.mock.timers.reset(); }
 });
 

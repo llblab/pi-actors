@@ -726,6 +726,8 @@ export function createRunUiRuntime(deps) {
         observeDirectAttention(ctx, ownerId, "steer");
         if (ticket !== sessionTicket || !isCurrentOwner(ctx) || flushDirectSteers(ctx, ownerId) || ticket !== sessionTicket)
             return true;
+        if (!isIdle(ctx) && !directJournal(ownerId)?.journal.completion_batch)
+            return true;
         const read = selectDirectCompletion(ctx, ownerId);
         const batch = read?.journal.completion_batch;
         if (!read || !batch)

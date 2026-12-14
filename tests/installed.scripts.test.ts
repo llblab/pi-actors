@@ -1488,7 +1488,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
     await cp(join(process.cwd(), "tests/fixtures/sdk-runner-settlement.mjs"), join(root, "fixtures/sdk-runner-settlement.mjs"));
     const windows = process.platform === "win32";
     for (const [owner, pattern, total, skips = 0] of [
-      ["run-ui-runtime", ".*", 61, windows ? 4 : 0],
+      ["run-ui-runtime", ".*", 63, windows ? 4 : 0],
       ["observability", ".*", 37],
       ["runs-start", "^Run restart preparation leaves pre-Trace event bytes untouched", 1],
       ["runs-status", "^Accepted natural results derive done/failed status without writes$", 1],
@@ -2638,6 +2638,7 @@ test("packed extension presents explicit steer before its exact completion epoch
            hasUI: true,
            isIdle: () => false,
            sessionManager: {
+             getBranch: () => [],
              getEntry: () => undefined,
              getLeafEntry: () => undefined,
              getSessionId: () => "packed-owner",

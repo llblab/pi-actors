@@ -2,6 +2,11 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 3.1.1: Reliable Notify Delivery
+
+- `Notify and completion recovery`: Pending completion evidence reads the active session branch from leaf to root without serializing entry bodies, so long sessions prove presence or absence instead of stalling with an unknown state; previously stuck sessions recover their pending completion and Notify deliveries.
+- `Completion admission`: Idle completion flushes no longer admit pending batches while work is active; capture waits for the next completed turn boundary or an idle delivery point.
+
 ## 3.1.0: Declarative Inspector Actions
 
 - `Services`: Music Player exposes playback commands and percentage inputs. Resource Locker exposes claim, acquire, renew, release and stop. Optional-input actions stay available through the tool. Existing Runs keep their launch-time declarations.

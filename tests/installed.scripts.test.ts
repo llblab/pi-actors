@@ -700,6 +700,103 @@ test("source and packed default SDK advertise canonical tools and preserve expli
   }
 });
 
+test("self-prompt: followUp survives an actual Run completion turn once after fresh settlement", async t => {
+  const { VERSION } = await import("@earendil-works/pi-coding-agent");
+  const [major, minor] = VERSION.split(".").map(Number);
+  if (!(major > 1 || (major === 1 && minor >= 1))) {
+    t.skip(`followUp completion regression requires supported Pi >=1.1; locked host is ${VERSION}`);
+    return;
+  }
+  for (const layout of ["source", "packed"] as const) {
+    const root = await mkdtemp(join(tmpdir(), `pi-actors-self-prompt-completion-${layout}-`));
+    const agentDir = join(root, "agent");
+    await mkdir(agentDir, { recursive: true });
+    let primaryError: unknown;
+    try {
+      const packageDir = layout === "source" ? process.cwd() : await preparePackedPackage(root);
+      const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+      for (const key of [
+        "PI_ACTORS_DELIVERY_OWNER_ID", "PI_ACTORS_DELIVERY_PARENT_RUN",
+        "PI_ACTORS_DELIVERY_PARENT_INSTANCE", "PI_ACTORS_DELIVERY_PARENT_STATE_DIR",
+      ]) delete env[key];
+      const { stdout, stderr } = await execFileAsync(process.execPath, [
+        "--import", pathToFileURL(join(process.cwd(), "tests/test-environment.mjs")).href,
+        "--experimental-strip-types", join(process.cwd(), "tests/fixtures/self-prompt-completion-sdk.mjs"),
+        packageDir, agentDir, layout,
+      ], { env, timeout: 50_000 });
+      assert.equal(stderr, "");
+      const result = JSON.parse(stdout.trim());
+      assert.equal(result.schema, "self-prompt-completion-sdk-v1");
+      assert.equal(result.layout, layout);
+      assert.equal(result.requests, 5);
+      assert.equal(result.starts, 3);
+      assert.equal(result.settlements, 3);
+      assert.equal(result.completion_batch_deliveries, 1);
+      assert.equal(result.self_prompt_deliveries, 1);
+      assert.equal(result.configured_delay_ms, 3000);
+      assert.ok(result.observed_from_completion_settlement_ms >= result.configured_delay_ms,
+        `full followUp delay must restart after the completion turn settles: ${JSON.stringify(result)}`);
+      assert.deepEqual(result.runner.close, { code: 0, signal: null });
+      assert.equal(result.runner.settled, true);
+      assert.equal(result.workload.settled, true);
+      assert.equal(result.run, "completion-wake");
+    } catch (error) { primaryError = error; }
+    finally {
+      const cleanupErrors: unknown[] = [];
+      try {
+        const manifest = JSON.parse(await readFile(join(agentDir, "fixture-processes.json"), "utf8"));
+        assert.equal(manifest.schema, "self-prompt-completion-fixture-v1");
+        assert.equal(manifest.complete, true, "Fixture producer settlement must be complete before cleanup");
+        assert.ok(manifest.captured.length >= 2);
+        assertFreshFixtureRunnerAbsence(manifest.captured, root, primaryError);
+        await removeTreeEventually(root);
+      } catch (error) {
+        cleanupErrors.push(error);
+        t.diagnostic(`Self-prompt completion fixture retained: ${root}`);
+      }
+      if (cleanupErrors.length) throw new AggregateError([...(primaryError ? [primaryError] : []), ...cleanupErrors],
+        `Self-prompt completion fixture cleanup failed; retained ${root}`);
+    }
+    if (primaryError) throw primaryError;
+  }
+});
+
+test("self-prompt: real reload recovers a pending completion once without inheriting the Notify slot", async t => {
+  const { VERSION } = await import("@earendil-works/pi-coding-agent");
+  const [major, minor] = VERSION.split(".").map(Number);
+  if (!(major > 1 || (major === 1 && minor >= 1))) {
+    t.skip(`notify recovery regression requires supported Pi >=1.1; locked host is ${VERSION}`);
+    return;
+  }
+  for (const layout of ["source", "packed"] as const) {
+    const root = await mkdtemp(join(tmpdir(), `pi-actors-self-prompt-notify-recovery-${layout}-`));
+    const agentDir = join(root, "agent");
+    await mkdir(agentDir, { recursive: true });
+    try {
+      const packageDir = layout === "source" ? process.cwd() : await preparePackedPackage(root);
+      const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+      for (const key of [
+        "PI_ACTORS_DELIVERY_OWNER_ID", "PI_ACTORS_DELIVERY_PARENT_RUN",
+        "PI_ACTORS_DELIVERY_PARENT_INSTANCE", "PI_ACTORS_DELIVERY_PARENT_STATE_DIR",
+      ]) delete env[key];
+      const { stdout, stderr } = await execFileAsync(process.execPath, [
+        "--import", pathToFileURL(join(process.cwd(), "tests/test-environment.mjs")).href,
+        "--experimental-strip-types", join(process.cwd(), "tests/fixtures/self-prompt-notify-recovery-sdk.mjs"),
+        packageDir, agentDir, layout,
+      ], { env, timeout: 50_000 });
+      assert.equal(stderr, "");
+      // The fixture launches no child processes; its Run directory is synthetic fixture data.
+      assert.deepEqual(JSON.parse(stdout.trim()), {
+        schema: "self-prompt-notify-recovery-sdk-v1", layout, pi: VERSION,
+        requests: 3, lifetimes: 2, completion_send_attempts: 1,
+        pending_batch_before_reload: { phase: "pending", attempts: 0 },
+        inherited_notify: false, duplicate_completion: false, exact_present_finalized: true,
+        run: "completion-wake", run_instance_id: "recovery-generation",
+      });
+    } finally { await removeTreeEventually(root); }
+  }
+});
+
 for (const layout of ["source", "packed"] as const) {
   test(`self-prompt: ${layout} SDK gates delivery across input, reload, retry, compaction and late abort`, async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-actors-self-prompt-sdk-"));
@@ -1488,7 +1585,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
     await cp(join(process.cwd(), "tests/fixtures/sdk-runner-settlement.mjs"), join(root, "fixtures/sdk-runner-settlement.mjs"));
     const windows = process.platform === "win32";
     for (const [owner, pattern, total, skips = 0] of [
-      ["run-ui-runtime", ".*", 63, windows ? 4 : 0],
+      ["run-ui-runtime", ".*", 106, windows ? 4 : 0],
       ["observability", ".*", 37],
       ["runs-start", "^Run restart preparation leaves pre-Trace event bytes untouched", 1],
       ["runs-status", "^Accepted natural results derive done/failed status without writes$", 1],
@@ -1513,7 +1610,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["registration-truth", "^Retained tool closures|^Read-only tail", 2],
       ["runtime", ".*", 17, windows || process.platform === "darwin" ? 1 : 0],
       ["tools-response", ".*", 28],
-      ["tools-inspect", ".*", 16],
+      ["tools-inspect", ".*", 18],
       ["run-delivery", ".*", 61],
       ["execution", "^Final response selection", 1],
       ["command-templates", "^Command templates omit empty words from native argv even when quoted$", 1],

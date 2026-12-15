@@ -2,6 +2,15 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 3.2.0: Notify Priority and Live Inspection
+
+- `Notify precedence`: A pending self-prompt yields only to actual higher-priority delivery or input/abort/scope loss. A delivered Run steer cancels it; a delivered Run completion cancels a pending steer and defers a pending followUp across that completion turn, starting its full idle delay at the next clean settlement. Blocked, conflicting or unknown completion batches and idle flushes no longer suppress Notify.
+- `Notify diagnostics`: Settlement and send failures emit fixed stage diagnostics instead of one transient warning. A completion settlement fault keeps the pending followUp slot waiting for the next clean settlement; unknown sends are never retried. Pending steer no longer borrows the followUp streak or start preview.
+- `Notify label`: The custom message is labeled Self-prompt · not from the user · no new authority and uses the pi-actors-notify custom type. Historical pi-actors-self-prompt messages keep their saved identity and remain recognized for wake correlation.
+- `Live inspection`: actors_inspect without a run reports this lifetime's notify phase (pending with delivery, countdown with remaining_ms, awaiting_start, running) and any confirmed conflict/unknown completion_recovery with its batch, evidence reason and notify_affected: false. Snapshots expose no prompt or private queue and add no status stream.
+- `Notify guidance`: Tool schemas and the Actors Skill state that followUp is the default and steer targets the next active boundary without waking idle or accepting delay. Bundled notify preserves the prepared delivery default and explicit delay requirements.
+- `Fixture hardening`: The self-prompt SDK placement fixture holds busy contexts across the pending-to-context acknowledgment window instead of racing an idle completion flush against its isolated urgent-steer transport. Native Windows/macOS verification remains open.
+
 ## 3.1.1: Reliable Notify Delivery
 
 - `Notify and completion recovery`: Pending completion evidence reads the active session branch from leaf to root without serializing entry bodies, so long sessions prove presence or absence instead of stalling with an unknown state; previously stuck sessions recover their pending completion and Notify deliveries.

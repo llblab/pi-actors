@@ -62,7 +62,12 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
         : Object.freeze({ state: "unavailable", reason: "session_unavailable" });
     let recipeReload;
     let runUiRuntime;
-    const selfPrompt = createSelfPromptDelivery(({ customType, content, display, details }) => pi.sendMessage({ customType, content, display, details }, { deliverAs: "followUp", triggerTurn: true }), ctx => runUiRuntime.flushCompletionBatch(ctx), activity => runUiRuntime.setSelfPromptActivity(activity));
+    const selfPrompt = createSelfPromptDelivery(({ customType, content, display, details }) => pi.sendMessage({ customType, content, display, details }, { deliverAs: "followUp", triggerTurn: true }), ctx => {
+        const outcome = runUiRuntime.flushPriorityDelivery(ctx);
+        if (outcome.delivered)
+            return "delivered";
+        return outcome.completionSendFailure ? "completion-send-failed" : "none";
+    }, activity => runUiRuntime.setSelfPromptActivity(activity));
     const closeActiveSessionRuntimes = () => {
         runtime.revokeUserTools();
         selfPrompt.reset();
@@ -79,6 +84,7 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
     runUiRuntime = RunUiRuntime.createRunUiRuntime({
         getActiveContext: () => activeRunContext,
         onCallbackError: closeActiveSessionRuntimes,
+        onPriorityDelivery: kind => selfPrompt.onPriorityDelivery(kind),
         onVacantTurn: selfPrompt.onVacantTurn,
         pi,
     });
@@ -133,6 +139,8 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
                             }
                         },
                         readDirectSummary: (run) => direct && readNamedDirectRunSummary(direct.root, direct.ownerId, run, direct.sessionIsCurrent),
+                        readSelfPromptStatus: () => direct && direct.sessionIsCurrent() ? selfPrompt.status() : undefined,
+                        readCompletionRecovery: () => direct && direct.sessionIsCurrent() ? runUiRuntime.completionRecovery() : undefined,
                         readRunReceiptSession: () => direct?.sessionIsCurrent() ? direct.ownerId : undefined,
                     };
                     nextArgs[4] = forwarded;
@@ -226,8 +234,30 @@ export function createActorExtensionRuntime(pi, directRunSessionRoot) {
         onAgentSettled(ctx, aborted) {
             if (!runUiRuntime.isCurrentSessionContext(ctx))
                 return;
-            const blocked = runUiRuntime.flushCompletionBatch(ctx);
-            selfPrompt.onSettled(ctx, blocked || aborted !== false);
+            if (aborted !== false)
+                selfPrompt.cancel();
+            const reportSettlementFault = () => {
+                if (aborted !== false)
+                    return;
+                try {
+                    if (runUiRuntime.isCurrentSessionContext(ctx))
+                        selfPrompt.onSettlementFault(ctx);
+                }
+                catch { /* the original settlement fault remains exact */ }
+            };
+            let outcome;
+            try {
+                outcome = runUiRuntime.flushPriorityDelivery(ctx);
+            }
+            catch (error) {
+                reportSettlementFault();
+                throw error;
+            }
+            if (outcome.completionSendFailure) {
+                reportSettlementFault();
+                throw outcome.completionSendFailure.error;
+            }
+            selfPrompt.onSettled(ctx, outcome.delivered || aborted !== false);
         },
         onTurnEnd(event, ctx) {
             if (runUiRuntime.isCurrentSessionContext(ctx))

@@ -199,6 +199,8 @@ Recovery rules:
 - Session or context replacement: close timers and callbacks; never deliver through stale context.
 - Owner mismatch: do not inspect, acknowledge, or deliver the envelope.
 
+`created_at` is the batch capture time, distinct from each member's terminal timestamp. A recovered pending batch keeps its saved identity, frozen content and capture timestamp unchanged even when a reload surfaces it later; recovery applies no age threshold, staleness annotation or extra notice, does not merge the batch with a newer completion epoch and does not discard it. Capture age grants no expiry, retry or supersession authority, so replay bytes and exact-once acceptance stay identical across lifetimes.
+
 Session evidence inspection reuses the owned active-branch entry reader from leaf to root, checking only entry identity and caller-selected fields; it never parses session files or serializes or copies entry bodies, so a long session remains resolvable without a fixed history window.
 
 ## Explicit Urgent Steer

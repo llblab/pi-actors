@@ -6,16 +6,25 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
-- **3.1.0 — Declarative Inspector actions:** U1.8 owns the live Status Actions check; section 1 owns release verification. Keep aliases (H3.3), S1 and supervision separate.
+- **Highest priority — Notify delivery recovery for 3.2.0:** R3.1 in section 0 and the section 1 release gates. Complete native Windows/macOS placement-fixture repetitions before other backlog work; durable Notify history (R2.2) is retired and not planned.
+- **3.2.0 — Notify recovery reliability and release verification:** Section 0 owns R3.1, section 1 owns the release gates, and U1.8 owns the live Status Actions check. Keep aliases (H3.3), S1 and supervision separate.
 - **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
 
+## 0. Notify and completion delivery reliability — highest priority
+
+Operator-prioritized follow-up to 3.1.1, targeting 3.2.0. Outcome: autonomous loops keep running independently of blocked Run-delivery state, their delivery mode and blocking causes are explicit and observable, and the release gate no longer flakes on the SDK placement fixture. The live `actors_inspect` list shows this lifetime's `notify` phase and a confirmed conflict/unknown `completion_recovery` (batch, evidence, closed reason, `notify_affected: false`). R2.2's remaining durable suppression/blocking history scope is retired by operator decision: no `.notify.json` record, reload-persisted Notify history or durable blocking explanation is planned. The `notify` domain contract remains section 7.
+
+### R3 — Recovery polish and release-gate stability
+
+- [ ] **R3.1 — Verify the hardened SDK placement fixture on native Windows/macOS runners.** The fixture now holds its busy contexts across the pending-to-context acknowledgment window instead of racing an idle completion flush against its isolated urgent-steer transport. Remaining: repeated native Windows/macOS runs to confirm the race is gone; no further product behavior change.
+
 ## 1. Release verification
 
-Preserve the following verification gates for the next authorized release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
+Preserve the following verification gates for the next authorized 3.2.0 release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
 
-- [ ] **K.8 — Release verification.**
+- [ ] **K.8 — Release verification for 3.2.0.**
   - [ ] Obtain clean CI on Linux, macOS and Windows for the exact candidate, including actual SDK reload, platform draft filename semantics, current-session inventory and exact-Run file locations. Any push requires explicit approval.
   - [ ] Verify the loaded host after an authorized reload (F1.7, U1), including two-session isolation, matching Pi's dim footer color for `▶` / `▷`, animation and clearing.
     - [ ] **Live Run root disappearance:** On the previous Pi lifetime, the configured `tmp/pi-actors` root was absent when launch and Inspect refused. An operator restart restored launch, Inspect, disposable-service Control, and accepted Telegram completion (`c8aae8dd-0874-48d6-839b-ff01d042b656`). If absence recurs, capture startup and filesystem evidence to distinguish failed initialization from later removal; do not recreate the root manually or remint a frame in the same lifetime.

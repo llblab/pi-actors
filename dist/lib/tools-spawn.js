@@ -99,9 +99,9 @@ function spawnGuardText(kind, value) {
             ...(kind === "id" ? { id_rule: "nonempty ASCII letters, digits, underscore, dot or hyphen" } : {}) };
     // Measure the shared emitter's own projection: an unfit selected value must become an omission, not a clip.
     const render = (selected) => {
-        const rendered = ToolsResponse.renderYamlMetadata({ field: kind === "state_dir" ? "state_dir" : "as", ...(selected ?? {}), ...facts }, Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
+        const rendered = ToolsResponse.renderYamlMetadata({ field: kind === "state_dir" ? "state_dir" : "as", ...(selected ?? {}), ...facts }, ToolsResponse.TOOL_HEADER_BUDGET);
         return rendered.state === "available"
-            ? ToolsResponse.withLeadingLineBreak(ToolsResponse.frameMetadataDocument(rendered.text))
+            ? ToolsResponse.frameToolHeader(rendered.text)
             : undefined;
     };
     const required = (selected) => render(selected) ?? render();

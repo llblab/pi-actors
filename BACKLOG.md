@@ -6,25 +6,18 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
-- **Highest priority — Notify delivery recovery for 3.2.0:** R3.1 in section 0 and the section 1 release gates. Complete native Windows/macOS placement-fixture repetitions before other backlog work; durable Notify history (R2.2) is retired and not planned.
-- **3.2.0 — Notify recovery reliability and release verification:** Section 0 owns R3.1, section 1 owns the release gates, and U1.8 owns the live Status Actions check. Keep aliases (H3.3), S1 and supervision separate.
+- **Notify symmetry — next release gate:** [Host contract and blocker](docs/agent-experience.md#notify-host-requirements). Verify raw argument handling, structural provenance and correlated delivery on supported hosts before changing the schema or removing the label. Cover both modes and all registered names, exact Unicode/multiline formatting, null versus "null", invalid inputs, cancellation/replacement, failed sends, countdown, continuation and replay across provider and TUI. Update the operating Skill and evaluate minor vs breaking compatibility before releasing; do not ship a renderer-only substitute.
+- **3.3.0 — Notify, delegation and local ACP:** Resolve the Notify host boundary above and complete section 1 verification. U1.8 owns the live Status Actions check. D9.1–3 remain independent investigations.
 - **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
 
-## 0. Notify and completion delivery reliability — highest priority
-
-Operator-prioritized follow-up to 3.1.1, targeting 3.2.0. Outcome: autonomous loops keep running independently of blocked Run-delivery state, their delivery mode and blocking causes are explicit and observable, and the release gate no longer flakes on the SDK placement fixture. The live `actors_inspect` list shows this lifetime's `notify` phase and a confirmed conflict/unknown `completion_recovery` (batch, evidence, closed reason, `notify_affected: false`). R2.2's remaining durable suppression/blocking history scope is retired by operator decision: no `.notify.json` record, reload-persisted Notify history or durable blocking explanation is planned. The `notify` domain contract remains section 7.
-
-### R3 — Recovery polish and release-gate stability
-
-- [ ] **R3.1 — Verify the hardened SDK placement fixture on native Windows/macOS runners.** The fixture now holds its busy contexts across the pending-to-context acknowledgment window instead of racing an idle completion flush against its isolated urgent-steer transport. Remaining: repeated native Windows/macOS runs to confirm the race is gone; no further product behavior change.
-
 ## 1. Release verification
 
-Preserve the following verification gates for the next authorized 3.2.0 release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
+Preserve the following verification gates for the next authorized release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
 
-- [ ] **K.8 — Release verification for 3.2.0.**
+- [ ] **K.8 — Release verification for 3.3.0.**
+  - Review the Pi 1.0.0 peer fixture separately: full and --omit=dev audits flag seven findings under pi-coding-agent. Preserve minimum-host coverage when evaluating patched hosts; the release audit excludes peers.
   - [ ] Obtain clean CI on Linux, macOS and Windows for the exact candidate, including actual SDK reload, platform draft filename semantics, current-session inventory and exact-Run file locations. Any push requires explicit approval.
   - [ ] Verify the loaded host after an authorized reload (F1.7, U1), including two-session isolation, matching Pi's dim footer color for `▶` / `▷`, animation and clearing.
     - [ ] **Live Run root disappearance:** On the previous Pi lifetime, the configured `tmp/pi-actors` root was absent when launch and Inspect refused. An operator restart restored launch, Inspect, disposable-service Control, and accepted Telegram completion (`c8aae8dd-0874-48d6-839b-ff01d042b656`). If absence recurs, capture startup and filesystem evidence to distinguish failed initialization from later removal; do not recreate the root manually or remint a frame in the same lifetime.
@@ -212,6 +205,12 @@ Outcome: [VISION.md](docs/VISION.md) defines the direction. Let Skills ship usef
 
 - [ ] **H3.3 — Control specialization gate.** Only after a concrete service need, review a fixed action against target substitution, generation replacement, host exclusion and partial effects. No action alias, new graph effect or authority expansion without explicit adoption and negative SDK evidence.
 - [ ] **H3.4 — Installation policy.** Compare the existing starter list with ordinary distribution-owned wrapper files only if an independent consumer needs them. Preserve user ownership, filtered Skills and one registry. Reject a second discovery/fallback mechanism.
+
+## 9. Delegation budgets and recovery evidence
+
+- [ ] **D9.1 — Make execution limits diagnosable.** Compare what the coordinator can establish before launch and after interruption for a direct command, an imported harness and a nested Recipe. Distinguish an enclosing deadline from a worker timeout, observer expiry, cancellation and an unknown cause. Reuse existing receipts and Trace where sufficient. A signal alone must not identify the cause; an unknown outer limit must not become a fabricated time budget.
+- [ ] **D9.2 — Verify recovery without duplicating effects.** Exercise a surviving patch, an active writer, a remote job that outlives its observer and a lost acknowledgement after a write. Use offline fixtures and existing Run evidence first. Acceptance requires a successor to identify the original operation, verify what happened and resume only missing work, or stop on uncertainty. No automatic replay or new execution authority.
+- [ ] **D9.3 — Evaluate orchestration decisions.** Compare a single worker, independent review and deterministic execution on bounded cases including a passing mock that skips a production hook. Record verified outcomes, elapsed time, redundant calls, user interventions and cost where observable. Separate scripted capability checks from unprompted model choice; live trials need explicit model and budget approval. Prefer guidance or a Recipe over new runtime machinery unless a measured gap remains.
 
 ## Evidence and scope notes
 

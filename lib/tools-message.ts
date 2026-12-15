@@ -10,7 +10,6 @@ import { controlInputMismatch, readControlInputs } from "./recipe-control.ts";
 import { readCoreToolRecipe } from "./recipes-references.ts";
 import * as Schema from "./schema.ts";
 import * as ToolsAccess from "./tools-access.ts";
-import * as Limits from "./limits.ts";
 import * as ToolsResponse from "./tools-response.ts";
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -19,7 +18,7 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-const CONTROL_BUDGET = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
+const CONTROL_BUDGET = ToolsResponse.TOOL_HEADER_BUDGET;
 
 type ControlDocument = Record<string, unknown>;
 type ControlPart = { full: ControlDocument; selected: ControlDocument };
@@ -81,7 +80,7 @@ function controlGuardText(
   const render = (): ControlDocument => ({ ...identity.selected, action: request.action, result,
     ...(choices ? choices.selected : {}) });
   // Whole identity first, then the complete option sequence: the shorter seed must never manufacture overflow.
-  return ToolsResponse.withLeadingLineBreak(controlDocument(render, choices ? [identity, choices] : [identity]));
+  return ToolsResponse.frameToolHeader(controlDocument(render, choices ? [identity, choices] : [identity]));
 }
 
 /** Pure first-layer copy; legacy stopped/killed flags are not scope-closure proof. */
@@ -119,7 +118,7 @@ export function compactControlResult(
   const render = (): ControlDocument => ({ ...identity.selected, action: request.action, ...facts,
     ...(reason ? reason.selected : {}), ...(state ? state.selected : {}), ...(controlId ? controlId.selected : {}),
     ...(nextPart ? nextPart.selected : {}) });
-  return ToolsResponse.withLeadingLineBreak(controlDocument(render, parts));
+  return ToolsResponse.frameToolHeader(controlDocument(render, parts));
 }
 
 function runNextActions(run: string, result: Record<string, unknown>): string[] {
@@ -227,7 +226,7 @@ export function createControlToolDefinition<TContext = unknown>(): any {
             const render = (): ControlDocument => ({ ...identity.selected, action: request.action,
               result: "request failed", delivery: "unconfirmed", handling: "unconfirmed",
               warning: "Effects may already exist.\nDo not repeat automatically.", ...next.selected });
-            throw new Error(ToolsResponse.withLeadingLineBreak(controlDocument(render, [identity])), { cause });
+            throw new Error(ToolsResponse.frameToolHeader(controlDocument(render, [identity])), { cause });
           }
         }
         // A refused identity change must not publish the replacement's status, even in verbose/details.

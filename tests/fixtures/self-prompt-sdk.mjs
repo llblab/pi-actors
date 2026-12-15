@@ -81,7 +81,10 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
               const action = actions[step++];
               assert.ok(action, "unexpected extra model step");
               const last = context.messages.findLast(message => message.role === "toolResult");
-              if (last) assert.equal(last.isError, false, JSON.stringify({ step, errors, content: last.content }));
+              if (actions[step - 2]?.[2] === "invalid") {
+                assert.equal(last?.isError, true);
+                assert.match(JSON.stringify(last.content), /nonblank prompt/);
+              } else if (last) assert.equal(last.isError, false, JSON.stringify({ step, errors, content: last.content }));
               if (step === 2) assert.match(JSON.stringify(context.messages), /Self-prompt · not from the user · no new authority.*literal/);
               if (step === 3) assert.match(JSON.stringify(last.content), /callable_now.*true/);
               if (step === 5) assert.match(JSON.stringify(last.content), /delay_ms.*3100/);
@@ -179,6 +182,14 @@ try {
   assert.equal(abortFlags.at(-1), supported ? true : undefined);
   assert.equal(step, actions.length);
   assert.equal(statuses.at(-1), undefined);
+  assert.deepEqual(errors, []);
+  const prior = observations.at(-1);
+  actions.push(["actors_notify", { prompt: null, delivery: "steer" }, "invalid"],
+    [name, { prompt: false, delivery: "steer" }, "invalid"], "guard checked");
+  await session.prompt("Reject non-string prompts before coercion");
+  if (failure) throw failure;
+  assert.equal(step, actions.length);
+  assert.deepEqual(observations.at(-1), prior);
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({ layout, supported, starts, settlements, step }));
 } finally { await runtime.dispose(); }

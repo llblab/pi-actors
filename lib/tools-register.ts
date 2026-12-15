@@ -25,7 +25,6 @@ export function createRegisterToolDefinition<TContext>(
   return {
     ...readCoreToolRecipe("register"),
     label: "Register Tool",
-    promptSnippet: Prompts.REGISTER_TOOL_PROMPT_SNIPPET,
     promptGuidelines: Prompts.REGISTER_TOOL_GUIDELINES,
     parameters: objectSchema(
       {

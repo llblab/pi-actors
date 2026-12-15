@@ -7,7 +7,6 @@ import * as CommandTemplates from "./command-templates.js";
 import * as Limits from "./limits.js";
 import * as ModelContext from "./model-context.js";
 import * as Execution from "./execution.js";
-import * as Prompts from "./prompts.js";
 import * as RecipesContext from "./recipes-context.js";
 import { summarizeRegisteredToolArgs } from "./recipes-discovery.js";
 import * as RecipesReferences from "./recipes-references.js";
@@ -153,9 +152,15 @@ export function createRuntimeToolDefinition(cfg, exec, assertCurrent) {
         label: cfg.name,
         description,
         parameters: Schema.objectSchema(paramSchema, required),
-        promptSnippet: Prompts.formatToolPromptSnippet(description, () => isRecipe
-            ? Prompts.formatRecipeToolPromptSnippet(cfg.recipe?.name ?? String(cfg.template), isAsyncRecipe)
-            : Prompts.formatRegisteredToolPromptSnippet(cfg.template)),
+        ...(cfg.recipe?.native?.operation === "notify" ? {
+            prepareArguments(args) {
+                const prompt = args && typeof args === "object"
+                    ? Object.getOwnPropertyDescriptor(args, "prompt")?.value : undefined;
+                if (typeof prompt !== "string" || !prompt.trim())
+                    throw new Error("notify requires a nonblank prompt");
+                return args;
+            },
+        } : {}),
         async execute(toolCallId, params, signal, _onUpdate, ctx) {
             let dispatchEntered = false;
             const execute = (...args) => {

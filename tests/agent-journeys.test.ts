@@ -518,7 +518,7 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     assert.ok(subagent, "Auto-bootstrap registers the seeded subagent tool");
     assert.equal(runtime.getToolStatus("subagent")?.callable_now, true);
     assert.match(String(subagent.description), /Launch an enrolled subagent/);
-    assert.match(String(subagent.promptSnippet), /Launch an enrolled subagent/);
+    assert.match(String(subagent.description), /Launch an enrolled subagent/);
     const starter = runtime.getTools().get("subagent")!;
     assert.equal(starter.defaults.profile, "pi");
     assert.equal(starter.defaults.model, "{current_model}");
@@ -655,7 +655,7 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     assert.equal(updated.details.async, true);
     subagent = definitions.get("subagent");
     assert.ok(subagent);
-    assert.match(String(subagent.promptSnippet), /enrolled stub harness profiles/);
+    assert.match(String(subagent.description), /enrolled stub harness profiles/);
     for (const key of ["model", "thinking", "tools"]) {
       assert.equal(Object.hasOwn(subagent.parameters.properties, key), false);
       await assert.rejects(subagent.execute("override", { prompt: "probe", [key]: "other" }, undefined, undefined,
@@ -868,7 +868,7 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     assert.equal(removedRecipe.disabled, undefined);
     subagent = definitions.get("subagent");
     assert.ok(subagent);
-    assert.match(String(subagent.promptSnippet), /reduced to the default pi profile/);
+    assert.match(String(subagent.description), /reduced to the default pi profile/);
   } catch (error) {
     errors.push(error);
   } finally {
@@ -901,7 +901,7 @@ test("actors_tool_register persists imports-based subagent composition and route
   const recipeRoot = join(root, "recipes");
   const launchRoot = join(root, "runs");
   const binDir = join(root, "bin");
-  const packageRoot = fileURLToPath(new URL("..", import.meta.url));
+  const packageSkills = fileURLToPath(new URL("../skills/", import.meta.url));
   const capture = captureFixtureBirths(t);
   const entries: Array<{ birth: FixtureBirth; path: string }> = [];
   const errors: unknown[] = [];
@@ -909,6 +909,28 @@ test("actors_tool_register persists imports-based subagent composition and route
   try {
     await mkdir(recipeRoot, { recursive: true });
     await mkdir(binDir, { recursive: true });
+    const acpScript = join(binDir, "fake-acp.mjs");
+    await writeFile(acpScript, `
+import { createInterface } from "node:readline";
+const send = data => console.log(JSON.stringify({jsonrpc:"2.0", ...data}));
+for await (const line of createInterface({input:process.stdin})) {
+  const {id,method,params} = JSON.parse(line);
+  if (method === "initialize") send({id,result:{protocolVersion:1}});
+  else if (method === "session/new") send({id,result:{sessionId:"review"}});
+  else if (method === "session/prompt" && params.sessionId === "review" && params.prompt[0].text.includes("Review lib/registry.ts")) {
+    for (const text of ["ACTOR_REVIEW_RESULT", "\\nπ"]) send({method:"session/update",params:{sessionId:"review",update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}});
+    const prompt = params.prompt[0].text;
+    if (prompt.includes("early-case")) { process.stdin.destroy(); break; }
+    if (prompt.includes("malformed-case")) console.log("{broken");
+    else if (prompt.includes("overflow-case")) process.stdout.write("x".repeat(4194305));
+    else if (prompt.includes("permission-case")) send({id:99,method:"session/request_permission",params:{sessionId:"review"}});
+    else send({id:prompt.includes("wrong-id-case") ? 42 : id,result:{stopReason:prompt.includes("cancel-case") ? "cancelled" : "end_turn"}});
+  } else if (id === 99 && JSON.parse(line).result?.outcome?.outcome === "cancelled") {
+    globalThis.denied = true;
+  } else if (method === "session/cancel" && params.sessionId === "review" && globalThis.denied) {
+    (await import("node:fs")).writeFileSync(process.argv[2], "denied then cancelled");
+  } else throw Error("unexpected request");
+}`);
     const fakePiScript = join(binDir, "fake-pi.mjs");
     await writeFile(
       fakePiScript,
@@ -939,8 +961,8 @@ test("actors_tool_register persists imports-based subagent composition and route
     }
 
     const activeSkills = createActiveSkillRecipeContext([
-      { name: "actors", baseDir: join(packageRoot, "skills", "actors") },
-      { name: "swarm", baseDir: join(packageRoot, "skills", "swarm") },
+      { name: "actors", baseDir: join(packageSkills, "actors") },
+      { name: "swarm", baseDir: join(packageSkills, "swarm") },
     ]);
     const context = createRecipeResolutionContext(
       "dsl-journey-session",
@@ -1009,8 +1031,9 @@ test("actors_tool_register persists imports-based subagent composition and route
         imports: {
           pi: "swarm/harness-pi",
           ext: "swarm/harness-agy",
+          acp: "swarm/harness-acp",
         },
-        args: "profile:enum(worker-a,worker-node,ext-no-tools)=worker-a,prompt:string,cwd:path=.,tools:string=",
+        args: "profile:enum(worker-a,worker-node,ext-no-tools,local-acp)=worker-a,prompt:string,cwd:path=.,tools:string=",
         template: [
           {
             label: "worker-a",
@@ -1043,6 +1066,10 @@ test("actors_tool_register persists imports-based subagent composition and route
             },
           },
           {
+            label: "local-acp", when: "profile == local-acp", name: "acp",
+            values: { binary: process.execPath, argv: JSON.stringify([acpScript, join(binDir, "permission receipt")]), prompt: "{prompt}", cwd: "{cwd}", tools: "{tools}" },
+          },
+          {
             label: "ext-no-tools",
             when: "profile == ext-no-tools",
             failure: "branch",
@@ -1063,15 +1090,18 @@ test("actors_tool_register persists imports-based subagent composition and route
     assert.deepEqual(registered.details.required_args, ["prompt"]);
     const saved = JSON.parse(await readFile(join(recipeRoot, "subagent.json"), "utf8"));
     assert.deepEqual(saved.imports, {
+      acp: "swarm/harness-acp",
       pi: "swarm/harness-pi",
       ext: "swarm/harness-agy",
     });
 
+    assert.equal(definitions.get("subagent")?.description, saved.description);
+    const guidance = "Delegate a review. worker-a: scoped tools; local-acp: external review without tool restrictions.";
     const metaUpdated = await executeRegisterTool(
       {
         name: "subagent",
         update: true,
-        description: "Updated DSL description preserving imports.",
+        description: guidance,
       },
       registerCtx,
       registerDeps,
@@ -1079,12 +1109,19 @@ test("actors_tool_register persists imports-based subagent composition and route
     assert.equal(metaUpdated.details.callable_now, true);
     const afterMeta = JSON.parse(await readFile(join(recipeRoot, "subagent.json"), "utf8"));
     assert.deepEqual(afterMeta.imports, {
+      acp: "swarm/harness-acp",
       pi: "swarm/harness-pi",
       ext: "swarm/harness-agy",
     });
 
     const subagentTool = definitions.get("subagent");
     assert.ok(subagentTool);
+    assert.equal(afterMeta.description, guidance);
+    assert.equal(subagentTool.description, guidance);
+    assert.equal(subagentTool.promptSnippet, undefined);
+    const publicSchema = JSON.stringify(subagentTool.parameters);
+    assert.doesNotMatch(publicSchema, /fake-acp|permission receipt|vendor-a\/pinned-model|harness-acp/);
+    assert.ok(publicSchema.includes("local-acp"));
     await assert.rejects(
       () =>
         subagentTool.execute(
@@ -1132,6 +1169,26 @@ test("actors_tool_register persists imports-based subagent composition and route
     assert.match(stdout, /model=vendor-a\/pinned-model thinking=high tools=read/);
     assert.equal(spawnDetails.model_policy?.model.source, "explicit");
     assert.equal(spawnDetails.model_policy?.model.value, "vendor-a/pinned-model");
+    for (const mode of ["ok", "cancel", "wrong-id", "permission", "early", "malformed", "overflow"]) {
+      const acp = (await spawnTool.execute("dsl-acp", {
+        recipe: "swarm/subagent-review", as: "run:dsl-acp-" + mode,
+        values: { profile: "local-acp", scope: "lib/registry.ts", lens: mode + "-case" },
+      }, undefined, undefined, launch)).details as Record<string, any>;
+      const peer = bindFixtureBirth(capture.births, acp.pid);
+      entries.push({ birth: peer, path: join(acp.state_dir, "result.json") });
+      await peer.closed;
+      requireFreshFixtureAbsence(peer);
+      const outcome = JSON.parse(await readFile(join(acp.state_dir, "result.json"), "utf8"));
+      const output = join(acp.state_dir, "stdout.txt");
+      if (mode === "ok") {
+        assert.equal(outcome.code, 0);
+        assert.equal(await readFile(output, "utf8"), "ACTOR_REVIEW_RESULT\nπ");
+      } else {
+        assert.notEqual(outcome.code, 0, mode);
+        await assert.rejects(readFile(output), { code: "ENOENT" });
+      }
+    }
+    assert.equal(await readFile(join(binDir, "permission receipt"), "utf8"), "denied then cancelled");
 
     await executeRegisterTool(
       { name: "subagent", update: true, disabled: true },

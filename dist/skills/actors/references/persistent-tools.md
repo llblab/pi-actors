@@ -80,9 +80,9 @@ For standard tools (`subagent`, `actors_notify`), deletion is not a permanent op
 
 `disabled=true` with `update=true` keeps the persisted Recipe file and removes the tool from the active registry: the receipt reports `callable_now: false`, and `actors_spawn` then refuses the disabled Recipe at admission. Re-enable with `disabled=false, update=true`; the persisted file drops its `disabled` field and re-enters the normal admission and activation path with rollback on failure. A Recipe registered with `disabled: true` (new name, or with `from`/`template`/`draft`) persists without activation. Do not edit the Recipe file by hand to toggle this.
 
-## Description becomes the tool snippet
+## Tool description
 
-The registered tool's `description` is projected into Pi's tool list for the calling model; write it as concise agent-facing intent, not as a log. Without one, a generic recipe/command-template snippet is used.
+The registered tool's `description` is projected into Pi's tool list for the calling model; write it as concise agent-facing intent, not as a log. Do not rely on a second system-prompt copy or a command-template fallback.
 
 ## Stop rules
 

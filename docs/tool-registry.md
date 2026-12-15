@@ -55,7 +55,7 @@ actors_tool_register name=repo_check update=true disabled=false
 
 A disabled Recipe stays persisted, leaves the active tool set, and refuses `actors_spawn`. The toggle keeps the same locking, rollback and receipt semantics as any other update; do not edit the file by hand.
 
-A registered Recipe with an authored `description` projects that description into the host tool context as its `promptSnippet`, condensed to one line. Only when the description is absent or empty does the generic `Start async template recipe: <name>` form appear. This is presentation of the Recipe's own description, not a second registry or extra authority.
+The effective Recipe `description` is the tool description. Pi-actors does not repeat it in a system-prompt snippet or synthesize one from the command template. Use the description to explain when to select the tool; parameter descriptions still explain its inputs.
 
 ## Protected core Recipes
 

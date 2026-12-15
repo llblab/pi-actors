@@ -1,6 +1,6 @@
 /**
  * Prompt copy regression tests
- * Covers actors_tool_register prompt copy and registered-tool prompt snippets
+ * Covers actors_tool_register prompt copy
  */
 
 import assert from "node:assert/strict";
@@ -11,7 +11,6 @@ import { readCoreToolRecipe } from "../lib/recipes-references.ts";
 
 test("Register tool prompt copy names the actors_tool_register tool explicitly", () => {
   assert.match(readCoreToolRecipe("register").description, /persistent custom tool/);
-  assert.match(Prompts.REGISTER_TOOL_PROMPT_SNIPPET, /command templates/);
   assert.equal(
     Prompts.REGISTER_TOOL_GUIDELINES.every((item) =>
       item.includes("actors_tool_register"),
@@ -69,46 +68,4 @@ test("Onboarding system prompt does not duplicate product manuals", () => {
     prompt,
     /\bmessage\b|\binspect\b|\bTrace\b|\bControl\b|callable_now|activation boundary|bash -lc|\beval\b|run\.json|trace\.jsonl|controls\.jsonl/i,
   );
-});
-
-test("Registered tool prompt snippet includes the command template", () => {
-  assert.equal(
-    Prompts.formatRegisteredToolPromptSnippet("~/bin/tool {file}"),
-    "Execute command template: ~/bin/tool {file}",
-  );
-});
-
-test("Tool prompt snippets use authored descriptions with fallback and whitespace normalization", () => {
-  const fallback = () => "Start async template recipe: review";
-  assert.equal(Prompts.formatToolPromptSnippet("Start review Run", fallback), "Start review Run");
-  assert.equal(
-    Prompts.formatToolPromptSnippet("Validate\r\n  context \t tail", fallback),
-    "Validate context tail",
-  );
-  for (const empty of [undefined, "", " \t\r\n "]) {
-    assert.equal(Prompts.formatToolPromptSnippet(empty, fallback), fallback());
-  }
-  assert.equal(Prompts.formatToolPromptSnippet("Hold boundaries", () => "unused"), "Hold boundaries");
-  assert.equal(
-    Prompts.formatToolPromptSnippet(undefined as unknown as string, () => "Execute command template: echo"),
-    "Execute command template: echo",
-  );
-});
-
-test("Tool prompt snippets bound long descriptions without splitting surrogate pairs", () => {
-  const fallback = () => "Execute template recipe: review";
-  const exact = "a".repeat(2048);
-  assert.equal(Prompts.formatToolPromptSnippet(exact, fallback), exact);
-  const overflow = "a".repeat(2049);
-  const bounded = Prompts.formatToolPromptSnippet(overflow, fallback);
-  assert.equal(bounded.length, 2048);
-  assert.ok(bounded.endsWith("…"));
-  assert.ok(bounded.startsWith("a".repeat(2047)));
-  // A cut at 2047 code units would split the emoji surrogate pair; retract one unit.
-  const pair = "\u{1F469}".repeat(1100);
-  const retracted = Prompts.formatToolPromptSnippet(pair + "a".repeat(200), fallback);
-  assert.ok(retracted.length <= 2048);
-  assert.ok(retracted.endsWith("…"));
-  assert.ok(retracted.isWellFormed());
-  assert.equal(Prompts.formatToolPromptSnippet("  x  y  ", fallback), "x y");
 });

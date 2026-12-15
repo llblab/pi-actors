@@ -5,7 +5,7 @@ description: Use when work needs multiple actors or subagents for independent im
 
 # Swarm
 
-Use multi-actor execution only when at least two scopes or evidence lenses are meaningfully independent and parallelism, clean-context judgement, or quorum confidence is worth the coordination overhead. Do not swarm a task that one bounded agent can complete safely, a task whose architecture is still unsettled, or concurrent mutations of one shared contract.
+Before adding a participant, ask: **What decision could this result change?** Use a command for a known check and one worker for a bounded task. Use multi-actor execution only when independent work or judgement justifies the cost. Prefer completion events to paying a model to wait. If the design is unsettled, compare alternatives before assigning implementation.
 
 Read `actors` first for generic Recipe, spawn, Run, Trace, Control, artifact, and lifecycle operation. This Skill owns only multi-actor methodology: decomposition, scope ownership, independence, synthesis, integration, and completion proof.
 
@@ -43,7 +43,7 @@ Use different lenses for breadth and repeated independent judges for confidence.
 
 The bundled `swarm/subagent` defaults to Pi with the coordinator’s current model and thinking at launch. Keep local defaults and restrictions in the registered tool, not in the shared Recipe. `subagent` is both the persistent subagent tool and its configurator: the `description` and `profile:enum(...)` declare every enrolled Pi and external-harness profile, and the pinned flags in each `when` branch decide what one delegation may do. Keep it the single source of truth instead of repeating model or harness rules elsewhere, and prefer it over ad-hoc command strings when the profile set matters.
 
-Enroll, migrate, update, audit, smoke-test or disable a profile inside this Skill: see [subagent harnesses](./references/subagent-harnesses.md). Enroll an external harness only on explicit user instruction that names the harness, model, reasoning level, purpose and permission limits.
+Enroll, migrate, update, audit, smoke-test or disable a profile inside this Skill: see [subagent harnesses](./references/subagent-harnesses.md), including [local ACP](./references/subagent-harnesses.md#local-acp-profile). Enroll an external harness only on explicit user instruction that names the harness, model, reasoning level, purpose and permission limits.
 
 Enrolled external profiles join single delegations and multi-actor or quorum swarms under the same rules as Pi profiles: disjoint scopes, one writer per scope, isolated `cwd` for parallel writers, and coordinator-owned synthesis.
 
@@ -51,7 +51,7 @@ Roles import `user/subagent` (starter only if absent). Compose `swarm/harness-*`
 
 ## Coordinator protocol
 
-The coordinator owns the whole result even when participants choose local implementation details.
+The coordinator owns the user’s outcome, not just the task list. Turn it into an observable acceptance check. For example, “the tab disappears after forwarding without another click” rules out a test that calls cleanup itself.
 
 1. State the goal, non-goals, evidence standard, integration owner, and stop condition.
 2. Partition work into disjoint read or write scopes. Give shared contracts one owner.
@@ -59,10 +59,23 @@ The coordinator owns the whole result even when participants choose local implem
 4. Assign each participant an explicit execution profile and isolation mode under the reasoning-allocation contract.
 5. Preflight required model/tool access before expensive fanout.
 6. Launch independent work without cross-contaminating lenses. Do not let participants silently expand scope.
-7. Preserve every terminal result, including failures, disagreements, and partial evidence; avoid doing participant work in the coordinator while a valid owner remains active.
+7. Retain failures, disagreements and partial results. Never duplicate an active owner’s work.
 8. Merge through one named synthesizer or integrator. Resolve conflicts from explicit intent and invariants, not textual convenience.
 9. Run fresh integrated validation and, for consequential outputs, an independent post-merge review.
-10. Report complete, degraded, or insufficient-data status honestly; name residual owners and next actions.
+10. Report complete, degraded, or insufficient-data status. Combine routine updates; surface material changes, unresolved risks and decisions the user actually needs to make.
+
+## When a worker stalls
+
+A blocked worker need not block the project. Follow `actors` to reconcile interrupted work first. Then change the next assignment based on the evidence:
+
+- **Time ran out:** separate the surviving patch from its validation. Split long checks into independently reportable parts and verify their combined coverage.
+- **Workers disagree:** find the smallest observation that distinguishes their explanations. If a mock passes, check whether it bypasses a production callback, guard or failure path. Do not settle a factual dispute by adding votes.
+- **Capacity is scarce:** reduce concurrency, reuse verified results for unchanged inputs and reserve budget for integration. Do not assume a quota balance you cannot observe.
+- **Authority or evidence is missing:** stop that operation. Advance independent work within scope; escalate only the decision you cannot safely make.
+
+Keep one owner for each external action. Judge a change of tactics by verified progress, elapsed time and observable cost, not by launch count. Stop adding reviews once the agreed checks are met and no material contradiction remains.
+
+For a handoff across sessions, retain the original acceptance check, the last verified result, any unresolved effects and the next decision. Name the artifact or revision a successor can check. A remembered result is a starting point for verification, not fresh authority to act. Link to retained evidence instead of copying a transcript.
 
 ## Scope and coordination rules
 

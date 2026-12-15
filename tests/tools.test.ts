@@ -581,7 +581,7 @@ test("Runtime async Recipe tools expose optional run_id", () => {
   const properties = definition.parameters.properties as Record<string, { type?: string }>;
   assert.deepEqual(definition.parameters.required, ["scope"]);
   assert.equal(properties.run_id.type, "string");
-  assert.equal(definition.promptSnippet, "Start review Run");
+  assert.equal(definition.promptSnippet, undefined);
 });
 
 test("Runtime sync delegated Recipe tools use the resolved contract without ambient Skill lookup", () => {
@@ -603,10 +603,10 @@ test("Runtime sync delegated Recipe tools use the resolved contract without ambi
   );
   assert.deepEqual(definition.parameters.required, []);
   assert.equal(definition.parameters.properties.run_id, undefined);
-  assert.equal(definition.promptSnippet, "Validate context");
+  assert.equal(definition.promptSnippet, undefined);
 });
 
-test("Runtime tool prompt snippets fall back without an authored description", () => {
+test("Runtime tool does not expose templates without an authored description", () => {
   for (const description of [undefined, "", " \t\r\n "] as (string | undefined)[]) {
     const asyncRecipe = createRuntimeToolDefinition(
       {
@@ -619,7 +619,7 @@ test("Runtime tool prompt snippets fall back without an authored description", (
       },
       async () => ({ stdout: "ok", stderr: "", code: 0, killed: false }),
     );
-    assert.equal(asyncRecipe.promptSnippet, "Start async template recipe: review");
+    assert.equal(asyncRecipe.promptSnippet, undefined);
     const syncRecipe = createRuntimeToolDefinition(
       {
         args: ["path"],
@@ -631,7 +631,7 @@ test("Runtime tool prompt snippets fall back without an authored description", (
       },
       async () => ({ stdout: "ok", stderr: "", code: 0, killed: false }),
     );
-    assert.equal(syncRecipe.promptSnippet, "Execute template recipe: validate_context");
+    assert.equal(syncRecipe.promptSnippet, undefined);
     const command = createRuntimeToolDefinition(
       {
         args: ["file"],
@@ -642,7 +642,7 @@ test("Runtime tool prompt snippets fall back without an authored description", (
       },
       async () => ({ stdout: "ok", stderr: "", code: 0, killed: false }),
     );
-    assert.equal(command.promptSnippet, "Execute command template: tool {file}");
+    assert.equal(command.promptSnippet, undefined);
   }
 });
 

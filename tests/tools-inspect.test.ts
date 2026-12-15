@@ -60,7 +60,12 @@ async function withRoot(body: (root: string) => Promise<void>) {
 
 const call = (params: object, ctx: unknown) =>
   createInspectToolDefinition().execute("inspect", params, undefined, undefined, ctx);
-const yaml = (text: string) => parseDocument(text).toJS();
+const yaml = (text: string) => {
+  assert.ok(text.startsWith("\n---\n") && text.endsWith("\n---"));
+  const doc = parseDocument(text.slice(5, -4));
+  assert.deepEqual(doc.errors, []);
+  return doc.toJS();
+};
 
 test("Inspect has one optional argument and no views", () => {
   const tool = createInspectToolDefinition();

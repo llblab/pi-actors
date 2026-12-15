@@ -18,6 +18,7 @@ Keep short, single-step work inline. Start with the outcome, not the Recipe form
 | Check a Run or find its actions | `actors_inspect run=<name>`; omit `run` for this session’s list. |
 | Control a running task | `actors_control_apply target=run:<name> action=<action>` |
 | Coordinate several independent actors or subagents | For delegation and profiles, also read the swarm Skill. |
+| Resume after a worker or observer disappeared | [Check what stopped and what survived](./references/runs.md#deadlines-and-interruptions) before assigning a successor. |
 
 To select Recipes and inputs, read the owning capability Skill. Use the four tool names above for new calls. The old `register_tool`, `spawn`, `message` and `inspect` names only dispatch saved calls.
 
@@ -29,7 +30,7 @@ For example, to check a project with an existing npm test script:
 actors_spawn template="npm test"
 ```
 
-Use a trusted executable and arguments, not shell syntax. Put placeholder inputs in `values`, not at the top level. Keep the returned `run` name. A launch is not a result. If the receipt says `launched: false`, [do not wait](#launches-from-inside-an-actor).
+Use a trusted executable and arguments, not shell syntax. Put placeholder inputs in `values`, not at the top level. For long work, [check which deadline ends the work](./references/runs.md#deadlines-and-interruptions). Keep the returned `run` name. A launch is not a result. If the receipt says `launched: false`, [do not wait](#launches-from-inside-an-actor).
 
 - **Finite Run:** finish independent work, then wait. Do not poll. The coordinator normally receives the result at a step boundary or when idle. Check the outcome and required artifacts. For clipped text, continue in the first listed file at `[Read from line N]` only if needed.
 - **Silent Run:** no completion is expected. Use its recorded files or inspect when you need the outcome.
@@ -95,7 +96,7 @@ Existing recipes win. To keep a default off, use [disable](./references/persiste
 
 ### Request one visible self-prompt
 
-Only the coordinator can request a self-prompt during active work. Call the installed tool with literal `prompt` text. Deferred loops use `followUp` (the default when `delivery` is omitted): it requires Pi ≥1.1.0, waits for confirmed non-aborted settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, 3000 ms by default after settlement unless a specialized tool sets another default). On older hosts leave a checkpoint without claiming continuation. Check `delay_ms` in the receipt. Use `steer` for urgent checkpoints during active work: it targets the next eligible active boundary, never wakes idle and rejects an explicit `delay`.
+Only the coordinator can request a self-prompt during active work. Supply `prompt` as a nonblank string, never a null or a value to stringify. Deferred loops use `followUp` (the default when `delivery` is omitted): it requires Pi ≥1.1.0, waits for confirmed non-aborted settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, 3000 ms by default after settlement unless a specialized tool sets another default). On older hosts leave a checkpoint without claiming continuation. Check `delay_ms` in the YAML between `---` lines. This receipt confirms scheduling, not delivery. Use `steer` for urgent checkpoints during active work: it targets the next eligible active boundary, never wakes idle and rejects an explicit `delay`.
 
 A new accepted request replaces the pending one. Observed input or shutdown cancels it. Blocked, conflicting or unknown Run completion state, or a completion flush deferred until idle, does not cancel it; an actually delivered Run steer cancels it, while a delivered Run completion cancels a pending steer and defers a followUp until its completion turn settles, then starts its full delay. Without an explicit non-aborted settlement, the host cannot trigger a follow-up. Acceptance does not prove delivery, permit replay or authorize new work. An unrecorded completion-send fault at settlement leaves the pending `followUp` waiting for the next clean settlement with a diagnostic, not a countdown or retry. `actors_inspect` without `run` shows the current session’s live `notify` phase (`pending`, `countdown` with `remaining_ms`, `awaiting_start`, or `running`) without its prompt or wake id; a `run=<name>` summary does not carry it. A confirmed conflict/unknown completion block appears there as `completion_recovery` (exact batch id, evidence `conflict` or `unknown`, closed reason, `notify_affected: false`); it does not suppress Notify and clears when the batch resolves or the session lifetime ends. Do not rely on precedence over a transport’s private queue.
 
@@ -132,7 +133,7 @@ When an operation fails:
 
 1. Keep the intended Recipe or tool name.
 2. Read the error: it states the reason. For a Run, use `actors_inspect run=<name>`.
-3. Check for prior effects. Retry only if safe and the cause is fixed.
+3. [Reconcile prior effects](./references/runs.md#deadlines-and-interruptions) before retrying. Retry only if safe and the cause is fixed.
 
 Stop if spawn and registration resolve the same Recipe differently. When tool exposure was requested, stop if registration persists but is not callable. Stop if success cannot be shown by a result or receipt.
 

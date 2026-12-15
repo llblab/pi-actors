@@ -47,10 +47,10 @@ test("AX document framing keeps exactly one host-separation blank line", () => {
     assert.equal(text.startsWith("\n\n"), false);
   }
   assert.equal(withLeadingLineBreak("\n\nfield: 1"), "\nfield: 1");
-  assert.equal(compactYamlDocument({ field: 1 }), "\nfield: 1");
-  // A separate opaque body is introduced by exactly one delimiter pair; metadata-only stays bare.
+  assert.equal(compactYamlDocument({ field: 1 }), "\n---\nfield: 1\n---");
+  // A separate opaque body is introduced by exactly one delimiter pair; metadata-only uses the same pair.
   assert.equal(frameMetadataDocument("field: 1\n", "body"), "---\nfield: 1\n---\nbody");
-  assert.equal(frameMetadataDocument("field: 1\n"), "field: 1\n");
+  assert.equal(frameMetadataDocument("field: 1\n"), "---\nfield: 1\n---");
   // The shared error adapter normalizes any pre-existing leading newlines to one.
   const error = new Error("\n\nfield: 1");
   assert.equal(spaceToolError(error), error);
@@ -59,10 +59,10 @@ test("AX document framing keeps exactly one host-separation blank line", () => {
 
 function launchMetadata(text: string): Record<string, any> {
   assert.ok(text.startsWith("\n") && !text.startsWith("\n\n"));
-  assert.ok(text.endsWith("\n"));
-  assert.doesNotMatch(text.slice(1), /^(?:---|```|- run:)/u);
+  assert.ok(text.endsWith("\n---"));
+  assert.ok(text.startsWith("\n---\n")); assert.doesNotMatch(text.slice(5, -4), /^(?:---|```|- run:)/u);
   assert.ok(Buffer.byteLength(text) <= 16384);
-  const document = parseDocument(text, { version: "1.2", schema: "core", uniqueKeys: true });
+  const document = parseDocument(text.slice(5, -4), { version: "1.2", schema: "core", uniqueKeys: true });
   assert.deepEqual(document.errors, []);
   assert.equal(Array.isArray(document.toJS()), false);
   return document.toJS();
@@ -73,7 +73,7 @@ const omittedLaunchRow = { state: "omitted", reason: "response_too_large", shown
 
 test("Compact launch metadata is a native YAML mapping", () => {
   const text = compactAsyncRunStatus({ run: "demo", status: "running", pid: 123 });
-  const document = parseDocument(text, { version: "1.2", schema: "core" });
+  const document = parseDocument(text.slice(5, -4), { version: "1.2", schema: "core" });
   assert.deepEqual(document.errors, []);
   assert.equal(Array.isArray(document.toJS()), false);
   assert.equal(document.toJS().pid, 123);
@@ -219,14 +219,14 @@ test("Compact launch native scalars, literal locations, privacy and wrapper spac
   assert.equal(metadata.code, 0); assert.equal(metadata.killed, true); assert.equal(metadata.draft_recipe, "?");
   assert.deepEqual(metadata.run_files, { directory: path });
   assert.equal(metadata.next, undefined); assert.equal(metadata.file_investigation, undefined);
-  assert.doesNotMatch(text, /not disclosed|```|^---|\{"state"/mu);
-  assert.match(text, /^\nrun:/u); assert.match(text, /draft_recipe: "\?"/u);
+  assert.doesNotMatch(text, /not disclosed|```|\{"state"/mu);
+  assert.match(text, /^\n---\nrun:/u); assert.match(text, /draft_recipe: "\?"/u);
   assert.equal(JSON.stringify(value), before);
   assert.equal(withLeadingLineBreak(text), text);
   const wrapped = spaceToolResult({ content: [{ type: "text", text }], details: value });
   assert.equal(wrapped.content[0].text, text); assert.equal(wrapped.details, value);
   assert.deepEqual(spaceToolResult(wrapped), wrapped);
-  assert.ok(`header\n${text}`.startsWith('header\n\nrun:'));
+  assert.ok(`header\n${text}`.startsWith('header\n\n---\nrun:'));
   for (const file_navigation of [null, { state: "unavailable", reason: "session_changed" }]) {
     assert.deepEqual(launchMetadata(compactAsyncRunStatus({ run: "demo", file_navigation })).next, launchHint("demo"));
   }
@@ -340,7 +340,7 @@ test("YAML metadata descriptive keys stay plain while ambiguous, BOM and prototy
   const forbidden = /[\u007f-\u009f\u2028\u2029\ufffe\uffff]/u;
   for (const selected of [text, compactYamlDocument(value), spawnMetadataText(value, true, "unused")]) {
     assert.doesNotMatch(selected, forbidden);
-    assertR3Yaml(selected, value);
+    assertR3Yaml(selected === text ? selected : selected.slice(5, -3), value);
   }
   const notice = formatYamlNotice(literals);
   assert.doesNotMatch(notice, forbidden);
@@ -475,8 +475,8 @@ test("YAML metadata budgets include UTF-8, escaping, indentation and final newli
 
 function fullSpawnMetadata(text: string): any {
   assert.ok(text.startsWith("\n") && !text.startsWith("\n\n"));
-  assert.doesNotMatch(text.slice(1), /^(?:---|\.\.\.|%YAML|```)/u);
-  const document = parseDocument(text, { version: "1.2", schema: "core", uniqueKeys: true });
+  assert.ok(text.startsWith("\n---\n")); assert.doesNotMatch(text.slice(5, -4), /^(?:---|\.\.\.|%YAML|```)/u);
+  const document = parseDocument(text.slice(5, -4), { version: "1.2", schema: "core", uniqueKeys: true });
   assert.deepEqual(document.errors, []);
   visit(document, (_key, node) => {
     assert.equal(isAlias(node), false);

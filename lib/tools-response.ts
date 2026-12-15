@@ -173,9 +173,9 @@ export function formatYamlNotice(value: Record<string, string | number | boolean
   return formatSelectedYamlMetadata(selected).replace(/\n$/u, "");
 }
 
-/** Close one rendered YAML header; a separate opaque body gets exactly one delimiter pair. */
+/** Close one rendered YAML header; only an opaque body follows the closing marker. */
 export function frameMetadataDocument(header: string, body?: string): string {
-  return body === undefined ? header : `---\n${header}---\n${body}`;
+  return `---\n${header}---${body === undefined ? "" : "\n" + body}`;
 }
 
 export function formatMarkdownField(key: string, value: string, depth = 0): string {
@@ -321,10 +321,10 @@ export function compactAsyncRunStatus(value: unknown): string {
     navigation = JSON.parse(json!);
   }
   const direct = hasNavigation && asRecord(status.file_navigation).state === "available" && asRecord(navigation).state === "available";
-  const budget = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
+  const budget = TOOL_HEADER_BUDGET;
   const render = (metadata: Record<string, unknown>): string | undefined => {
     const rendered = renderYamlMetadata(metadata, budget);
-    return rendered.state === "available" ? withLeadingLineBreak(rendered.text) : undefined;
+    return rendered.state === "available" ? frameToolHeader(rendered.text) : undefined;
   };
   // Invalid selected scalars are unavailable whole values, never repaired strings/paths.
   for (const group of [core, fields]) {
@@ -372,21 +372,21 @@ export function spawnMetadataText(value: unknown, verbose: boolean | undefined, 
   if (!verbose) return compact;
   // Original selection faults remain exact, outside the recoverable projection boundary.
   const selected = JSON.stringify(value, null, 2);
-  if (selected === undefined) return `\n${unavailableSpawnProjection("yaml_projection_failed")}`;
+  if (selected === undefined) return frameToolHeader(unavailableSpawnProjection("yaml_projection_failed"));
   try {
     const clone: unknown = JSON.parse(selected), pending: unknown[] = [clone];
     // Only the JSON clone is walked; full metadata borrows no bounded emitter allowance.
     while (pending.length) {
       const current = pending.pop();
-      if (typeof current === "string" && !current.isWellFormed()) return `\n${unavailableSpawnProjection("malformed_selected_text")}`;
+      if (typeof current === "string" && !current.isWellFormed()) return frameToolHeader(unavailableSpawnProjection("malformed_selected_text"));
       if (current && typeof current === "object") for (const [key, child] of Object.entries(current)) {
-        if (!key.isWellFormed()) return `\n${unavailableSpawnProjection("malformed_selected_text")}`;
+        if (!key.isWellFormed()) return frameToolHeader(unavailableSpawnProjection("malformed_selected_text"));
         pending.push(child);
       }
     }
-    return `\n${formatSelectedYamlMetadata(clone)}`;
+    return frameToolHeader(formatSelectedYamlMetadata(clone));
   } catch {
-    return `\n${unavailableSpawnProjection("yaml_projection_failed")}`;
+    return frameToolHeader(unavailableSpawnProjection("yaml_projection_failed"));
   }
 }
 
@@ -399,7 +399,14 @@ export function nestedLaunchResult(receipt: { result: string; launched: false; r
 }
 
 /** Compact metadata-only document text: one leading LF, no trailing LF, shared emitter budget. */
+// Frontmatter is a presentation envelope, not a YAML multi-document stream.
+// The encoder's terminal LF becomes the separator before the closing marker.
+export const TOOL_HEADER_BUDGET = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - Buffer.byteLength("\n---\n---");
+
+export function frameToolHeader(header: string): string {
+  return withLeadingLineBreak(frameMetadataDocument(header));
+}
+
 export function compactYamlDocument(value: Record<string, unknown>): string {
-  const text = growYamlDocument(() => value, [], Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
-  return `\n${text.replace(/\n$/u, "")}`;
+  return frameToolHeader(growYamlDocument(() => value, [], TOOL_HEADER_BUDGET));
 }

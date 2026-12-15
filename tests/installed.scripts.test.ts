@@ -810,7 +810,7 @@ for (const layout of ["source", "packed"] as const) {
       ], { timeout: 50000 });
       const { VERSION } = await import("@earendil-works/pi-coding-agent");
       const supported = !/^1\.0\./.test(VERSION);
-      assert.deepEqual(JSON.parse(stdout.trim()), { layout, supported, starts: supported ? 10 : 8, settlements: supported ? 9 : 7, step: supported ? 19 : 17 });
+      assert.deepEqual(JSON.parse(stdout.trim()), { layout, supported, starts: supported ? 11 : 9, settlements: supported ? 10 : 8, step: supported ? 22 : 20 });
     } finally { await rm(root, { recursive: true, force: true }); } // Scripted SDK only, no Run launched.
   });
 }
@@ -1265,7 +1265,10 @@ test("packed artifact first session preserves agent-native Skill and tool parity
     assert.deepEqual(loaded.registration.required_args, ping.required);
     assert.deepEqual(loaded.registration.optional_args, ["marker"]);
     assert.match(loaded.registerDescription, /List registered names with \{\}/);
-    const inventory = parseDocument(loaded.inventory).toJS();
+    assert.ok(loaded.inventory.startsWith("\n---\n") && loaded.inventory.endsWith("\n---"));
+    const inventoryHeader = parseDocument(loaded.inventory.slice(5, -3));
+    assert.deepEqual(inventoryHeader.errors, []);
+    const inventory = inventoryHeader.toJS();
     assert.deepEqual(inventory.registered_tools, ["actors_notify", "music_player", "packed_ping"]);
     assert.equal(inventory.registered_tools_coverage.omitted, 0);
     assert.equal(Object.hasOwn(inventory, "callable_now"), false);
@@ -1624,7 +1627,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["session-evidence", ".*", 7],
       ["execution-sessions", ".*", 4],
       ["inspector", ".*", 46, windows ? 1 : 0],
-      ["agent-journeys", "^Recipe authoring example |^Unified subagent tool journeys ", 2],
+      ["agent-journeys", "^Recipe authoring example |^Unified subagent tool journeys |^actors_tool_register persists imports-based ", 3],
       ["review-swarm-dogfood", ".*", 2, windows ? 2 : 0],
     ] as const) {
       const sourceTest = await readFile(join(process.cwd(), "tests", owner + ".test.ts"), "utf8");
@@ -1714,7 +1717,7 @@ test("packed Control refusals and age cleanup share the compiled owners", async 
     const retention = await import(pathToFileURL(join(packageDir, "dist/lib/runs-retention.js")).href);
     const message = await import(pathToFileURL(join(packageDir, "dist/lib/tools-message.js")).href);
     assert.equal(message.compactControlResult({ target: "run:demo", action: "kill" }, { stopped: true, killed: true }),
-      '\nrun: "demo"\naction: "kill"\nresult: "kill attempted"\ntermination: "unconfirmed"\nnext:\n  tool: "actors_inspect"\n  run: "demo"\n');
+      '\n---\nrun: "demo"\naction: "kill"\nresult: "kill attempted"\ntermination: "unconfirmed"\nnext:\n  tool: "actors_inspect"\n  run: "demo"\n---');
     const publicControl = message.createControlToolDefinition();
     await assert.rejects(publicControl.execute("packed-control-copy", { target: "runtime", action: "review.retry" }, undefined, undefined, {}),
       /Control actuation unavailable in isolated flat mode/);
@@ -1725,7 +1728,8 @@ test("packed Control refusals and age cleanup share the compiled owners", async 
     const directLocations = { state: "available", run: "demo", run_instance_id: "generation-A", directory: "/controlled/demo", files: [] };
     const directLaunch = responses.compactAsyncRunStatus({ run: "demo", status: "running", launch_kind: "spawn", reused: true, file_navigation: directLocations });
     assert.match(directLaunch, /existing Run reused/);
-    const directLaunchDocument = parseDocument(directLaunch, { version: "1.2", schema: "core", uniqueKeys: true });
+    assert.ok(directLaunch.startsWith("\n---\n") && directLaunch.endsWith("\n---"));
+    const directLaunchDocument = parseDocument(directLaunch.slice(5, -3), { version: "1.2", schema: "core", uniqueKeys: true });
     assert.deepEqual(directLaunchDocument.errors, []);
     assert.deepEqual(directLaunchDocument.toJS().run_files, { directory: directLocations.directory });
     assert.equal(Object.hasOwn(directLaunchDocument.toJS(), "launch_kind"), false);
@@ -2663,7 +2667,7 @@ test("installed Skill Recipe QA matches the source capability inventory", async 
       ...args,
     ]);
     assert.deepEqual(JSON.parse(installed.stdout), JSON.parse(source.stdout));
-    assert.equal(JSON.parse(installed.stdout).total, 62);
+    assert.equal(JSON.parse(installed.stdout).total, 63);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

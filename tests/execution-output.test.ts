@@ -33,9 +33,9 @@ test("Failure formatter puts exit facts in a YAML header and keeps both stream b
   assert.equal(output.text, "\n---\nexit_code: 2\nkilled: false\n---\nstderr:\nboom\n\nstdout:\npartial");
 });
 
-test("Failure formatter stays metadata-only bare YAML when no stream text was selected", () => {
+test("Failure formatter stays metadata-only framed YAML when no stream text was selected", () => {
   assert.deepEqual(formatFailureOutput("tool", 2, true, "", " \n "), {
-    text: "\nexit_code: 2\nkilled: true\n",
+    text: "\n---\nexit_code: 2\nkilled: true\n---",
     truncated: false,
   });
 });

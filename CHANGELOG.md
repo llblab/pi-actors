@@ -2,6 +2,15 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 3.3.0: Local ACP, Notify and Delegation
+
+- `Local ACP`: Enroll a trusted ACP v1 stdio executable as a Swarm profile. Existing roles can use it without changing their prompts. Permission requests and unsupported tool restrictions fail closed.
+- `Tool descriptions`: Registered tools use their description without a second system-prompt snippet or a command-derived fallback.
+- `Notify validation`: Reject non-string prompts before host coercion, including through renamed registrations.
+- `Tool receipts`: Fresh YAML metadata uses symmetric `---` lines, including both Notify modes. Parse only the enclosed header or consume structured details. Notify acceptance confirms scheduling, not delivery.
+- `Actors`: The Run guide distinguishes execution deadlines from observer timeouts and explains how to check surviving work before resuming without duplicating effects.
+- `Swarm`: The coordination guide explains when to delegate, how to resolve conflicting evidence and what to preserve before handing off work or retiring a workspace.
+
 ## 3.2.0: Notify Priority and Live Inspection
 
 - `Notify precedence`: A pending self-prompt yields only to actual higher-priority delivery or input/abort/scope loss. A delivered Run steer cancels it; a delivered Run completion cancels a pending steer and defers a pending followUp across that completion turn, starting its full idle delay at the next clean settlement. Blocked, conflicting or unknown completion batches and idle flushes no longer suppress Notify.
@@ -148,7 +157,7 @@
 
 ## 0.56.1: YAML Registry Receipts
 
-- `Registry Receipts`: Successful registration/update, listing/deletion and draft-promotion replies now use bare block YAML with native lists, whole-value omissions and exact opaque scalars within the existing16KiB limit. Complete warnings retain priority. Normal callability stays Boolean; draft preserves its selected string display. Getter/coercion and partial-effect behavior, machine details, notices and saved messages stay unchanged. No input migration, automatic reload or retry is introduced.
+- `Registry Receipts`: Successful registration/update, listing/deletion and draft-promotion replies now use framed block YAML with native lists, whole-value omissions and exact opaque scalars within the existing16KiB limit. Complete warnings retain priority. Normal callability stays Boolean; draft preserves its selected string display. Getter/coercion and partial-effect behavior, machine details, notices and saved messages stay unchanged. No input migration, automatic reload or retry is introduced.
 
 ## 0.56.0: AX, File Navigation and Runtime Safety
 

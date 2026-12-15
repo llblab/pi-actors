@@ -5,7 +5,6 @@
  */
 
 import type { DirectRunSummary } from "./inspector.ts";
-import { RUN_DELIVERY_MODEL_MAX_BYTES } from "./limits.ts";
 import type { DirectRunInventory } from "./runs-index.ts";
 import { readCoreToolRecipe } from "./recipes-references.ts";
 import type { CompletionRecoveryDiagnostic } from "./run-ui-runtime.ts";
@@ -28,7 +27,7 @@ export interface InspectRunPorts {
 
 function failure(fields: Record<string, unknown>): Error {
   const rendered = ToolsResponse.renderYamlMetadata(fields, 4096);
-  return new Error(rendered.state === "available" ? rendered.text.replace(/\n$/u, "") : String(fields.result));
+  return new Error(rendered.state === "available" ? ToolsResponse.frameToolHeader(rendered.text) : String(fields.result));
 }
 
 function clip(text: string): string {
@@ -56,10 +55,9 @@ function listRuns(ports: InspectRunPorts) {
         batch: recovery.batch, evidence: recovery.evidence, reason: recovery.reason, notify_affected: false } }),
       ...(observed.coverage === "partial" || omitted > 0 ? { partial: true } : {}),
       ...(omitted > 0 ? { runs_omitted: omitted } : {}) };
-    const rendered = ToolsResponse.renderYamlMetadata(details, RUN_DELIVERY_MODEL_MAX_BYTES);
-    // The encoded terminal LF is replaced by the one public leading LF; the byte count is unchanged.
+    const rendered = ToolsResponse.renderYamlMetadata(details, ToolsResponse.TOOL_HEADER_BUDGET);
     return rendered.state === "available"
-      ? { content: [{ type: "text" as const, text: `\n${rendered.text.slice(0, -1)}` }], details } : undefined;
+      ? { content: [{ type: "text" as const, text: ToolsResponse.frameToolHeader(rendered.text) }], details } : undefined;
   };
   const full = render(runs.length);
   if (full) return full;

@@ -976,6 +976,7 @@ test("Swarm capability pack exposes the exact migrated inventory", () => {
     "swarm/architect",
     "swarm/checkpoint-continuation",
     "swarm/development-tasking",
+    "swarm/harness-acp",
     "swarm/harness-agy",
     "swarm/harness-claude",
     "swarm/harness-codex",
@@ -1033,7 +1034,7 @@ test("Actors capability pack exposes the exact migrated inventory", () => {
 
 test("Packaged Skill Recipes parse and resolve imports", () => {
   const components = listSkillRecipes(packageSkillContext);
-  assert.equal(components.length, 62);
+  assert.equal(components.length, 63);
   const emptyUserRoot = join(packageRoot, ".qa-empty-user-recipes");
   for (const component of components) {
     const config = readResolvedRecipeConfig(component.file, [], {

@@ -112,9 +112,9 @@ function spawnGuardText(kind: "state_dir" | "namespace" | "id", value?: string):
   // Measure the shared emitter's own projection: an unfit selected value must become an omission, not a clip.
   const render = (selected?: Record<string, unknown>): string | undefined => {
     const rendered = ToolsResponse.renderYamlMetadata({ field: kind === "state_dir" ? "state_dir" : "as", ...(selected ?? {}), ...facts },
-      Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
+      ToolsResponse.TOOL_HEADER_BUDGET);
     return rendered.state === "available"
-      ? ToolsResponse.withLeadingLineBreak(ToolsResponse.frameMetadataDocument(rendered.text))
+      ? ToolsResponse.frameToolHeader(rendered.text)
       : undefined;
   };
   const required = (selected?: Record<string, unknown>) => render(selected) ?? render()!;

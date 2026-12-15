@@ -10,7 +10,6 @@ import * as Limits from "./limits.ts";
 import * as ModelContext from "./model-context.ts";
 import type { RegisteredTool } from "./config.ts";
 import * as Execution from "./execution.ts";
-import * as Prompts from "./prompts.ts";
 import * as RecipesContext from "./recipes-context.ts";
 import { summarizeRegisteredToolArgs } from "./recipes-discovery.ts";
 import * as RecipesReferences from "./recipes-references.ts";
@@ -210,14 +209,14 @@ export function createRuntimeToolDefinition(
     label: cfg.name,
     description,
     parameters: Schema.objectSchema(paramSchema, required),
-    promptSnippet: Prompts.formatToolPromptSnippet(description, () =>
-      isRecipe
-        ? Prompts.formatRecipeToolPromptSnippet(
-            cfg.recipe?.name ?? String(cfg.template),
-            isAsyncRecipe,
-          )
-        : Prompts.formatRegisteredToolPromptSnippet(cfg.template),
-    ),
+    ...(cfg.recipe?.native?.operation === "notify" ? {
+      prepareArguments(args: unknown) {
+        const prompt = args && typeof args === "object"
+          ? Object.getOwnPropertyDescriptor(args, "prompt")?.value : undefined;
+        if (typeof prompt !== "string" || !prompt.trim()) throw new Error("notify requires a nonblank prompt");
+        return args;
+      },
+    } : {}),
     async execute(
       toolCallId: string,
       params: unknown,

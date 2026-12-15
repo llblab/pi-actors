@@ -7,7 +7,7 @@ actors_inspect run=demo-0
 actors_inspect
 ```
 
-`run` is the only argument. `run:demo-0`, the spelling `actors_control_apply` uses, is accepted too. The output is bare block YAML, and the same object is returned as structured details.
+`run` is the only argument. `run:demo-0`, the spelling `actors_control_apply` uses, is accepted too. The output is framed block YAML, and the same object is returned as structured details.
 
 ## Run list
 

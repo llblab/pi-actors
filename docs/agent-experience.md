@@ -11,6 +11,32 @@ This document is the normative presentation standard. Source and tests establish
 
 **The rule in one line:** structured inputs stay JSON; runtime-authored output metadata is block YAML; authored text stays unchanged Markdown outside that metadata.
 
+## One observable contract
+
+**One meaning, one representation. One responsibility, one owner. Different mechanisms, one observable contract.**
+
+- Put selection guidance in the tool description, argument constraints in the schema and operating steps in the owning Skill. Link to evidence rather than copying it into every layer.
+- Compare transports by running the same role. Preserve the authored answer and distinguish success from partial output, refusal and cancellation. If a transport cannot enforce a required restriction, refuse rather than silently relaxing it. Do not invent a shared cause from an exit code.
+- Name the clock and its owner: delay postpones a start, timeout bounds execution, a deadline marks a cutoff, and an observer's wait limits observation only. Show units. Never infer that work stopped because observation ended.
+
+Use these checks for new surfaces and changes. Equivalent meaning does not require identical wire formats or rewriting saved history.
+
+## Delivery symmetry
+
+The user and agent must see the same delivered message. Transport is not its co-author. Keep provenance and authority structural, not hidden instructions or added prose. A scheduling receipt is not delivery.
+
+### Notify host requirements
+
+For every registration of `actors/notify`, require an own `prompt: string | null` before coercion. Reject missing, undefined, empty and whitespace-only input. Preserve all other strings exactly, including "null". Primitive null is a contentless continuation, displayed as literal null under the existing source label, never model text. Use one immutable event for history, provider projection and TUI. Preserve countdown and scheduling.
+
+Pi 1.10.0 cannot implement this through ordinary custom messages. Both the steer boundary entry and followUp wake use `lib/self-prompt.ts`'s entry builder. Pi's `core/messages.d.ts` excludes null; `core/messages.js` converts custom messages to user input without customType or details. The interactive custom-message renderer sees the original type, not provider acceptance. The extension sendMessage binding in `core/agent-session.js` reports asynchronous errors separately. Neither a rendered entry nor a send return proves model delivery. Keep current behavior until this boundary changes.
+
+The Pi 1.10.0 `pi-ai` validator coerces before execution. Offline `validateToolArguments` probes with a required string turned null into "null". A string/null union preserved both and the empty string, but converted numbers and booleans to strings. Adding a nonblank pattern to the string branch of `anyOf` turned an empty string into null. Validate raw presence, type and blankness before coercion; never infer the original value from the executor input. `convertToLlm` preserved Unicode and whitespace but dropped provenance; forcing null or an empty array through it still produced a user role, not a supported continuation.
+
+The agent loop calls `prepareArguments` before `validateToolArguments`; this is the raw-input guard point, not delivery evidence. `before_provider_request` can replace an opaque payload but cannot introduce a portable non-user role. `after_provider_response` reports HTTP status and headers even on errors and retries, before stream consumption, with transport-dependent coverage. Neither hook acknowledges an individual wake. Do not match events by prompt text or fabricate tool results.
+
+Minimum host capability: a correlated, cancellable self-event with non-user origin and no authority preserved through provider conversion and replay, plus a text-free wake for null. Commit the visible history entry only on confirmed inclusion in the model turn; suppress cancelled, superseded or rejected events, and do not replay uncertain sends. Unsupported adapters must refuse before scheduling. A renderer, empty text array or details-only flag cannot establish these properties. Keep prior history unchanged.
+
 ## Purpose
 
 AX means **Agent Experience**: give an agent enough structured, visible context to understand what happened and choose its next step, in a form a person can read at a glance. One projection serves both audiences. The agent should not have to reconstruct meaning from a raw dump, and the human should not get decorative prose that hides the facts.
@@ -44,7 +70,7 @@ Out of scope: machine JSON, canonical journals, SDK DTOs, parameter schemas, nat
 
 Framing depends on which parts the runtime actually selected:
 
-- **Metadata only** — bare YAML: no `---`, no code fence, no empty frontmatter. Routine tool, spawn, attachment and registration receipts usually take this form; they report invocation facts, not the Actor's eventual result.
+- **Metadata only** — fresh tool responses put one `---` line above and below the YAML. These are frontmatter boundaries, not two YAML documents. Parse only the enclosed mapping or use structured details. Count both markers and the public separator in the response budget. Saved cards and standalone UI notices keep their own contracts.
 - **Metadata plus body** — exactly one `---` line above and below the YAML header, then the selected text at the left margin. The delimiters separate two languages; the body is neither a YAML scalar nor fenced.
 - **Body only** — emit the selected text unchanged, without an empty header, compiler delimiters or a compiler-added fence. Host invocation spacing remains separate.
 
@@ -65,12 +91,14 @@ Syntax:
 Illustrative metadata-only spawn receipt (not real Run data):
 
 ```yaml
+---
 run: review-0
 state: running
 recipe: swarm/subagent-prompt
 model:
   source: explicit
   value: example/model
+---
 ```
 
 Code fences around examples in this document are explanatory only and never part of emitted text.

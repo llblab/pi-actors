@@ -6,7 +6,7 @@ The bundled `swarm/subagent` is the reusable capability. Its starter runs in the
 
 The registered `user/subagent` owns local policy. Use `defaults` for overridable preferences. For restrictions, expose only the free inputs, enumerate authorized profiles and pin the remaining arguments in each branch. Use the registered tool for delegation; never fall back to the starter to evade a restriction.
 
-- The authored `description` is projected into the host tool context for every session, so enrolled profiles and their limits are visible without copying them into memory.
+- Keep `description` to the tool’s purpose by default. For a wider view, add one short distinction per selectable profile, e.g. `fast: triage; deep: independent review`. The enum already lists names. Do not paste imported descriptions, commands, credentials or local paths. Update this text when removing a choice; it does not enforce policy.
 - `profile:enum(<ids>)` is the complete set of delegable profiles. A pinned profile omits model, reasoning and permission flags from public inputs. The uncustomized Pi starter instead exposes `model`, `thinking` and `tools` as overrides.
 - Each branch is selected by `when: "profile == <id>"`. One Recipe therefore dispatches to Pi itself and to any explicitly enrolled harness without kernel or Skill changes.
 - A `disabled: true` file stays persisted but exposes no tool. Deleting the file re-seeds the Pi-only starter at the next session start, so `disabled: true` is the durable off switch.
@@ -78,6 +78,28 @@ Fields worth pinning per external branch:
 | `profile` | Non-executing metadata: `kind: "external_harness"`, `harness`, `binary`, `harness_version`, `model`, `reasoning`, `capabilities`, `isolation`, `auth_mode: "native"`, optional read-only `check_command`. |
 
 A registered Recipe carries its `imports` verbatim on disk without flattening imported harness primitives inline; both Level-1 `imports` and Level-0 raw inline branches coexist inside one `subagent` tool and one `profile:enum(...)` list. Use `failure: "branch"` on profile branches so direct `subagent` calls fail closed while degraded parallel review fanouts (`min_successful_reviewers`) still respect branch-scoped failure. Immutable delivery-lineage variables are rejected in `env` and cannot be unset or overridden.
+
+## Local ACP profile
+
+For a trusted, already authenticated ACP v1 stdio agent, add `"acp": "swarm/harness-acp"` to the imports and a matching profile enum choice. Keep the role unchanged. In the configurator, bind the approved executable and JSON argument array as constants, never as free caller arguments. Example branch (replace the illustrative path and flags with verified native settings):
+
+```json
+{
+  "when": "profile == local-review",
+  "name": "acp",
+  "values": {
+    "binary": "/opt/example/bin/agent",
+    "argv": "[\"--stdio\"]",
+    "prompt": "{prompt}",
+    "cwd": "{cwd}",
+    "tools": "{tools}"
+  }
+}
+```
+
+Choose CLI instead if a tool allowlist is required. Empty `tools` does not sandbox the agent: it can still use its own credentials and native capabilities. The client offers no filesystem or terminal services and cancels on permission requests. Never use this profile for a no-tools stage unless the agent independently enforces that restriction.
+
+Each call opens one fresh session. Keep the prompt and total incoming protocol stream within 4 MiB each and plan for less than 590 seconds. Only a nonblank text answer with `end_turn` and a clean process exit is returned. On refusal, interruption or missing output, check prior effects before any further delegation; never switch transports automatically.
 
 ## Tool policy and stage inputs
 

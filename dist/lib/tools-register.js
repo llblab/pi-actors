@@ -18,7 +18,6 @@ export function createRegisterToolDefinition(deps) {
     return {
         ...readCoreToolRecipe("register"),
         label: "Register Tool",
-        promptSnippet: Prompts.REGISTER_TOOL_PROMPT_SNIPPET,
         promptGuidelines: Prompts.REGISTER_TOOL_GUIDELINES,
         parameters: objectSchema({
             args: stringSchema(Prompts.REGISTER_TOOL_PARAM_DESCRIPTIONS.args),

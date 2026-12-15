@@ -24,8 +24,8 @@ import { renderYamlMetadata } from "../lib/tools-response.ts";
 
 /** Bare block-YAML Control receipt text including the public adapter's one leading LF. */
 function controlDocumentText(value: Record<string, unknown>): string | undefined {
-  const rendered = renderYamlMetadata(value, Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1);
-  return rendered.state === "available" ? "\n" + rendered.text : undefined;
+  const rendered = renderYamlMetadata(value, Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 8);
+  return rendered.state === "available" ? "\n---\n" + rendered.text + "---" : undefined;
 }
 function controlDocument(value: Record<string, unknown>): string {
   const text = controlDocumentText(value);
@@ -61,7 +61,8 @@ test("Compact Control receipts omit an unfit typed next as a whole action", () =
   for (const size of [17000, 16300]) {
     const text = compactControlResult({ target: "run:demo", action: "pause" },
       { delivery: "queued", next_actions: ["actors_inspect run=" + "x".repeat(size)] });
-    const doc = parseDocument(text);
+    assert.ok(text.startsWith("\n---\n") && text.endsWith("\n---"));
+    const doc = parseDocument(text.slice(5, -3));
     assert.deepEqual(doc.errors, []); assert.ok(Buffer.byteLength(text) <= Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
     const value = doc.toJS();
     assert.equal(value.run, "demo"); assert.equal(value.delivery, "queued"); assert.equal(value.handling, "unconfirmed");
@@ -232,7 +233,7 @@ test("Compact Control gives one relevant follow-up and never coerces nested stat
       controlDocument({ ...facts, next: { instruction } }));
 });
 
-test("AX Control records stay bare YAML, keep authored values opaque and distinguish next actions from facts", () => {
+test("AX Control records use framed YAML, keep authored values opaque and distinguish next actions from facts", () => {
   const request: ControlRequest = { target: "run:demo", action: "pause" };
   const delivered = Object.freeze({ delivery: "delivered", control_id: "control-A", private_payload: "PRIVATE_PAYLOAD",
     next_actions: Object.freeze(["actors_inspect run=demo", "Do not repeat"]) });

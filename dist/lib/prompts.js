@@ -1,7 +1,7 @@
 /**
  * Prompt and schema copy helpers
  * Zones: prompts, onboarding, tool schema copy
- * Owns LLM-facing descriptions, prompt snippets, guidelines, and parameter descriptions
+ * Owns LLM-facing descriptions, guidelines, and parameter descriptions
  */
 /** Advice for a known registration, never permission to invoke or re-register it. */
 export function registrationNextActions(tool, callableNow) {
@@ -9,7 +9,6 @@ export function registrationNextActions(tool, callableNow) {
             ? `If execution was requested, call tool ${tool}.`
             : `Check session activation for ${tool}; do not overwrite or spawn.`];
 }
-export const REGISTER_TOOL_PROMPT_SNIPPET = "List registered names with {} or persist Recipes, command templates or drafts as tools";
 export const REGISTER_TOOL_GUIDELINES = [
     "Use actors_tool_register name=<tool> from=<skill>/<recipe> with optional defaults. Do not copy its contract.",
     "Use actors_tool_register template for trusted commands or composition with imports; draft for a reviewed capture.",
@@ -39,32 +38,3 @@ export const REGISTER_TOOL_PARAM_DESCRIPTIONS = {
     update: "Set to true to overwrite an existing tool registration.",
     disabled: "Set true with update=true to disable a persisted tool without deleting its Recipe, or false with update=true to re-enable it.",
 };
-export function formatRegisteredToolPromptSnippet(template) {
-    const rendered = typeof template === "string" ? template : JSON.stringify(template);
-    return `Execute command template: ${rendered}`;
-}
-export function formatRecipeToolPromptSnippet(recipe, asyncRecipe) {
-    return asyncRecipe
-        ? `Start async template recipe: ${recipe}`
-        : `Execute template recipe: ${recipe}`;
-}
-/**
- * Authored Recipe description projected into Pi <tools>: one collapsed single-line
- * snippet bounded at 2048 characters, with the generic recipe/command-template
- * snippet only as fallback when the description is absent or whitespace-only.
- */
-export function formatToolPromptSnippet(description, fallback) {
-    if (typeof description === "string") {
-        const collapsed = description.replace(/\s+/gu, " ").trim();
-        if (collapsed) {
-            if (collapsed.length > 2048) {
-                let cut = 2047;
-                if (collapsed.charCodeAt(cut) >= 0xdc00 && collapsed.charCodeAt(cut) <= 0xdfff)
-                    cut -= 1;
-                return collapsed.slice(0, cut) + "…";
-            }
-            return collapsed;
-        }
-    }
-    return fallback();
-}

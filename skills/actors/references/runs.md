@@ -17,6 +17,16 @@ The owning capability Skill chooses the Recipe and its values. Keep the returned
 - A `singleton: true` Recipe gives one live copy at a permanent address, `run:<skill-name>`. Launching it again is safe: while it runs, the same session gets it back (`existing Run reused`) and another session is refused; once it has ended, the launch restarts it in place. The previous execution's output and evidence are replaced; files the service keeps in its Run directory carry over. A singleton sends no completion, so check it with `actors_inspect`.
 - Only a coordinator session [launches](../SKILL.md#launches-from-inside-an-actor), so there is no tree of nested deliveries.
 
+## Deadlines and interruptions
+
+Before launch, distinguish the command’s timeout, any enclosing Recipe or harness limit, and the observer’s wait window. Size the work to the shortest limit that can **stop execution**. Leave time to check the result and save a handoff. Asking a worker to wait longer cannot extend its enclosing deadline. If the limit is unknown, start with a small independently verifiable step.
+
+When a Run stops without a usable result, inspect it once and answer three questions:
+
+1. **What stopped?** A monitor can exit while a remote job continues. Check the original job ID and revision. A termination signal alone does not identify the cause.
+2. **What changed?** Check for a live writer before assigning a replacement. Inspect the actual diff, retained outputs and native exit status. A patch can survive a lost report; a passing command may still have produced the wrong artifact.
+3. **What remains safe to do?** Verify uncertain steps without repeating them. Resume only work confirmed to be missing and no longer in progress. If a publish request lost its reply, check the destination for the exact version and content before doing anything else. If the outcome is still uncertain, retain the evidence and stop that operation. Do not send it again to find out.
+
 ## Wait
 
 For ordinary finite Runs, results arrive on their own: at the next step boundary while Pi is busy, or as a follow-up when idle. Silent Runs do not send a completion. Do not poll. In the Pi terminal, `▶` / `▷` show observed running Runs in this session, including singleton services. The optional prefix `∞7/42` is Notify’s current streak/session total (warning color previews the next start); `!3.0s` counts down to its delivery attempt. These are activity hints, not Run readiness or time to completion.

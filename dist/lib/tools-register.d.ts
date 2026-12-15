@@ -10,7 +10,6 @@ export declare function createRegisterToolDefinition<TContext>(deps: RegisterToo
     name: string;
     description: string;
     label: string;
-    promptSnippet: string;
     promptGuidelines: string[];
     parameters: Schema.JsonSchema;
     execute: (_toolCallId: string, params: unknown, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: TContext) => Promise<Registry.RegisterToolResult>;

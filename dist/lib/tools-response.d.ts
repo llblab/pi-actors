@@ -31,7 +31,7 @@ export declare function selectYamlField(key: string, value: string | readonly st
 export declare function growYamlDocument(render: () => Record<string, unknown>, order: readonly YamlPart[], byteBudget: number): string;
 /** Uncapped UI-only flat metadata; never borrow a model-output allowance for notices. */
 export declare function formatYamlNotice(value: Record<string, string | number | boolean>): string;
-/** Close one rendered YAML header; a separate opaque body gets exactly one delimiter pair. */
+/** Close one rendered YAML header; only an opaque body follows the closing marker. */
 export declare function frameMetadataDocument(header: string, body?: string): string;
 export declare function formatMarkdownField(key: string, value: string, depth?: number): string;
 export declare function formatLiteralBlock(value: string): string;
@@ -61,4 +61,6 @@ export declare function nestedLaunchResult(receipt: {
     };
 };
 /** Compact metadata-only document text: one leading LF, no trailing LF, shared emitter budget. */
+export declare const TOOL_HEADER_BUDGET: number;
+export declare function frameToolHeader(header: string): string;
 export declare function compactYamlDocument(value: Record<string, unknown>): string;

@@ -70,7 +70,7 @@ If a participant discovers that another scope must change, it emits a dependency
 ## Isolation modes
 
 - `Exclusive paths`: Writers share one worktree only when their complete writable path sets are disjoint and the shared baseline remains stable.
-- `Isolated worktree`: Use when compilation, generated files, imports, or likely dependencies can touch shared repository state.
+- `Isolated worktree`: Use when parallel work would interfere through builds, generated files or shared dependencies. If isolation costs more than it saves, serialize the edits instead.
 - `Artifact-only`: Use for reports, inventories, proposed patches, fixtures, or reviews that the integrator applies later.
 
 The integrator exclusively owns `BACKLOG.md`, `CHANGELOG.md`, lockfiles, generated metadata, public schemas, release manifests, and cross-domain configuration by default. A task card may transfer one of these surfaces to another participant, but never create concurrent ownership. Authors report required shared-surface changes in handoff instead of applying them outside scope.
@@ -96,17 +96,16 @@ Use checkpoints for scope changes, product choices, shared-contract decisions, p
 
 ## Handoff
 
-Every participant returns:
+Return enough for a replacement to resume without the conversation. Combine fields in a short report when they share the same evidence:
 
 ```markdown
 # Handoff
 
 Task:
 Status: complete | degraded | blocked
-Summary:
-Touched scope:
+Baseline and touched scope:
 Behavior or contract changes:
-Checks and results:
+Checks, results and what they did not exercise:
 Artifacts or patch identity:
 Dependencies discovered:
 Risks and unresolved questions:
@@ -153,7 +152,9 @@ The named integrator:
 7. obtains fresh review for conflict-resolved or shared-contract changes;
 8. reports integrated tasks, rejected or deferred work, checks, and residual risks.
 
-Do not treat a clean merge, participant-local tests, or a collection of terminal Runs as integrated completion. Completion requires retained shared state plus coordinator-owned validation evidence.
+Validate the assembled result in the canonical workspace. Check the original user scenario, not just each patch in isolation. Record which revision and local changes the checks covered.
+
+Before retiring a temporary workspace, check for active users and inventory tracked, untracked and valuable ignored files. Transfer the intended changes, findings and required evidence to their agreed destinations. Verify the transfer against the source, including unrelated work that must stay intact. Remove only task-owned workspaces and temporary branches within your authority, after preserving unique history. If ownership or completeness is uncertain, leave the workspace intact and report what remains.
 
 ## Stop conditions
 

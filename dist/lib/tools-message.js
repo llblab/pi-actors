@@ -9,14 +9,13 @@ import { controlInputMismatch, readControlInputs } from "./recipe-control.js";
 import { readCoreToolRecipe } from "./recipes-references.js";
 import * as Schema from "./schema.js";
 import * as ToolsAccess from "./tools-access.js";
-import * as Limits from "./limits.js";
 import * as ToolsResponse from "./tools-response.js";
 function asRecord(value) {
     return value && typeof value === "object" && !Array.isArray(value)
         ? value
         : {};
 }
-const CONTROL_BUDGET = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
+const CONTROL_BUDGET = ToolsResponse.TOOL_HEADER_BUDGET;
 function controlMetadata(value) {
     return ToolsResponse.renderYamlMetadata(value, CONTROL_BUDGET).text;
 }
@@ -63,7 +62,7 @@ function controlGuardText(request, result, options) {
     const render = () => ({ ...identity.selected, action: request.action, result,
         ...(choices ? choices.selected : {}) });
     // Whole identity first, then the complete option sequence: the shorter seed must never manufacture overflow.
-    return ToolsResponse.withLeadingLineBreak(controlDocument(render, choices ? [identity, choices] : [identity]));
+    return ToolsResponse.frameToolHeader(controlDocument(render, choices ? [identity, choices] : [identity]));
 }
 /** Pure first-layer copy; legacy stopped/killed flags are not scope-closure proof. */
 export function compactControlResult(request, result) {
@@ -100,7 +99,7 @@ export function compactControlResult(request, result) {
     const render = () => ({ ...identity.selected, action: request.action, ...facts,
         ...(reason ? reason.selected : {}), ...(state ? state.selected : {}), ...(controlId ? controlId.selected : {}),
         ...(nextPart ? nextPart.selected : {}) });
-    return ToolsResponse.withLeadingLineBreak(controlDocument(render, parts));
+    return ToolsResponse.frameToolHeader(controlDocument(render, parts));
 }
 function runNextActions(run, result) {
     if (result.stopped === true)
@@ -197,7 +196,7 @@ export function createControlToolDefinition() {
                         const render = () => ({ ...identity.selected, action: request.action,
                             result: "request failed", delivery: "unconfirmed", handling: "unconfirmed",
                             warning: "Effects may already exist.\nDo not repeat automatically.", ...next.selected });
-                        throw new Error(ToolsResponse.withLeadingLineBreak(controlDocument(render, [identity])), { cause });
+                        throw new Error(ToolsResponse.frameToolHeader(controlDocument(render, [identity])), { cause });
                     }
                 }
                 // A refused identity change must not publish the replacement's status, even in verbose/details.

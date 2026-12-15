@@ -16,7 +16,6 @@ import {
   writeTextAtomic,
 } from "./file-state.ts";
 import * as Identity from "./identity.ts";
-import * as Limits from "./limits.ts";
 import * as Paths from "./paths.ts";
 import { registrationNextActions } from "./prompts.ts";
 import * as RecipesContext from "./recipes-context.ts";
@@ -98,17 +97,17 @@ function textContent(text: string) {
 }
 
 function registryListText(rows: readonly string[]): string {
-  const budget = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
+  const budget = ToolsResponse.TOOL_HEADER_BUDGET;
   const coverage = (shown: number, reason?: string) => ({ ...(reason ? { reason } : {}), shown, omitted: rows.length - shown, total: rows.length });
   const malformed = rows.some(row => !row.isWellFormed());
   if (!malformed) {
     // Remove only the compiler prefix after the original key coercion and join.
     const complete = ToolsResponse.renderYamlMetadata({ registered_tools: rows.map(row => row.slice(2)), registered_tools_coverage: coverage(rows.length) }, budget);
-    if (complete.state === "available") return complete.text;
+    if (complete.state === "available") return ToolsResponse.frameMetadataDocument(complete.text);
   }
   const fallback = ToolsResponse.renderYamlMetadata({ registered_tools: malformed ? "[unavailable]" : "[omitted]", registered_tools_coverage: coverage(0, malformed ? "malformed_selected_text" : "response_too_large") }, budget);
   // Fixed keys/reasons and finite array-length counts are bounded far below budget.
-  return (fallback as Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text;
+  return ToolsResponse.frameMetadataDocument((fallback as Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text);
 }
 
 function listTools<TContext>(
@@ -153,14 +152,14 @@ function activationBoundary(
   return "callability_verification";
 }
 
-const REGISTRY_METADATA_BUDGET = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
+const REGISTRY_METADATA_BUDGET = ToolsResponse.TOOL_HEADER_BUDGET;
 
 type RegistryMetadata = Record<string, unknown>;
 
 /** Bare block-YAML registry document; builders own whole-value/omission policy and the byte budget. */
 function registryMetadataText(value: RegistryMetadata): string {
-  return (ToolsResponse.renderYamlMetadata(value, REGISTRY_METADATA_BUDGET) as
-    Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text;
+  return ToolsResponse.frameMetadataDocument((ToolsResponse.renderYamlMetadata(value, REGISTRY_METADATA_BUDGET) as
+    Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text);
 }
 
 /** One opaque selected scalar as a whole value or an explicit whole-field omission, never a clip. */
@@ -170,7 +169,7 @@ function registrySelected(key: string, value: string): ToolsResponse.YamlPart {
 
 /** Grow whole selected fields in priority order while the complete document still fits. */
 function growRegistryDocument(render: () => RegistryMetadata, order: readonly ToolsResponse.YamlPart[]): string {
-  return ToolsResponse.growYamlDocument(render, order, REGISTRY_METADATA_BUDGET);
+  return ToolsResponse.frameMetadataDocument(ToolsResponse.growYamlDocument(render, order, REGISTRY_METADATA_BUDGET));
 }
 
 /** Read-time text only: callers supply the original post-activation selections, not live ports. */
@@ -179,7 +178,7 @@ function registrationReceiptText(data: {
   boundary?: string; required: readonly unknown[]; optional: readonly unknown[];
   warnings: readonly unknown[]; next: string;
 }): string {
-  const budget = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
+  const budget = ToolsResponse.TOOL_HEADER_BUDGET;
   const renderPart = (value: Record<string, unknown>) => ToolsResponse.renderYamlMetadata(value, budget);
   const omission = (key: string, count: number, malformed: boolean): Record<string, unknown> => ({
     [key]: malformed ? "[unavailable]" : "[omitted]",
@@ -222,7 +221,7 @@ function registrationReceiptText(data: {
     current.selected = current.full;
     if (render().state !== "available") current.selected = previous;
   }
-  return (render() as Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text;
+  return ToolsResponse.frameMetadataDocument((render() as Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text);
 }
 
 function registryNoticeText(kind: "activated" | "promoted" | "deleted" | "disabled", name: string): string {
@@ -307,7 +306,7 @@ function assertDraftPath<TContext>(
 }
 
 function draftReceiptText(result: "updated" | "registered", tool: string, callable: string, next: string): string {
-  const budget = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
+  const budget = ToolsResponse.TOOL_HEADER_BUDGET;
   const renderPart = (value: Record<string, unknown>) => ToolsResponse.renderYamlMetadata(value, budget);
   const part = (key: string, value: string, rendered: Record<string, unknown>) => {
     const wellFormed = value.isWellFormed();
@@ -327,7 +326,7 @@ function draftReceiptText(result: "updated" | "registered", tool: string, callab
     current.selected = current.full;
     if (render().state !== "available") current.selected = previous;
   }
-  return (render() as Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text;
+  return ToolsResponse.frameMetadataDocument((render() as Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text);
 }
 
 function duplicateRegistrationText(value: string): string {
@@ -585,16 +584,16 @@ function disablePersistedTool<TContext>(
 }
 
 function registryDeletionText(name: string, result: "deleted" | "not found"): string {
-  const budget = Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1;
+  const budget = ToolsResponse.TOOL_HEADER_BUDGET;
   const facts = { result, ...(result === "deleted" ? { instruction: "Reload to remove it from the complete registry." } : {}) };
   const wellFormed = name.isWellFormed();
   if (wellFormed) {
     const complete = ToolsResponse.renderYamlMetadata({ tool: name, ...facts }, budget);
-    if (complete.state === "available") return complete.text;
+    if (complete.state === "available") return ToolsResponse.frameMetadataDocument(complete.text);
   }
   const fallback = ToolsResponse.renderYamlMetadata({ tool: wellFormed ? "[omitted]" : "[unavailable]", tool_omission: { reason: wellFormed ? "response_too_large" : "malformed_selected_text", shown: 0, omitted: 1, total: 1 }, ...facts }, budget);
   // Fixed metadata is well formed and bounded far below budget.
-  return (fallback as Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text;
+  return ToolsResponse.frameMetadataDocument((fallback as Extract<ToolsResponse.YamlMetadataRendering, { state: "available" }>).text);
 }
 
 function deleteTool<TContext>(

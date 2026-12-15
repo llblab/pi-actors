@@ -21,8 +21,8 @@ import { parseDocument, isMap, isSeq } from "yaml";
 
 function registryYaml(text: string): any {
   assert.ok(text.startsWith("\n"));
-  assert.doesNotMatch(text, /^(?:---|```)/mu);
-  const document = parseDocument(text, { version: "1.2", schema: "core" });
+  assert.ok(text.startsWith("\n---\n") && text.endsWith("\n---"));
+  const document = parseDocument(text.slice(5, -3), { version: "1.2", schema: "core" });
   assert.deepEqual(document.errors, []);
   assert.ok(isMap(document.contents));
   for (const key of ["registered_tools", "required_args", "optional_args", "warnings"]) {
@@ -33,8 +33,8 @@ function registryYaml(text: string): any {
 
 /** Bare block-YAML registry document text including the public adapter's one leading LF. */
 function registryDocumentText(value: Record<string, unknown>): string | undefined {
-  const rendered = renderYamlMetadata(value, Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 1);
-  return rendered.state === "available" ? "\n" + rendered.text : undefined;
+  const rendered = renderYamlMetadata(value, Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 8);
+  return rendered.state === "available" ? "\n---\n" + rendered.text + "---" : undefined;
 }
 
 /** Expected selected registry document; any unrenderable projection fails the assertion. */
@@ -275,7 +275,7 @@ test("AX transaction post-cleanup template keeps coercion order, raw faults and 
       const malformed = [...values]; malformed[slot] = "bad\ud800"; assert.match(await read(malformed[0], malformed[1], malformed[2]), new RegExp("\\n" + key + ': "\\[unavailable\\]"\\n' + key + '_omission:\\n  reason: "malformed_selected_text"'));
       const unit = "界👩‍💻é", unicode = [...values]; unicode[slot] = unit.repeat(Math.floor(width / Buffer.byteLength(unit))) + "x".repeat(width % Buffer.byteLength(unit)); assert.equal(Buffer.byteLength(await read(unicode[0], unicode[1], unicode[2])), 16384);
     }
-    for (const value of [undefined, "primitive", Symbol("selected")]) await assert.rejects(executeRegisterTool({ name: "primitive_tx", description: "Description", template: "echo" }, {}, { ...h.deps, registerRuntimeTool(): never { throw value; } }), (error: unknown) => { assert.ok(error instanceof Error); assert.ok(error.message.endsWith('error: ' + JSON.stringify(String(value)) + '\n')); return true; });
+    for (const value of [undefined, "primitive", Symbol("selected")]) await assert.rejects(executeRegisterTool({ name: "primitive_tx", description: "Description", template: "echo" }, {}, { ...h.deps, registerRuntimeTool(): never { throw value; } }), (error: unknown) => { assert.ok(error instanceof Error); assert.ok(error.message.endsWith('error: ' + JSON.stringify(String(value)) + '\n---')); return true; });
     let rejected = false;
     try { await executeRegisterTool({ name: "unprintable_tx", description: "Description", template: "echo" }, {}, { ...h.deps, registerRuntimeTool(): never { throw { toString(): never { throw token; } }; } }); }
     catch (error) { rejected = true; assert.equal(error, token); }

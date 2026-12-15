@@ -6,7 +6,7 @@ Build reusable agent tools from Skills, standalone programs and composable Recip
 
 [Vision: Skills as applications and a self-hosting tool surface](docs/VISION.md) · [Current Recipe contract](docs/template-recipes.md) · [Tool registry](docs/tool-registry.md)
 
-Write a command once, bind it to a profile, then use that profile for a single task or as one voter in a review. Change the harness without rewriting the reviewers. [How composition works](docs/subagent-composition.md).
+Write a command once, bind it to a profile, then use that profile for a single task or as one voter in a review. Change between compatible CLI and local ACP profiles without rewriting reviewers. [What stays the same](docs/agent-experience.md#one-observable-contract). [How composition works](docs/subagent-composition.md).
 
 ```text
 Recipe --spawn--> Run
@@ -98,7 +98,7 @@ With `run`, one summary: status, recipe, start and finish, exit code, the last e
 
 Check available tools first. `actors_tool_register {}` lists registered names without modifying them. Check `registered_tools_coverage` for omissions; the list does not prove a tool is callable.
 
-Persist a maintained Recipe with `actors_tool_register name=<tool> from=<skill>/<recipe> defaults={...}`, or register a trusted command through the separate `template` mode. Definitions live under `~/.pi/agent/recipes`. Treat an exposed tool as callable in the current session only when the result reports `callable_now: true`; persistence, Recipe spawning, and registered-tool invocation are distinct states. `update=true` with `disabled=true` or `disabled=false` toggles a persisted definition without deleting it. A Recipe with an authored `description` shows that description as the tool's context snippet instead of the generic fallback.
+Persist a maintained Recipe with `actors_tool_register name=<tool> from=<skill>/<recipe> defaults={...}`, or register a trusted command through the separate `template` mode. Definitions live under `~/.pi/agent/recipes`. Treat an exposed tool as callable in the current session only when the result reports `callable_now: true`; persistence, Recipe spawning, and registered-tool invocation are distinct states. `update=true` with `disabled=true` or `disabled=false` toggles a persisted definition without deleting it. Write selection guidance in the tool’s `description`; pi-actors does not copy it into a second system-prompt snippet.
 
 ## Recipe
 

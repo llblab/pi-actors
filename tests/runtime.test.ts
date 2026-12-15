@@ -645,7 +645,7 @@ async function createDefaultSkillToolProbe(
   for (const name of options.hostTools ?? [])
     host.set(name, { name, sourceInfo: { path: "foreign-extension" } });
   let activeTools = ["read"];
-  const registered: Array<{ name: string; promptSnippet: string }> = [];
+  const registered: Array<{ name: string; description: string }> = [];
   const runtime = createAutoToolsRuntime({
     configPath: join(root, "registry.json"),
     exec,
@@ -653,7 +653,7 @@ async function createDefaultSkillToolProbe(
     getActiveTools: () => activeTools,
     recipeRoot,
     registerTool: (definition) => {
-      registered.push({ name: definition.name, promptSnippet: definition.promptSnippet });
+      registered.push({ name: definition.name, description: definition.description });
       host.set(definition.name, { name: definition.name, sourceInfo: { path: "pi-actors" } });
       activeTools = [...new Set([...activeTools, definition.name])];
     },
@@ -702,7 +702,7 @@ test("Runtime seeds the default subagent tool from the active swarm Skill and ex
     probe.runtime.loadTools(probe.ctx, probe.resolutionContext);
     assert.equal(probe.runtime.getToolStatus("subagent")?.callable_now, true);
     assert.deepEqual(probe.registered.map((entry) => entry.name), ["subagent"]);
-    assert.match(probe.registered[0].promptSnippet, /Launch an enrolled subagent/);
+    assert.match(probe.registered[0].description, /Launch an enrolled subagent/);
     assert.ok(probe.activeTools().includes("subagent"));
     // Re-running the bootstrap never rewrites or re-registers the seeded tool.
     probe.runtime.ensureDefaultSkillTools(probe.resolutionContext);

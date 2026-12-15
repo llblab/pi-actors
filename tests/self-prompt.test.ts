@@ -184,7 +184,7 @@ test("notify guidance aligns deferred-loop followUp defaults and urgent steer wo
     const delivery = tool.parameters.properties.delivery;
     const delay = tool.parameters.properties.delay;
     const deliveryDefault = `${item.delivery} is the default when delivery is omitted`;
-    for (const text of [tool.description, tool.promptSnippet, delivery.description])
+    for (const text of [tool.description, delivery.description])
       assert.ok(text.toLowerCase().includes(deliveryDefault.toLowerCase()), item.label);
     assert.equal(delivery.default, item.delivery, item.label);
     assert.match(delivery.description, /deferred loops/i);
@@ -193,7 +193,7 @@ test("notify guidance aligns deferred-loop followUp defaults and urgent steer wo
     assert.match(delay.description, new RegExp(`default ${item.delay}`), item.label);
     if (item.delay !== 3000) {
       assert.doesNotMatch(tool.description, /default 3000/, item.label);
-      assert.doesNotMatch(tool.promptSnippet, /default 3000/, item.label);
+      assert.doesNotMatch(tool.description, /default 3000/, item.label);
       assert.doesNotMatch(delay.description, /default 3000/, item.label);
     }
     assert.equal(delay.default, undefined, item.label);
@@ -533,13 +533,13 @@ for (const variant of ["source", "compiled"]) {
       const name = `fixture_${variant}`;
       const call = (tool: string, values: object) => tools.get(tool).execute("test", values, undefined, undefined, ctx);
       assert.ok(active.includes("actors_notify"));
-      assert.match(tools.get("actors_notify").promptSnippet, /self-prompt/);
+      assert.match(tools.get("actors_notify").description, /self-prompt/);
       assert.equal(tools.has(name), false);
       const registration = await call("actors_tool_register", { name, from: "actors/notify" });
       assert.equal(registration.details.callable_now, true);
       assert.deepEqual(registration.details.required_args, ["prompt"]);
       assert.deepEqual(tools.get(name).parameters.required, ["prompt"]);
-      assert.match(tools.get(name).promptSnippet, /self-prompt/);
+      assert.match(tools.get(name).description, /self-prompt/);
       const schema = tools.get(name).parameters.properties.delay;
       assert.deepEqual([schema.type, schema.minimum, schema.maximum], ["integer", 3000, 3600000]);
       const alias = name + "_slow";
@@ -556,8 +556,17 @@ for (const variant of ["source", "compiled"]) {
       assert.deepEqual(saved("actors_notify"), saved(name));
       assert.deepEqual(saved(alias), { template: "actors/notify", defaults: { delay: 60000 } });
       assert.match(tools.get(alias).parameters.properties.delay.description, /60000/);
-      assert.match(tools.get(alias).promptSnippet, /default 60000/);
-      assert.doesNotMatch(tools.get(alias).promptSnippet, /default 3000/);
+      for (const id of ["actors_notify", name, alias]) {
+        const { prepareArguments } = tools.get(id);
+        for (const bad of [{}, ...[undefined, null, false, 3, "", "  "].map(prompt => ({ prompt }))])
+          assert.throws(() => prepareArguments(bad), /nonblank prompt/);
+        for (const prompt of ["null", "  π\n"]) {
+          const args = { prompt };
+          assert.equal(prepareArguments(args), args);
+        }
+      }
+      assert.match(tools.get(alias).description, /default 60000/);
+      assert.doesNotMatch(tools.get(alias).description, /default 3000/);
       const inventory = () => readdirSync(getExtensionTmpDir(), { recursive: true }).sort();
       const before = inventory();
       await assert.rejects(call("actors_spawn", { recipe: "actors/notify" }), /registered tool/);
@@ -580,7 +589,10 @@ for (const variant of ["source", "compiled"]) {
       assert.match(steer.entries[1].content, /\/not-a-command$/);
       assert.equal(fire("turn_end", boundary), undefined);
       assert.equal(statuses.length, 0, "steer is not a new automatic turn");
-      await call(name, { prompt: "no abort evidence" });
+      const deferred = await call(name, { prompt: "no abort evidence" });
+      for (const receipt of [result, deferred]) {
+        assert.match(receipt.content[0].text, /^\n---\naccepted: true\n[\s\S]+\n---$/u);
+      }
       idle = true;
       await fire("agent_settled");
       t.mock.timers.tick(3001);

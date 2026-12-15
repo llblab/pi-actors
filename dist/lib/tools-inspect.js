@@ -3,7 +3,6 @@
  * Zones: current-session Run list and one-Run summary
  * Owns presentation of already admitted Run facts; evidence admission and privacy stay in domain readers.
  */
-import { RUN_DELIVERY_MODEL_MAX_BYTES } from "./limits.js";
 import { readCoreToolRecipe } from "./recipes-references.js";
 import * as Schema from "./schema.js";
 import * as ToolsAccess from "./tools-access.js";
@@ -12,7 +11,7 @@ const asRecord = ToolsResponse.asRecord;
 const EVENT_SUMMARY_LIMIT = 200;
 function failure(fields) {
     const rendered = ToolsResponse.renderYamlMetadata(fields, 4096);
-    return new Error(rendered.state === "available" ? rendered.text.replace(/\n$/u, "") : String(fields.result));
+    return new Error(rendered.state === "available" ? ToolsResponse.frameToolHeader(rendered.text) : String(fields.result));
 }
 function clip(text) {
     if (!text.isWellFormed())
@@ -42,10 +41,9 @@ function listRuns(ports) {
                 } }),
             ...(observed.coverage === "partial" || omitted > 0 ? { partial: true } : {}),
             ...(omitted > 0 ? { runs_omitted: omitted } : {}) };
-        const rendered = ToolsResponse.renderYamlMetadata(details, RUN_DELIVERY_MODEL_MAX_BYTES);
-        // The encoded terminal LF is replaced by the one public leading LF; the byte count is unchanged.
+        const rendered = ToolsResponse.renderYamlMetadata(details, ToolsResponse.TOOL_HEADER_BUDGET);
         return rendered.state === "available"
-            ? { content: [{ type: "text", text: `\n${rendered.text.slice(0, -1)}` }], details } : undefined;
+            ? { content: [{ type: "text", text: ToolsResponse.frameToolHeader(rendered.text) }], details } : undefined;
     };
     const full = render(runs.length);
     if (full)

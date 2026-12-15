@@ -9,10 +9,10 @@ import { createSpawnToolDefinition } from "../lib/tools-spawn.ts";
 import { renderYamlMetadata } from "../lib/tools-response.ts";
 
 const idRuleText = "nonempty ASCII letters, digits, underscore, dot or hyphen";
-/** Bare block-YAML spawn guard text including the public adapter's one leading LF. */
+/** Framed YAML spawn guard text including the public adapter's one leading LF. */
 function spawnDocumentText(value: Record<string, unknown>): string | undefined {
-  const rendered = renderYamlMetadata(value, Limits.RUN_DELIVERY_MODEL_MAX_BYTES);
-  return rendered.state === "available" ? "\n" + rendered.text : undefined;
+  const rendered = renderYamlMetadata(value, Limits.RUN_DELIVERY_MODEL_MAX_BYTES - 8);
+  return rendered.state === "available" ? "\n---\n" + rendered.text + "---" : undefined;
 }
 function spawnDocument(value: Record<string, unknown>): string {
   const text = spawnDocumentText(value);

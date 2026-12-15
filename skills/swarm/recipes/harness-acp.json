@@ -1,0 +1,21 @@
+{
+  "description": "Run one local ACP v1 stdio turn. Pin a trusted executable and JSON argv in the importing profile. No client permissions or tool allowlist.",
+  "async": true,
+  "args": ["prompt:string", "binary:string", "argv:string=[]", "tools:string=", "cwd:path=."],
+  "defaults": { "argv": "[]", "tools": "", "cwd": "." },
+  "template": {
+    "cwd": "{cwd}",
+    "stdin": "{prompt}",
+    "pipeline_prompt": "stdin",
+    "timeout": 600000,
+    "template": "{skill_dir}/scripts/acp-client.mjs binary={binary} argv={argv} tools={tools}",
+    "profile": {
+      "kind": "external_harness",
+      "harness": "acp",
+      "binary": "{binary}",
+      "auth_mode": "native",
+      "capabilities": ["research", "execution", "review"],
+      "supports_tools_allowlist": false
+    }
+  }
+}

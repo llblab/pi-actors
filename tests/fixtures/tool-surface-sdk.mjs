@@ -42,6 +42,13 @@ function respond(context) {
     assert.equal(new Set(names).size, names.length, "no duplicate declarations");
     assert.deepEqual(names.filter(n => n.startsWith("actors_") || n === "subagent").sort(), expected);
     if (mode === "inspect-only") assert.deepEqual(names, expected);
+    if (mode === "default") {
+      for (const [name, intent] of [["subagent", "Launch an enrolled subagent"], ["actors_notify", "Coordinator only: request one visible self-prompt"]]) {
+        const tool = declarations.find(item => item.name === name);
+        assert.ok(tool.description.includes(intent), name);
+        assert.ok(!system[0].content.includes(intent), name + " repeats its description in system text");
+      }
+    }
     assert.ok(!names.some(n => ["inspect", "message", "spawn", "register_tool"].includes(n)));
     // Pi renders cwd with forward slashes even on Windows.
     let prompt = system[0].content;

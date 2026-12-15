@@ -27,12 +27,19 @@ function listRuns(ports) {
     const observed = ports.readDirectInventory?.();
     if (!observed || observed.state !== "available")
         throw failure({ result: "Runs are unavailable for this session" });
+    const notify = ports.readSelfPromptStatus?.();
+    const recovery = ports.readCompletionRecovery?.();
     const runs = observed.runs.map(row => ({
         run: row.run, status: row.status === "unproven" ? "unknown" : row.status, directory: row.state_dir,
     }));
     const render = (count) => {
         const omitted = runs.length - count;
         const details = { runs: omitted ? runs.slice(0, count) : runs,
+            ...(notify === undefined ? {} : { notify }),
+            // Separate exact diagnostic for a confirmed blocked completion; never a delivery or Notify authority.
+            ...(recovery === undefined ? {} : { completion_recovery: {
+                    batch: recovery.batch, evidence: recovery.evidence, reason: recovery.reason, notify_affected: false
+                } }),
             ...(observed.coverage === "partial" || omitted > 0 ? { partial: true } : {}),
             ...(omitted > 0 ? { runs_omitted: omitted } : {}) };
         const rendered = ToolsResponse.renderYamlMetadata(details, RUN_DELIVERY_MODEL_MAX_BYTES);

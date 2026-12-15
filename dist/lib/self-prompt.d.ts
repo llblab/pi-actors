@@ -1,4 +1,5 @@
 import type { ExtensionContext, TurnEndEvent, TurnEndEventResult } from "./pi.ts";
+export declare function isSelfPromptCustomType(customType: unknown): boolean;
 export declare const MIN_IDLE_MS = 3000;
 export declare const MAX_IDLE_MS = 3600000;
 export declare function assertIdleDelay(ms: unknown): asserts ms is number;
@@ -22,6 +23,19 @@ export type SelfPromptActivity = {
     phase: "countdown";
     deadline: number;
 };
+export type SelfPromptHigherPriority = "delivered" | "none" | "completion-send-failed";
+export type SelfPromptStatus = {
+    phase: "pending";
+    delivery: SelfPrompt["delivery"];
+} | {
+    phase: "countdown";
+    delivery: "followUp";
+    remaining_ms: number;
+} | {
+    phase: "awaiting_start";
+} | {
+    phase: "running";
+};
 declare function entry(prompt: string, wakeId?: string): {
     type: "custom_message";
     customType: string;
@@ -32,7 +46,7 @@ declare function entry(prompt: string, wakeId?: string): {
     content: string;
 };
 /** A turn may request one successor. A later valid request replaces it, never queues another. */
-export declare function createSelfPromptDelivery(send: (message: ReturnType<typeof entry>) => void, flushHigherPriority: (ctx: ExtensionContext) => boolean, show?: (activity?: SelfPromptActivity) => void): {
+export declare function createSelfPromptDelivery(send: (message: ReturnType<typeof entry>) => void, flushHigherPriority: (ctx: ExtensionContext) => SelfPromptHigherPriority, show?: (activity?: SelfPromptActivity) => void): {
     accept: (request: SelfPrompt, current: () => boolean) => SelfPromptReceipt;
     cancel: () => void;
     reset: () => void;
@@ -40,6 +54,9 @@ export declare function createSelfPromptDelivery(send: (message: ReturnType<type
     onSelfPromptStart: (details: unknown) => void;
     observeTurn: (event: TurnEndEvent, ctx: ExtensionContext) => void;
     onVacantTurn: (event: TurnEndEvent, ctx: ExtensionContext) => TurnEndEventResult | undefined;
-    onSettled: (ctx: ExtensionContext, blocked: boolean) => void;
+    onPriorityDelivery: (kind: "completion" | "steer") => void;
+    onSettlementFault: (ctx: ExtensionContext) => void;
+    onSettled: (ctx: ExtensionContext, suppressed: boolean) => void;
+    status: () => SelfPromptStatus | undefined;
 };
 export {};

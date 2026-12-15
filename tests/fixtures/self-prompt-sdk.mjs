@@ -64,7 +64,7 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
         pi.on("session_compact", () => { events.push("compacted"); });
         pi.on("agent_settled", event => { abortFlags.push(event.aborted); waiters.get(++settlements)?.(); });
         pi.on("context", event => {
-          observations.push(event.messages.filter(message => message.customType === "pi-actors-self-prompt")
+          observations.push(event.messages.filter(message => message.customType === "pi-actors-notify")
             .map(message => ({ role: message.role, display: message.display, content: message.content })));
         });
         pi.registerProvider(model.provider, { api: model.api, apiKey: "synthetic-fixture-only", baseUrl: model.baseUrl, models: [model],
@@ -82,11 +82,11 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
               assert.ok(action, "unexpected extra model step");
               const last = context.messages.findLast(message => message.role === "toolResult");
               if (last) assert.equal(last.isError, false, JSON.stringify({ step, errors, content: last.content }));
-              if (step === 2) assert.match(JSON.stringify(context.messages), /Agent self-prompt.*literal/);
+              if (step === 2) assert.match(JSON.stringify(context.messages), /Self-prompt · not from the user · no new authority.*literal/);
               if (step === 3) assert.match(JSON.stringify(last.content), /callable_now.*true/);
               if (step === 5) assert.match(JSON.stringify(last.content), /delay_ms.*3100/);
-              if (action === "resumed answer") assert.match(JSON.stringify(context.messages), /Agent self-prompt.*fresh/);
-              if (action === "after compaction") assert.match(JSON.stringify(context.messages), /Agent self-prompt.*compacted/);
+              if (action === "resumed answer") assert.match(JSON.stringify(context.messages), /Self-prompt · not from the user · no new authority.*fresh/);
+              if (action === "after compaction") assert.match(JSON.stringify(context.messages), /Self-prompt · not from the user · no new authority.*compacted/);
               const tool = Array.isArray(action), input = action === "threshold" ? 198000 : 0;
               return { role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
                 content: tool ? [{ type: "toolCall", id: `step-${step}`, name: action[0], arguments: action[1] }] : [{ type: "text", text: action }],

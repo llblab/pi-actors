@@ -140,6 +140,7 @@ function runtimeHarness(options: {
   sendFailures?: number;
   sendError?: Error;
   onSend?: () => void;
+  onPriorityDelivery?: (kind: "completion" | "steer") => void;
   onVacantTurn?: () => undefined;
   teardownFailed?: boolean;
 } = {}) {
@@ -180,6 +181,7 @@ function runtimeHarness(options: {
       };
     }) as any,
     deliveryDebounceMs: options.deliveryDebounceMs ?? 5,
+    onPriorityDelivery: options.onPriorityDelivery,
     onVacantTurn: options.onVacantTurn,
     getActiveContext: () => activeContext,
     notificationDelayMs: options.notificationDelayMs ?? 5,
@@ -275,6 +277,79 @@ function extensionHarness(root: string, send: (message: any, options: any) => vo
   } as never, root);
 }
 const newSession = { type: "session_start", reason: "new" } as const;
+
+/** Real extension runtime hooks with captured Notify tool and flat delivery journal. */
+async function notifyExtensionFixture(ownerId: string, fixtureOptions: {
+  failCompletionSends?: number;
+  completionSendError?: Error;
+  onCompletionSend?: () => void;
+  send?: (message: any, options: any) => void;
+} = {}) {
+  const root = await mkdtemp(join(agentDir, "notify-delivery-"));
+  const sent: Array<{ message: any; options: any }> = [];
+  const definitions = new Map<string, any>();
+  let activeTools: string[] = [];
+  let completionSendFailures = fixtureOptions.failCompletionSends ?? 0;
+  const completionSendError = fixtureOptions.completionSendError ?? new Error("simulated completion send failure");
+  const onCompletionSend = fixtureOptions.onCompletionSend;
+  const extension = createActorExtensionRuntime({
+    getActiveTools: () => activeTools, getAllTools: () => [...definitions.values()], getThinkingLevel: () => "off",
+    registerTool: (definition: any) => definitions.set(definition.name, definition), registerMessageRenderer: () => undefined,
+    setActiveTools: (names: string[]) => { activeTools = [...names]; },
+    sendMessage: (message: any, options: any) => {
+      if (fixtureOptions.send) {
+        fixtureOptions.send(message, options);
+        return;
+      }
+      if (message.customType === "pi-actors-run-batch" && completionSendFailures > 0) {
+        completionSendFailures -= 1;
+        throw completionSendError;
+      }
+      sent.push({ message, options });
+      if (message.customType === "pi-actors-run-batch") onCompletionSend?.();
+    },
+  } as never, root);
+  extension.registerCoreTools();
+  const active = staleContext(ownerId);
+  let idle = false;
+  active.context.isIdle = () => idle;
+  active.context.hasPendingMessages = () => false;
+  await extension.onSessionStart(active.context, newSession);
+  extension.beforeAgentStart("fixture", [{ name: "actors", filePath: join(process.cwd(), "skills/actors/SKILL.md") }], active.context);
+  const paths = directRunSessionPaths(root, ownerId)!;
+  const seedDir = async (run: string, generation: string, terminal: boolean, pid = 999_999_999) => {
+    const dir = join(paths.directory, run);
+    if (!fs.existsSync(dir)) claimRunStateDirectory(dir, run);
+    if (terminal) await writeFlatTerminalRun(ownerId, run, generation, dir);
+    else await writeFile(join(dir, "run.json"), JSON.stringify({ createdAt: "2026-09-01T12:00:00.000Z", cwd: agentDir,
+      delivery_owner_id: ownerId, ownerId, pid, run, run_instance_id: generation, state_dir: dir }));
+    return dir;
+  };
+  return {
+    root, ownerId, sent, extension, active,
+    setActiveIdle: (value: boolean) => { idle = value; },
+    notify: async (input: Record<string, unknown>) =>
+      definitions.get("actors_notify").execute("notify", input, undefined, undefined, active.context),
+    inspect: async (input: Record<string, unknown> = {}) =>
+      definitions.get("actors_inspect").execute("inspect", input, undefined, undefined, active.context),
+    stageBlockedCompletion: async (evidence: "conflict" | "unknown") => {
+      const dir = await seedDir(`blocked-${evidence}`, `blocked-generation-${evidence}`, true);
+      const boundary = extension.onTurnEnd(completedBoundary(), active.context)!;
+      const entry = boundary.entries!.at(-1) as any;
+      assert.equal(entry.customType, "pi-actors-run-batch");
+      active.setSessionBranch(evidence === "conflict"
+        ? [{ ...entry, id: "conflict-entry", parentId: null, content: `${entry.content}\nconflicting` }]
+        : [{ type: "custom", id: "missing-parent", parentId: "unavailable" }]);
+      return { dir, entry };
+    },
+    stageUrgentSteer: async (run: string, generation: string) => {
+      const dir = await seedDir(run, generation, false, process.pid);
+      appendRunTraceEvent(dir, { kind: "checkpoint.urgent", attention: "steer", summary: "Urgent checkpoint" });
+      return dir;
+    },
+    pendingBatch: () => observeDirectRunDeliveryJournal(root, ownerId).journal.completion_batch,
+  };
+}
 
 /** Controlled live PID without a Run fingerprint: parent teardown must refuse to signal it and record the refusal. */
 function seedUnprovenRun(root: string, ownerId: string, run = "unproven-0"): string {
@@ -549,6 +624,766 @@ test("Flat ordinary attention primes retained Trace and fences separate visible 
   } finally { harness.runtime.close(); }
 });
 
+for (const delivery of ["steer", "followUp"] as const) {
+  for (const evidence of ["conflict", "unknown"] as const) {
+    test(`pending Notify ${delivery} still delivers with ${evidence} completion evidence`, async (t) => {
+      const fixture = await notifyExtensionFixture(`notify-blocked-${delivery}-${evidence}`);
+      if (delivery === "followUp") t.mock.timers.enable({ apis: ["setTimeout"] });
+      const prompt = `survive ${delivery} ${evidence}`;
+      try {
+        await fixture.stageBlockedCompletion(evidence);
+        const receipt = await fixture.notify({ prompt, delivery, ...(delivery === "followUp" ? { delay: 3000 } : {}) });
+        assert.equal(receipt.details.accepted, true);
+        if (delivery === "steer") {
+          const result = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context);
+          assert.ok(result, "conflict/unknown completion evidence must not suppress pending steer");
+          assert.equal(result.continue, true);
+          const entry = result.entries!.at(-1) as any;
+          assert.equal(entry.customType, "pi-actors-notify");
+          assert.ok(entry.content.endsWith(prompt));
+        } else {
+          fixture.setActiveIdle(true);
+          fixture.extension.onAgentSettled(fixture.active.context, false);
+          t.mock.timers.tick(3000);
+          assert.equal(fixture.sent.length, 1, "conflict/unknown completion evidence must not suppress pending followUp");
+          assert.equal(fixture.sent[0]!.message.customType, "pi-actors-notify");
+          assert.ok(fixture.sent[0]!.message.content.endsWith(prompt));
+          assert.equal(fixture.sent[0]!.options.deliverAs, "followUp");
+        }
+        assert.equal(fixture.pendingBatch()?.phase, "pending", "blocked completion evidence remains pending");
+        assert.equal(fixture.sent.some(item => item.message.customType === "pi-actors-run-batch"), false);
+      } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+    });
+  }
+}
+
+for (const evidence of ["conflict", "unknown"] as const) {
+  test(`pending Notify countdown exposes bounded ${evidence} completion recovery diagnostic and clears after resolution`, async (t) => {
+    const fixture = await notifyExtensionFixture(`notify-recovery-diagnostic-${evidence}`);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const { entry } = await fixture.stageBlockedCompletion(evidence);
+      const batchId = fixture.pendingBatch()!.batch_id;
+      const reason = evidence === "conflict" ? "conflicting session evidence" : "active session parent is unavailable";
+      assert.equal((await fixture.notify({ prompt: "run alongside blocked completion", delivery: "followUp", delay: 3000 })).details.accepted, true);
+      fixture.setActiveIdle(true);
+      fixture.extension.onAgentSettled(fixture.active.context, false);
+      const blocked = await fixture.inspect();
+      assert.equal(blocked.details.notify.phase, "countdown");
+      assert.ok(blocked.details.notify.remaining_ms > 2000 && blocked.details.notify.remaining_ms <= 3000);
+      assert.deepEqual(blocked.details.completion_recovery, { batch: batchId, evidence, reason, notify_affected: false });
+      assert.equal(blocked.details.completion_recovery.batch, batchId, "completion_recovery preserves the exact admitted batch id");
+      assert.deepEqual(parseDocument(blocked.content[0].text).toJS(), blocked.details);
+      assert.equal("completion_recovery" in (await fixture.inspect({ run: `blocked-${evidence}` })).details, false,
+        "exact-name summary carries no list diagnostic");
+      assert.equal(JSON.stringify(blocked).includes("run alongside blocked completion"), false);
+      // Resolution: the exact admitted batch entry is now present, so the batch finalizes and the diagnostic clears.
+      fixture.active.setSessionBranch([{ ...entry, id: "admitted-entry", parentId: null }]);
+      fixture.extension.onAgentSettled(fixture.active.context, false);
+      assert.equal(fixture.pendingBatch(), undefined, "the resolved batch is finalized");
+      const resolved = await fixture.inspect();
+      assert.equal("completion_recovery" in resolved.details, false, "live recovery observation clears on resolution");
+      assert.equal(resolved.details.notify.phase, "countdown", "resolution does not discard the pending Notify");
+      assert.equal(fixture.sent.some(item => item.message.customType === "pi-actors-notify"), false);
+    } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+  });
+}
+
+for (const evidence of ["conflict", "unknown"] as const) {
+  test(`pending Notify followUp wakes once alongside ${evidence} completion recovery and clears after resolution`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ownerId = `notify-recovery-wake-${evidence}`;
+    const fixture = await notifyExtensionFixture(ownerId);
+    const prompt = `survive completion recovery ${evidence}`;
+    try {
+      const { entry } = await fixture.stageBlockedCompletion(evidence);
+      const batchId = fixture.pendingBatch()!.batch_id;
+      assert.equal((await fixture.notify({ prompt, delivery: "followUp", delay: 3000 })).details.accepted, true);
+      fixture.setActiveIdle(true);
+      assert.doesNotThrow(() => fixture.extension.onAgentSettled(fixture.active.context, false));
+      const reason = evidence === "conflict" ? "conflicting session evidence" : "active session parent is unavailable";
+      const blocked = await fixture.inspect();
+      assert.deepEqual(blocked.details.completion_recovery, { batch: batchId, evidence, reason, notify_affected: false });
+      const warnings = fixture.active.notifications().filter(item => item.message.includes('stage: "completion recovery"'));
+      assert.equal(warnings.length, 1, "the live completion-recovery warning is delivered once");
+      assert.equal(warnings[0]!.level, "warning");
+      assert.ok(warnings[0]!.message.includes(`evidence: "${evidence}"`));
+      assert.equal(fixture.pendingBatch()?.batch_id, batchId);
+      assert.equal(fixture.pendingBatch()?.phase, "pending");
+      t.mock.timers.tick(3000);
+      const wakes = fixture.sent.filter(item => item.message.customType === "pi-actors-notify");
+      assert.equal(wakes.length, 1, "blocked completion evidence allows exactly one followUp wake");
+      assert.ok(wakes[0]!.message.content.endsWith(prompt));
+      assert.equal(wakes[0]!.options.deliverAs, "followUp");
+      assert.equal(fixture.sent.some(item => item.message.customType === "pi-actors-run-batch"), false);
+      t.mock.timers.tick(60000);
+      assert.equal(fixture.sent.length, 1, "the followUp wake is not repeated");
+      assert.equal(fixture.active.notifications().filter(item => item.message.includes('stage: "completion recovery"')).length, 1);
+      fixture.active.setSessionBranch([{ ...entry, id: "resolved-recovery-entry", parentId: null }]);
+      assert.doesNotThrow(() => fixture.extension.onAgentSettled(fixture.active.context, false));
+      assert.equal(fixture.pendingBatch(), undefined, "the resolved batch finalizes");
+      const resolved = await fixture.inspect();
+      assert.equal("completion_recovery" in resolved.details, false);
+    } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+  });
+}
+
+test("completion_recovery drops a historical observation when the pending batch is gone", async () => {
+  const ownerId = "notify-recovery-stale";
+  const fixture = await notifyExtensionFixture(ownerId);
+  try {
+    await fixture.stageBlockedCompletion("conflict");
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    const blocked = await fixture.inspect();
+    assert.equal(blocked.details.completion_recovery.evidence, "conflict");
+    const batchId = blocked.details.completion_recovery.batch;
+    const input = { batchId, ownerId, tempDir: fixture.root };
+    assert.equal(advanceDirectRunCompletionBatch(input, { kind: "queued" }), true);
+    assert.equal(advanceDirectRunCompletionBatch(input, { kind: "presented" }), true);
+    assert.equal(advanceDirectRunCompletionBatch(input, { kind: "finalize" }), true);
+    assert.equal(fixture.pendingBatch(), undefined);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    const current = await fixture.inspect();
+    assert.equal("completion_recovery" in current.details, false, "no pending batch cannot report a historical blockage");
+  } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+});
+
+for (const delivery of ["steer", "followUp"] as const) {
+  test(`pending Notify ${delivery} yields to an actually delivered completion`, async (t) => {
+    const fixture = await notifyExtensionFixture(`notify-completion-priority-${delivery}`);
+    if (delivery === "followUp") t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const dir = join(directRunSessionPaths(fixture.root, `notify-completion-priority-${delivery}`)!.directory, "ready-completion");
+      claimRunStateDirectory(dir, "ready-completion");
+      await writeFlatTerminalRun(`notify-completion-priority-${delivery}`, "ready-completion", "ready-generation", dir);
+      const receipt = await fixture.notify({ prompt: "yield to completion", delivery, ...(delivery === "followUp" ? { delay: 3000 } : {}) });
+      assert.equal(receipt.details.accepted, true);
+      fixture.setActiveIdle(true);
+      fixture.extension.onAgentSettled(fixture.active.context, false);
+      if (delivery === "steer") {
+        assert.equal(fixture.sent.length, 1);
+        assert.equal(fixture.sent[0]!.message.customType, "pi-actors-run-batch");
+        fixture.setActiveIdle(false);
+        const next = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context);
+        assert.equal(next, undefined, "the delivered completion cleared the pending self-prompt");
+      } else {
+        assert.equal(fixture.sent.length, 1);
+        assert.equal(fixture.sent[0]!.message.customType, "pi-actors-run-batch");
+        t.mock.timers.tick(5000);
+        assert.equal(fixture.sent.length, 1, "a deferred followUp starts no countdown during its completion turn");
+        fixture.setActiveIdle(false);
+        fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context);
+        fixture.setActiveIdle(true);
+        fixture.extension.onAgentSettled(fixture.active.context, false);
+        t.mock.timers.tick(2999);
+        assert.equal(fixture.sent.length, 1, "full idle delay restarts after the completion turn settles");
+        t.mock.timers.tick(1);
+        assert.equal(fixture.sent.length, 2);
+        assert.equal(fixture.sent[1]!.message.customType, "pi-actors-notify");
+        t.mock.timers.tick(5000);
+        assert.equal(fixture.sent.length, 2, "the deferred followUp wakes exactly once");
+      }
+    } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+  });
+}
+
+for (const delivery of ["steer", "followUp"] as const) {
+  test(`pending Notify ${delivery} yields to an actually delivered Run steer`, async (t) => {
+    const fixture = await notifyExtensionFixture(`notify-steer-priority-${delivery}`);
+    if (delivery === "followUp") t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      refuseSignals(t);
+      await fixture.stageUrgentSteer("priority-steer", `priority-generation-${delivery}`);
+      const receipt = await fixture.notify({ prompt: "yield to Run steer", delivery, ...(delivery === "followUp" ? { delay: 3000 } : {}) });
+      assert.equal(receipt.details.accepted, true);
+      fixture.setActiveIdle(true);
+      fixture.extension.onAgentSettled(fixture.active.context, false);
+      if (delivery === "followUp") t.mock.timers.tick(3000);
+      assert.equal(fixture.sent.length, 1);
+      assert.equal(fixture.sent[0]!.message.customType, "pi-actors-run-steer");
+      assert.equal(fixture.sent[0]!.options.deliverAs, "steer");
+      fixture.extension.onContext([fixture.sent[0]!.message], fixture.active.context);
+      fixture.setActiveIdle(false);
+      const probe = await fixture.notify({ prompt: "probe", delivery: "steer" });
+      assert.equal(probe.details.replaced, false, "the delivered Run steer cleared the pending self-prompt");
+    } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+  });
+}
+
+test("pending Notify followUp survives an uncertain failed Run steer send without steer replay", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ownerId = "notify-uncertain-steer-send";
+  const sent: Array<{ message: any; options: any }> = [];
+  let steerSends = 0, deliveryPath = "";
+  const failure = new Error("controlled steer send throw");
+  const fixture = await notifyExtensionFixture(ownerId, {
+    send(message, options) {
+      if (message.customType === "pi-actors-run-steer") {
+        steerSends++;
+        const raw = fs.readFileSync(deliveryPath, "utf8");
+        // Change the observed journal leaf while the send is in flight so its failure transition cannot commit.
+        fs.writeFileSync(deliveryPath, JSON.stringify(JSON.parse(raw), null, 4) + "\n");
+        throw failure;
+      }
+      sent.push({ message, options });
+    },
+  });
+  deliveryPath = directRunSessionPaths(fixture.root, ownerId)!.deliveryPath;
+  try {
+    refuseSignals(t);
+    await fixture.stageUrgentSteer("uncertain-steer", "uncertain-steer-generation");
+    const receipt = await fixture.notify({ prompt: "survive uncertain steer", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    assert.equal(steerSends, 1, "the steer send was attempted once");
+    assert.equal(sent.length, 0, "no self-prompt was sent at settlement");
+    assert.equal(observeDirectRunDeliveryJournal(fixture.root, ownerId).journal.steers[0]?.phase, "pending",
+      "a failed failure transition leaves the steer pending");
+    t.mock.timers.tick(3000);
+    assert.equal(steerSends, 1, "the uncertain steer send is never replayed");
+    assert.equal(sent.length, 1, "an uncertain steer send cannot suppress the pending followUp");
+    assert.equal(sent[0]!.message.customType, "pi-actors-notify");
+    assert.ok(sent[0]!.message.content.endsWith("survive uncertain steer"));
+  } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+});
+
+for (const phase of ["pending-exact", "queued-exact", "presented-exact"] as const) {
+  test(`old recovered completion (${phase}) finalizes without suppressing a pending Notify followUp`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ownerId = `notify-recovered-completion-${phase}`;
+    const fixture = await notifyExtensionFixture(ownerId);
+    try {
+      const dir = join(directRunSessionPaths(fixture.root, ownerId)!.directory, `recovered-${phase}`);
+      claimRunStateDirectory(dir, `recovered-${phase}`);
+      await writeFlatTerminalRun(ownerId, `recovered-${phase}`, `recovered-generation-${phase}`, dir);
+      const proposed = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context);
+      assert.ok(proposed);
+      const entry = proposed.entries!.at(-1) as any;
+      assert.equal(entry.customType, "pi-actors-run-batch");
+      fixture.active.setSessionBranch([{ ...entry, id: "recovered-exact", parentId: null }]);
+      if (phase !== "pending-exact") {
+        const batch = observeDirectRunDeliveryJournal(fixture.root, ownerId).journal.completion_batch!;
+        assert.equal(advanceDirectRunCompletionBatch({ batchId: batch.batch_id, ownerId, tempDir: fixture.root }, { kind: "queued" }, () => true), true);
+        if (phase === "presented-exact") {
+          assert.equal(advanceDirectRunCompletionBatch({ batchId: batch.batch_id, ownerId, tempDir: fixture.root }, { kind: "presented" }, () => true), true);
+        }
+      }
+      const receipt = await fixture.notify({ prompt: "survive old completion", delivery: "followUp", delay: 3000 });
+      assert.equal(receipt.details.accepted, true);
+      fixture.setActiveIdle(true);
+      fixture.extension.onAgentSettled(fixture.active.context, false);
+      assert.equal(fixture.sent.length, 0, "old completion recovery sends no completion in this event");
+      assert.equal(fixture.pendingBatch(), undefined, "the recovered batch still finalizes without replay");
+      t.mock.timers.tick(3000);
+      assert.equal(fixture.sent.length, 1, "old recovery finalization is not same-event priority delivery");
+      assert.equal(fixture.sent[0]!.message.customType, "pi-actors-notify");
+      assert.ok(fixture.sent[0]!.message.content.endsWith("survive old completion"));
+    } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+  });
+}
+
+test("failed recovered-batch acceptance cannot suppress a pending Notify followUp", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ownerId = "notify-recovered-accept-fails";
+  const fixture = await notifyExtensionFixture(ownerId);
+  const paths = directRunSessionPaths(fixture.root, ownerId)!;
+  try {
+    const dir = join(paths.directory, "accept-fails");
+    claimRunStateDirectory(dir, "accept-fails");
+    await writeFlatTerminalRun(ownerId, "accept-fails", "accept-fails-generation", dir);
+    const proposed = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context)!;
+    const entry = proposed.entries!.at(-1) as any;
+    fixture.active.setSessionBranch([{ ...entry, id: "accept-fails-exact", parentId: null }]);
+    const receipt = await fixture.notify({ prompt: "survive failed acceptance", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    let sabotaged = 0;
+    const rename = fs.renameSync;
+    const hook = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+      const result = Reflect.apply(rename, fs, args);
+      if (String(args[1]) === paths.deliveryPath) {
+        const journal = JSON.parse(fs.readFileSync(paths.deliveryPath, "utf8"));
+        if (journal.completion_batch?.phase === "queued") {
+          journal.completion_batch.phase = "pending";
+          delete journal.completion_batch.queued_at;
+          fs.writeFileSync(paths.deliveryPath, JSON.stringify(journal, null, 2) + "\n");
+          sabotaged++;
+        }
+      }
+      return result;
+    });
+    syncBuiltinESMExports();
+    try {
+      fixture.setActiveIdle(true);
+      fixture.extension.onAgentSettled(fixture.active.context, false);
+    } finally { hook.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(sabotaged, 1);
+    assert.equal(fixture.pendingBatch()?.phase, "pending");
+    assert.equal(fixture.sent.length, 0);
+    t.mock.timers.tick(3000);
+    assert.equal(fixture.sent.length, 1, "a failed acceptDirectBatch cannot count as delivered");
+    assert.equal(fixture.sent[0]!.message.customType, "pi-actors-notify");
+  } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+});
+
+for (const mode of ["unselected-ready", "captured-pending"] as const) {
+  test(`deferred idle completion flush preserves a pending Notify followUp (${mode})`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ownerId = `notify-deferred-idle-${mode}`;
+    const fixture = await notifyExtensionFixture(ownerId);
+    try {
+      const dir = join(directRunSessionPaths(fixture.root, ownerId)!.directory, "deferred-run");
+      claimRunStateDirectory(dir, "deferred-run");
+      await writeFlatTerminalRun(ownerId, "deferred-run", "deferred-generation", dir);
+      if (mode === "captured-pending") {
+        assert.ok(fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context));
+        assert.equal(fixture.pendingBatch()?.phase, "pending");
+      }
+      const receipt = await fixture.notify({ prompt: "survive deferred idle", delivery: "followUp", delay: 3000 });
+      assert.equal(receipt.details.accepted, true);
+      fixture.extension.onAgentSettled(fixture.active.context, false);
+      assert.equal(fixture.sent.length, 0);
+      assert.equal(mode === "captured-pending" ? fixture.pendingBatch()?.phase : fixture.pendingBatch(), mode === "captured-pending" ? "pending" : undefined);
+      const probe = await fixture.notify({ prompt: "probe", delivery: "steer" });
+      assert.equal(probe.details.replaced, true, "deferred completion flush must leave the pending followUp alive");
+      t.mock.timers.tick(3000);
+      assert.equal(fixture.sent.length, 0, "no completion or self-prompt is sent while still busy");
+    } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+  });
+}
+
+for (const delivery of ["steer", "followUp"] as const) {
+  for (const evidence of ["conflict", "unknown"] as const) {
+    test(`pending Notify ${delivery} survives ${evidence} Run steer evidence without send or replay`, async (t) => {
+      if (delivery === "followUp") t.mock.timers.enable({ apis: ["setTimeout"] });
+      const ownerId = `notify-steer-evidence-${delivery}-${evidence}`;
+      const fixture = await notifyExtensionFixture(ownerId);
+      try {
+        const run = `evidence-run-${delivery}-${evidence}`, generation = `evidence-generation-${delivery}-${evidence}`;
+        refuseSignals(t);
+        const dir = await fixture.stageUrgentSteer(run, generation);
+        const event = readTraceTail(dir).find(item => item.kind === "checkpoint.urgent")!;
+        const steerId = getRunSteerDeliveryId({ stateDir: dir, runInstanceId: generation, eventId: event.id });
+        fixture.active.setSessionBranch(evidence === "conflict"
+          ? [{ type: "custom_message", customType: "pi-actors-run-steer", content: "conflicting retained steer", id: "conflict-steer", parentId: null,
+              details: { pi_actors_delivery: { kind: "urgent_steer", event_id: event.id, steer_id: steerId } } }]
+          : [{ type: "custom_message", customType: "pi-actors-run-steer", id: "unknown-steer", parentId: null }]);
+        fixture.extension.onAgentSettled(fixture.active.context, false);
+        assert.equal(observeDirectRunDeliveryJournal(fixture.root, ownerId).journal.steers[0]?.phase, "pending");
+        assert.equal(fixture.sent.length, 0, "conflict/unknown evidence prevents the steer send");
+        const receipt = await fixture.notify({ prompt: `survive ${delivery} ${evidence}`, delivery, ...(delivery === "followUp" ? { delay: 3000 } : {}) });
+        assert.equal(receipt.details.accepted, true);
+        if (delivery === "steer") {
+          const result = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context);
+          assert.ok(result, "conflict/unknown steer evidence must not suppress a pending steer self-prompt");
+          assert.equal(result.continue, true);
+          assert.equal((result.entries!.at(-1) as any).customType, "pi-actors-notify");
+        } else {
+          fixture.setActiveIdle(true);
+          fixture.extension.onAgentSettled(fixture.active.context, false);
+          t.mock.timers.tick(3000);
+          assert.equal(fixture.sent.length, 1, "conflict/unknown steer evidence must not suppress the pending followUp");
+          assert.equal(fixture.sent[0]!.message.customType, "pi-actors-notify");
+        }
+        assert.equal(fixture.sent.some(item => item.message.customType === "pi-actors-run-steer"), false);
+        assert.equal(observeDirectRunDeliveryJournal(fixture.root, ownerId).journal.steers[0]?.phase, "pending");
+      } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+    });
+  }
+}
+
+test("old recovered queued Run steer does not suppress a new Notify followUp or replay", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ownerId = "notify-recovered-queued-steer";
+  const fixture = await notifyExtensionFixture(ownerId);
+  try {
+    refuseSignals(t);
+    await fixture.stageUrgentSteer("queued-steer", "queued-generation");
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    assert.equal(fixture.sent.length, 1);
+    assert.equal(fixture.sent[0]!.message.customType, "pi-actors-run-steer");
+    assert.equal(observeDirectRunDeliveryJournal(fixture.root, ownerId).journal.steers[0]?.phase, "queued");
+    const receipt = await fixture.notify({ prompt: "survive recovered queued steer", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    assert.equal(fixture.sent.filter(item => item.message.customType === "pi-actors-run-steer").length, 1, "queued steer is never replayed");
+    t.mock.timers.tick(3000);
+    assert.equal(fixture.sent.filter(item => item.message.customType === "pi-actors-run-steer").length, 1);
+    const selfPrompts = fixture.sent.filter(item => item.message.customType === "pi-actors-notify");
+    assert.equal(selfPrompts.length, 1, "old queued steer recovery is not same-event priority delivery");
+    assert.ok(selfPrompts[0]!.message.content.endsWith("survive recovered queued steer"));
+  } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+});
+
+test("old presented Run steer recovery failure does not suppress a new Notify followUp or replay", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ownerId = "notify-recovered-presented-steer";
+  const fixture = await notifyExtensionFixture(ownerId);
+  try {
+    refuseSignals(t);
+    const dir = await fixture.stageUrgentSteer("presented-steer", "presented-generation");
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    assert.equal(fixture.sent.length, 1);
+    const steerId = observeDirectRunDeliveryJournal(fixture.root, ownerId).journal.steers[0]!.steer_id;
+    assert.equal(advanceDirectRunSteer({ ownerId, tempDir: fixture.root, steerId }, { kind: "presented" }, () => true), true);
+    const receipt = await fixture.notify({ prompt: "survive recovered presented steer", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    const tracePath = join(dir, "trace.jsonl"), write = fs.writeFileSync;
+    let markerFaults = 0;
+    fs.writeFileSync = ((target, ...args) => {
+      if (String(target).startsWith(`${tracePath}.`) && String(target).endsWith(".tmp")) {
+        markerFaults++;
+        throw Object.assign(new Error("controlled presentation marker fault"), { code: "EIO" });
+      }
+      return Reflect.apply(write, fs, [target, ...args]);
+    }) as typeof fs.writeFileSync;
+    syncBuiltinESMExports();
+    try {
+      fixture.setActiveIdle(true);
+      fixture.extension.onAgentSettled(fixture.active.context, false);
+    } finally { fs.writeFileSync = write; syncBuiltinESMExports(); }
+    assert.ok(markerFaults >= 1);
+    assert.equal(observeDirectRunDeliveryJournal(fixture.root, ownerId).journal.steers[0]?.phase, "presented");
+    assert.equal(fixture.sent.filter(item => item.message.customType === "pi-actors-run-steer").length, 1, "presented recovery is not replayed");
+    t.mock.timers.tick(3000);
+    assert.equal(fixture.sent.filter(item => item.message.customType === "pi-actors-run-steer").length, 1);
+    const selfPrompts = fixture.sent.filter(item => item.message.customType === "pi-actors-notify");
+    assert.equal(selfPrompts.length, 1, "old presented recovery failure is not same-event priority delivery");
+    assert.ok(selfPrompts[0]!.message.content.endsWith("survive recovered presented steer"));
+  } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+});
+
+test("pending Notify followUp survives a throwing completion send without self-prompt uncertainty", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const watch = t.mock.method(fs, "watch", () => ({ on: () => undefined, close: () => undefined }) as unknown as FSWatcher);
+  syncBuiltinESMExports();
+  const ownerId = "notify-failed-completion-send";
+  let fixture: Awaited<ReturnType<typeof notifyExtensionFixture>> | undefined;
+  try {
+    fixture = await notifyExtensionFixture(ownerId, { failCompletionSends: 1 });
+    const receipt = await fixture.notify({ prompt: "survive failed completion", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    const dir = join(directRunSessionPaths(fixture.root, ownerId)!.directory, "failed-completion");
+    claimRunStateDirectory(dir, "failed-completion");
+    await writeFlatTerminalRun(ownerId, "failed-completion", "failed-generation", dir);
+    t.mock.timers.tick(3000);
+    const batch = fixture.pendingBatch();
+    assert.equal(batch?.phase, "pending", "completion send failure remains durably recorded");
+    assert.equal(batch?.attempts, 1);
+    assert.match(batch?.last_error ?? "", /simulated completion send failure/);
+    assert.equal(fixture.sent.length, 1);
+    assert.equal(fixture.sent[0]!.message.customType, "pi-actors-notify");
+    assert.ok(fixture.sent[0]!.message.content.endsWith("survive failed completion"));
+    assert.equal(fixture.sent.some(item => item.message.customType === "pi-actors-run-batch"), false);
+    assert.equal(fixture.active.notifications().some(item => item.message.includes('event: "self-prompt"')), false,
+      "a failed completion send is not an uncertain self-prompt send");
+  } finally {
+    fixture?.extension.onSessionShutdown("quit", fixture.active.context);
+    watch.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("pending Notify followUp is suppressed when completion send is followed by a bookkeeping fault", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const watch = t.mock.method(fs, "watch", () => ({ on: () => undefined, close: () => undefined }) as unknown as FSWatcher);
+  const ownerId = "notify-completion-bookkeeping-fault";
+  const recordError = new Error("simulated completion acceptance failure", { cause: new Error("original acceptance cause") });
+  let fixture: Awaited<ReturnType<typeof notifyExtensionFixture>> | undefined;
+  let deliveryPath = "";
+  let failDeliveryWrite = false;
+  const rename = fs.renameSync;
+  const renameHook = t.mock.method(fs, "renameSync", (...args: Parameters<typeof fs.renameSync>) => {
+    if (failDeliveryWrite && String(args[1]) === deliveryPath) throw recordError;
+    return Reflect.apply(rename, fs, args);
+  });
+  syncBuiltinESMExports();
+  try {
+    fixture = await notifyExtensionFixture(ownerId, { onCompletionSend: () => { failDeliveryWrite = true; } });
+    deliveryPath = directRunSessionPaths(fixture.root, ownerId)!.deliveryPath;
+    const receipt = await fixture.notify({ prompt: "must not send after completion", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    const dir = join(directRunSessionPaths(fixture.root, ownerId)!.directory, "bookkeeping-fault");
+    claimRunStateDirectory(dir, "bookkeeping-fault");
+    await writeFlatTerminalRun(ownerId, "bookkeeping-fault", "bookkeeping-generation", dir);
+    t.mock.timers.tick(3000);
+    failDeliveryWrite = false;
+    assert.equal(fixture.sent.filter(item => item.message.customType === "pi-actors-run-batch").length, 1);
+    assert.equal(fixture.sent.some(item => item.message.customType === "pi-actors-notify"), false,
+      "the completion was already sent before its bookkeeping failed");
+    assert.equal(fixture.pendingBatch()?.phase, "pending");
+    const notices = fixture.active.notifications();
+    const notice = notices.find(item => item.message.includes('stage: "pre-delivery"'));
+    assert.ok(notice, "the post-send bookkeeping fault is surfaced as a fixed pre-delivery diagnostic");
+    assert.ok(notice.message.includes('result: "suppressed; no self-prompt sent"'));
+    assert.equal(notice.message.includes(recordError.message), false, "private fault text is not exposed");
+    assert.equal(notice.message.includes("original acceptance cause"), false);
+    assert.equal(notices.some(item => item.message.includes('stage: "send"')), false);
+    t.mock.timers.tick(10000);
+    assert.equal(fixture.sent.filter(item => item.message.customType === "pi-actors-run-batch").length, 1, "no automatic replay");
+    assert.equal(fixture.sent.some(item => item.message.customType === "pi-actors-notify"), false);
+  } finally {
+    failDeliveryWrite = false;
+    renameHook.mock.restore();
+    fixture?.extension.onSessionShutdown("quit", fixture.active.context);
+    watch.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("pending Notify followUp reports a fixed safe pre-delivery fault and never sends", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const watch = t.mock.method(fs, "watch", () => ({ on: () => undefined, close: () => undefined }) as unknown as FSWatcher);
+  syncBuiltinESMExports();
+  const ownerId = "notify-higher-priority-fault";
+  let fixture: Awaited<ReturnType<typeof notifyExtensionFixture>> | undefined;
+  try {
+    fixture = await notifyExtensionFixture(ownerId);
+    const receipt = await fixture.notify({ prompt: "must not send after priority fault", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    const dir = join(directRunSessionPaths(fixture.root, ownerId)!.directory, "priority-fault-run");
+    claimRunStateDirectory(dir, "priority-fault-run");
+    await writeFlatTerminalRun(ownerId, "priority-fault-run", "priority-fault-generation", dir);
+    const cause = new Error("unrelated higher-priority cause");
+    const fault = new Error("simulated higher-priority selection fault", { cause });
+    let idleCalls = 0;
+    const originalIsIdle = fixture.active.context.isIdle;
+    fixture.active.context.isIdle = () => {
+      idleCalls += 1;
+      if (idleCalls === 1) return true;
+      throw fault;
+    };
+    t.mock.timers.tick(3000);
+    fixture.active.context.isIdle = originalIsIdle;
+    assert.equal(idleCalls, 2, "the self-prompt guard runs before the higher-priority lookup");
+    assert.equal(fixture.sent.length, 0, "neither the completion nor the self-prompt is sent");
+    const notices = fixture.active.notifications();
+    const notice = notices.find(item => item.message.includes('stage: "pre-delivery"'));
+    assert.ok(notice, "the unrelated higher-priority fault is surfaced safely");
+    assert.ok(notice.message.includes('result: "suppressed; no self-prompt sent"'));
+    assert.equal(notice.message.includes(fault.message), false, "private fault text is not exposed");
+    assert.equal(notice.message.includes(cause.message), false, "private cause text is not exposed");
+    assert.equal(notices.some(item => item.message.includes('stage: "send"')), false);
+    t.mock.timers.tick(10000);
+    assert.equal(fixture.sent.length, 0, "no automatic replay");
+  } finally {
+    fixture?.extension.onSessionShutdown("quit", fixture.active.context);
+    watch.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("pending Notify followUp predicate fault before send is not reported as send uncertainty", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const watch = t.mock.method(fs, "watch", () => ({ on: () => undefined, close: () => undefined }) as unknown as FSWatcher);
+  syncBuiltinESMExports();
+  const ownerId = "notify-predicate-fault";
+  let fixture: Awaited<ReturnType<typeof notifyExtensionFixture>> | undefined;
+  try {
+    fixture = await notifyExtensionFixture(ownerId);
+    const receipt = await fixture.notify({ prompt: "must not send after predicate fault", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    const cause = new Error("original predicate cause");
+    const fault = new Error("simulated hasPendingMessages fault", { cause });
+    let throwPredicate = false;
+    fixture.active.context.hasPendingMessages = () => {
+      if (throwPredicate) throw fault;
+      return false;
+    };
+    throwPredicate = true;
+    t.mock.timers.tick(3000);
+    throwPredicate = false;
+    assert.equal(fixture.sent.length, 0);
+    const notices = fixture.active.notifications();
+    const notice = notices.find(item => item.message.includes('stage: "pre-delivery"'));
+    assert.ok(notice, "the predicate fault is surfaced safely");
+    assert.ok(notice.message.includes('result: "suppressed; no self-prompt sent"'));
+    assert.equal(notice.message.includes(fault.message), false, "private fault text is not exposed");
+    assert.equal(notice.message.includes(cause.message), false, "private cause text is not exposed");
+    assert.equal(notices.some(item => item.message.includes('stage: "send"')), false);
+    t.mock.timers.tick(10000);
+    assert.equal(fixture.sent.length, 0, "no automatic replay");
+  } finally {
+    fixture?.extension.onSessionShutdown("quit", fixture.active.context);
+    watch.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("active completion priority follows exact accepted context, not a draft proposal or old recovery", async () => {
+  const ownerId = "notify-active-priority-evidence", flat = await flatSession(ownerId), active = staleContext(ownerId);
+  active.context.isIdle = () => false;
+  const kinds: string[] = [], harness = runtimeHarness({ onPriorityDelivery: kind => kinds.push(kind) });
+  flat.start(harness, active.context);
+  try {
+    const stateDir = await flat.terminal("draft-priority", "draft-generation");
+    const draft = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
+    assert.ok(draft);
+    assert.deepEqual(kinds, [], "returning a boundary draft does not establish accepted priority");
+    const entry = draft.entries![0] as any;
+    active.setSessionBranch([{ ...entry, id: "committed", parentId: null }]);
+    harness.runtime.projectContext(draft.entries!, active.context);
+    assert.deepEqual(kinds, ["completion"], "exact accepted context proves fresh priority once");
+    assert.equal(flat.journal().completion_batch, undefined);
+    assert.equal(handledGeneration(stateDir), "draft-generation");
+    harness.runtime.projectContext(draft.entries!, active.context);
+    assert.deepEqual(kinds, ["completion"], "repeat context cannot replay priority");
+  } finally { harness.runtime.close(); }
+});
+
+test("historical pending completion does not claim fresh priority after a new runtime lifetime", async () => {
+  const ownerId = "notify-historical-pending", flat = await flatSession(ownerId);
+  const firstActive = staleContext(ownerId), secondActive = staleContext(ownerId);
+  firstActive.context.isIdle = () => false;
+  secondActive.context.isIdle = () => false;
+  const firstHarness = runtimeHarness();
+  flat.start(firstHarness, firstActive.context);
+  let entry: any;
+  try {
+    const stateDir = await flat.terminal("historical-pending", "historical-generation");
+    const draft = firstHarness.runtime.onTurnEnd(completedBoundary(), firstActive.context)!;
+    assert.ok(draft);
+    entry = draft.entries![0];
+    assert.equal(flat.journal().completion_batch?.phase, "pending");
+    assert.equal(fs.existsSync(join(stateDir, "terminal-handled.json")), false);
+  } finally { firstHarness.runtime.close(); }
+  const kinds: string[] = [], secondHarness = runtimeHarness({ onPriorityDelivery: kind => kinds.push(kind) });
+  secondActive.setSessionBranch([{ ...entry, id: "historical-committed", parentId: null }]);
+  flat.start(secondHarness, secondActive.context);
+  try {
+    secondHarness.runtime.projectContext([entry], secondActive.context);
+    assert.deepEqual(kinds, [], "a pending batch from an earlier lifetime is recovery, not fresh priority");
+    assert.equal(flat.journal().completion_batch, undefined);
+    assert.equal(handledGeneration(flat.directory("historical-pending")), "historical-generation");
+    secondHarness.runtime.projectContext([entry], secondActive.context);
+    assert.deepEqual(kinds, [], "repeat context after historical recovery cannot replay priority");
+  } finally { secondHarness.runtime.close(); }
+});
+
+test("rejected active completion proposal does not claim priority or finalize the batch", async () => {
+  const ownerId = "notify-rejected-draft", flat = await flatSession(ownerId), active = staleContext(ownerId);
+  active.context.isIdle = () => false;
+  const kinds: string[] = [], harness = runtimeHarness({ onPriorityDelivery: kind => kinds.push(kind) });
+  flat.start(harness, active.context);
+  try {
+    await flat.terminal("rejected-draft", "rejected-generation");
+    const draft = harness.runtime.onTurnEnd(completedBoundary(), active.context)!;
+    assert.ok(draft);
+    const entry = draft.entries![0] as any;
+    const rejected = { ...entry, id: "rejected", parentId: null, content: `${entry.content}\nconflicting` };
+    const projected = harness.runtime.projectContext([rejected], active.context);
+    assert.equal(projected.some(message => (message as any)?.customType === "pi-actors-run-batch"), false);
+    assert.deepEqual(kinds, [], "a rejected draft gives no priority delivery");
+    assert.equal(flat.journal().completion_batch?.phase, "pending");
+    assert.equal(fs.existsSync(join(flat.directory("rejected-draft"), "terminal-handled.json")), false);
+  } finally { harness.runtime.close(); }
+});
+
+test("discarded active completion proposal does not defer pending Notify", async (t) => {
+  const ownerId = "notify-discarded-proposal";
+  const fixture = await notifyExtensionFixture(ownerId);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const paths = directRunSessionPaths(fixture.root, ownerId)!;
+    const dir = join(paths.directory, "discarded-proposal");
+    claimRunStateDirectory(dir, "discarded-proposal");
+    await writeFlatTerminalRun(ownerId, "discarded-proposal", "discarded-generation", dir);
+    const receipt = await fixture.notify({ prompt: "survive discarded proposal", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    const draft = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context)!;
+    const entry = draft.entries!.at(-1) as any;
+    // Host replaces the proposed draft chain, leaving conflicting evidence and no completion delivery.
+    fixture.active.setSessionBranch([{ ...entry, id: "replaced", parentId: null, content: `${entry.content}\nconflicting` }]);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    t.mock.timers.tick(3000);
+    assert.equal(fixture.sent.length, 1, "discarded proposal must not defer or consume pending Notify");
+    assert.equal(fixture.sent[0]!.message.customType, "pi-actors-notify");
+    assert.equal(fixture.pendingBatch()?.phase, "pending", "blocked completion remains pending");
+  } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+});
+
+test("old committed completion recovery does not consume pending Notify as fresh priority", async (t) => {
+  const ownerId = "notify-old-recovery";
+  const fixture = await notifyExtensionFixture(ownerId);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const paths = directRunSessionPaths(fixture.root, ownerId)!;
+    const dir = join(paths.directory, "old-recovery");
+    claimRunStateDirectory(dir, "old-recovery");
+    await writeFlatTerminalRun(ownerId, "old-recovery", "old-generation", dir);
+    const receipt = await fixture.notify({ prompt: "survive old recovery", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    const draft = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context)!;
+    const entry = draft.entries!.at(-1) as any;
+    fixture.active.setSessionBranch([{ ...entry, id: "old-committed", parentId: null }]);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false);
+    t.mock.timers.tick(3000);
+    assert.equal(fixture.sent.length, 1, "old committed evidence finalizes the batch without consuming pending Notify");
+    assert.equal(fixture.sent[0]!.message.customType, "pi-actors-notify");
+    assert.equal(fixture.pendingBatch(), undefined);
+  } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+});
+
+for (const recovery of ["queued", "ack", "finalize"] as const) {
+  test(`old ${recovery} completion recovery finalizes without notifying a newer Notify`, async () => {
+    const ownerId = `notify-old-${recovery}-recovery`;
+    const fixture = await notifyExtensionFixture(ownerId);
+    try {
+      const paths = directRunSessionPaths(fixture.root, ownerId)!;
+      const run = `old-${recovery}`, generation = `old-${recovery}-generation`;
+      const dir = join(paths.directory, run);
+      claimRunStateDirectory(dir, run);
+      await writeFlatTerminalRun(ownerId, run, generation, dir);
+      const draft = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context)!;
+      const entry = draft.entries!.at(-1) as any;
+      fixture.active.setSessionBranch([{ ...entry, id: `old-${recovery}-committed`, parentId: null }]);
+      const write = fs.writeFileSync;
+      let failed = 0, deliveryWrites = 0;
+      fs.writeFileSync = ((target, ...args) => {
+        const path = String(target), content = typeof args[0] === "string" ? args[0] : "";
+        const deliveryStage = path.startsWith(`${paths.deliveryPath}.`) && path.endsWith(".tmp");
+        if (deliveryStage) deliveryWrites += 1;
+        const fail = recovery === "queued"
+          ? deliveryStage && content.includes('"phase": "presented"')
+          : recovery === "ack"
+            ? path.startsWith(`${join(dir, "terminal-handled.json")}.`) && path.endsWith(".tmp")
+            : deliveryStage && deliveryWrites === 3;
+        if (fail && failed++ === 0) throw Object.assign(new Error("controlled acceptance fault"), { code: "EIO" });
+        return Reflect.apply(write, fs, [target, ...args]);
+      }) as typeof fs.writeFileSync;
+      syncBuiltinESMExports();
+      let thrown: unknown;
+      try { fixture.extension.onContext([entry], fixture.active.context); }
+      catch (error) { thrown = error; }
+      finally { fs.writeFileSync = write; syncBuiltinESMExports(); }
+      assert.match(String((thrown as Error)?.message), /controlled acceptance fault/);
+      assert.equal(failed, 1);
+      assert.equal(fixture.pendingBatch()?.batch_id, (draft.entries!.at(-1) as any).details.pi_actors_delivery.batch_id);
+      assert.equal(fixture.pendingBatch()?.phase, recovery === "queued" ? "queued" : "presented");
+      const receipt = await fixture.notify({ prompt: `survive old ${recovery}`, delivery: "steer" });
+      assert.equal(receipt.details.accepted, true);
+      fixture.extension.onContext([entry], fixture.active.context);
+      assert.equal(fixture.pendingBatch(), undefined);
+      assert.equal(handledGeneration(dir), generation);
+      const next = fixture.extension.onTurnEnd(completedBoundary(), fixture.active.context);
+      assert.ok(next, "old completion recovery must not cancel the newer pending Notify");
+      assert.equal((next.entries!.at(-1) as any).customType, "pi-actors-notify");
+    } finally { fixture.extension.onSessionShutdown("quit", fixture.active.context); }
+  });
+}
+
 test("self-prompt: only a proven vacant turn admits lower-priority delivery", async () => {
   const ownerId = "notify-priority", flat = await flatSession(ownerId), active = staleContext(ownerId);
   active.context.isIdle = () => false;
@@ -570,7 +1405,7 @@ test("self-prompt: only a proven vacant turn admits lower-priority delivery", as
     assert.equal(vacancies, 1);
     active.setSessionBranch([{ ...completion, id: "disputed", parentId: null, content: "conflict" }]);
     assert.equal(boundary(), undefined);
-    assert.equal(vacancies, 1);
+    assert.equal(vacancies, 2, "blocked completion evidence grants the vacant turn to lower-priority delivery");
   } finally { harness.runtime.close(); }
 });
 
@@ -2027,6 +2862,10 @@ test("Flat SDK launch and shutdown ports follow the exact lifetime without parti
   const root = await mkdtemp(join(agentDir, "flat-placement-"));
   const scopes: any[] = [], errors: unknown[] = [];
   let newSessions = 0, primeDir: string | undefined;
+  // This fixture accepts pending completion batches only through explicit model-context envelopes.
+  // Hold its real SDK contexts busy only across that intentional async-to-manual-ACK window so the
+  // background idle debounce cannot race the captured pending bytes.
+  let manualCompletionAckWindow = false;
   const factory = async ({ cwd, sessionManager, sessionStartEvent }: any) => {
     const scope: any = { urgent: [] }; scopes.push(scope);
     const reason = sessionStartEvent?.reason;
@@ -2053,6 +2892,8 @@ test("Flat SDK launch and shutdown ports follow the exact lifetime without parti
           } }, root);
           pi.on("session_start", async (event, ctx) => {
             scope.ctx = ctx; scope.reason = event.reason;
+            const sdkIsIdle = typeof ctx.isIdle === "function" ? ctx.isIdle.bind(ctx) : undefined;
+            ctx.isIdle = () => manualCompletionAckWindow ? false : sdkIsIdle ? sdkIsIdle() : true;
             const started = scope.kernel.onSessionStart(ctx, event);
             assert.equal(scope.kernel.getDirectRunLauncher(ctx), undefined);
             assert.deepEqual(scope.kernel.readDirectRunInventory(ctx), unavailableInventory);
@@ -2165,6 +3006,7 @@ test("Flat SDK launch and shutdown ports follow the exact lifetime without parti
     assert.equal(observeDirectRunDeliveryJournal(root, ownerId).journal.steers.length, 0);
     assert.ok(readTraceTail(completed).some(event => event.kind === "delivery.steer_presented" &&
       (event.data as Record<string, unknown>).steer_id === capturedSteer.steer_id));
+    manualCompletionAckWindow = true;
     const draft = fresh.kernel.onTurnEnd(completedBoundary(), busy)?.entries?.at(-1);
     assert.ok(draft);
     const directBatch = observeDirectRunDeliveryJournal(root, ownerId).journal.completion_batch!;
@@ -2262,6 +3104,7 @@ test("Flat SDK launch and shutdown ports follow the exact lifetime without parti
     assert.equal(resumedJournal.completion_batch, undefined);
     assert.ok(resumedJournal.receipts.some(receipt => receipt.delivery_id === retainedBatch.batch_id));
     assert.equal(JSON.parse(await readFile(join(retainedDir, "terminal-handled.json"), "utf8")).run_instance_id, "retained-pending-generation");
+    manualCompletionAckWindow = false;
     const support = await Promise.all([paths.ledgerPath, paths.deliveryPath].map(async path => [path, await readFile(path)] as const));
     await watchCapture.moveFrame(paths.directory, `${paths.directory}-retired`);
     await mkdir(paths.directory);
@@ -3651,3 +4494,307 @@ test("extension shutdown never re-reads an invalidated context", {
 
   assert.doesNotThrow(() => extension.onSessionShutdown("quit", stale.context));
 });
+
+test("settled unrecorded completion-send fault preserves Notify and recovers later only from fresh proven absence", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const watch = t.mock.method(fs, "watch", () => ({ on: () => undefined, close: () => undefined }) as unknown as FSWatcher);
+  syncBuiltinESMExports();
+  const ownerId = "notify-settled-unrecorded-fault";
+  let getterReads = 0;
+  const original = Object.create(Error.prototype, {
+    message: { get() { getterReads += 1; return "PRIVATE_UNRECORDED_COMPLETION_FAULT"; } },
+    cause: { get() { getterReads += 1; return new Error("PRIVATE_COMPLETION_CAUSE"); } },
+    stack: { get() { getterReads += 1; return "PRIVATE_COMPLETION_STACK"; } },
+    toString: { get() { getterReads += 1; return () => "PRIVATE_COMPLETION_STRING"; } },
+  });
+  const sends: any[] = [];
+  let journalPath = "", attempts = 0, runDir = "";
+  let unrecordedSend = true;
+  let fixture: Awaited<ReturnType<typeof notifyExtensionFixture>> | undefined;
+  const rewriteJournal = (mutate: (value: any) => void) => {
+    const value = JSON.parse(fs.readFileSync(journalPath, "utf8"));
+    mutate(value);
+    const tmp = `${journalPath}.fixture.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(value));
+    fs.renameSync(tmp, journalPath);
+  };
+  try {
+    fixture = await notifyExtensionFixture(ownerId, { send: (message: any) => {
+      sends.push(message);
+      if (message.customType !== "pi-actors-run-batch") return;
+      attempts += 1;
+      if (!unrecordedSend) return;
+      unrecordedSend = false;
+      // Stale the observed journal so the failure cannot be durably recorded, then throw the original fault.
+      rewriteJournal(() => undefined);
+      throw original;
+    } });
+    journalPath = directRunSessionPaths(fixture.root, ownerId)!.deliveryPath;
+    runDir = join(directRunSessionPaths(fixture.root, ownerId)!.directory, "settled-fault-run");
+    const receipt = await fixture.notify({ prompt: "strand probe", delivery: "followUp", delay: 3000 });
+    assert.equal(receipt.details.accepted, true);
+    fixture.setActiveIdle(true);
+    fixture.extension.onAgentSettled(fixture.active.context, false); // arms the 3000ms timer
+    fixture.extension.onAgentStart(fixture.active.context);          // onBusy clears that timer
+    claimRunStateDirectory(runDir, "settled-fault-run");
+    await writeFlatTerminalRun(ownerId, "settled-fault-run", "settled-fault-generation", runDir);
+    const ui = fixture.active.context.ui, originalNotify = ui.notify;
+    let uiDiagnosticAttempts = 0;
+    ui.notify = (message: string, level: string) => {
+      uiDiagnosticAttempts += 1;
+      originalNotify(message, level);
+      throw new Error("controlled settlement diagnostic UI failure");
+    };
+    try {
+      assert.throws(() => fixture!.extension.onAgentSettled(fixture!.active.context, false),
+        (error: unknown) => error === original, "the exact original unrecorded send fault escapes onAgentSettled");
+    } finally { ui.notify = originalNotify; }
+    assert.equal(uiDiagnosticAttempts, 1, "one safe diagnostic is attempted despite the UI fault");
+    assert.equal(getterReads, 0, "hostile thrown-value getters are never read");
+    assert.equal(attempts, 1, "the failing settlement attempt did not retry inside the failing call");
+    assert.equal(sends.some(item => item.customType === "pi-actors-notify"), false, "no self-prompt yet");
+    const pending = fixture.pendingBatch();
+    assert.equal(pending?.phase, "pending", "unrecorded failure leaves the batch pending");
+    assert.equal(pending?.attempts ?? 0, 0, "no failure was recorded");
+    const notices = fixture.active.notifications().filter(item => item.message.includes('event: "self-prompt"'));
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0]!.level, "warning");
+    assert.ok(notices[0]!.message.includes('stage: "pre-delivery"'));
+    assert.ok(notices[0]!.message.includes('result: "pending; waiting for next clean settlement"'));
+    assert.equal(notices[0]!.message.includes("PRIVATE_"), false, "private fault details are not exposed");
+    assert.equal(notices[0]!.message.includes("countdown"), false, "waiting is not a countdown");
+    assert.equal(fixture.active.notifications().some(item => item.message.includes('stage: "send"')), false);
+    t.mock.timers.tick(3000);
+    t.mock.timers.tick(60000);
+    assert.equal(attempts, 1, "no timer and no retry after the escaped fault");
+    assert.equal(sends.some(item => item.customType === "pi-actors-notify"), false, "no countdown wake while waiting");
+    const runBatch = sends.find(item => item.customType === "pi-actors-run-batch")!;
+    fixture.active.setSessionBranch([{ ...runBatch, id: "conflicting-entry", parentId: null,
+      content: `${runBatch.content}\nconflicting` }]);
+    assert.doesNotThrow(() => fixture!.extension.onAgentSettled(fixture!.active.context, false));
+    assert.equal(attempts, 1, "conflict evidence never replays the unconfirmed completion send");
+    assert.equal(fixture.pendingBatch()?.phase, "pending");
+    fixture.active.setSessionBranch([{ type: "custom", id: "unidentified-entry", parentId: "unavailable" }]);
+    assert.doesNotThrow(() => fixture!.extension.onAgentSettled(fixture!.active.context, false));
+    assert.equal(attempts, 1, "unknown evidence never replays the unconfirmed completion send");
+    assert.equal(fixture.pendingBatch()?.phase, "pending");
+    t.mock.timers.tick(3000);
+    const selfPrompts = sends.filter(item => item.customType === "pi-actors-notify");
+    assert.equal(selfPrompts.length, 1, "the pending slot survived the escaped fault and wakes once");
+    assert.ok(selfPrompts[0]!.content.endsWith("strand probe"));
+    assert.equal(attempts, 1, "blocked completion evidence did not replay during the countdown");
+    assert.equal(fixture.pendingBatch()?.phase, "pending");
+    fixture.active.setSessionBranch([]);
+    assert.doesNotThrow(() => fixture!.extension.onAgentSettled(fixture!.active.context, false));
+    assert.equal(attempts, 2, "fresh proven absence permits independent later completion recovery");
+    assert.equal(fixture.pendingBatch(), undefined, "the recovered completion finalizes after its send");
+    assert.equal(handledGeneration(runDir), "settled-fault-generation");
+    const nextDir = join(directRunSessionPaths(fixture.root, ownerId)!.directory, "next-epoch");
+    claimRunStateDirectory(nextDir, "next-epoch");
+    await writeFlatTerminalRun(ownerId, "next-epoch", "next-epoch-generation", nextDir);
+    assert.doesNotThrow(() => fixture!.extension.onAgentSettled(fixture!.active.context, false));
+    assert.equal(attempts, 3, "the next completion epoch delivers without a pending Notify");
+    assert.equal(fixture.pendingBatch(), undefined);
+    assert.equal(handledGeneration(nextDir), "next-epoch-generation");
+    assert.equal(sends.filter(item => item.customType === "pi-actors-notify").length, 1, "no extra self-prompt was sent");
+    assert.equal(sends.filter(item => item.customType === "pi-actors-run-batch").length, 3,
+      "one failed attempt, one recovered send and one next-epoch send");
+  } finally {
+    fixture?.extension.onSessionShutdown("quit", fixture.active.context);
+    watch.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+/** Isolated fresh extension-runtime lifetime over one existing flat session root. Host contexts are simulated; journal and runtime are real. */
+async function notifyRuntimeLifetime(root: string, ownerId: string, lifetime: {
+  branch?: Record<string, unknown>[];
+  idle?: boolean;
+  reason?: "startup" | "reload";
+  onSend?: (message: any, options: any) => void;
+} = {}) {
+  let idle = lifetime.idle ?? false;
+  const definitions = new Map<string, any>();
+  let activeTools: string[] = [];
+  const sent: Array<{ message: any; options: any }> = [];
+  const extension = createActorExtensionRuntime({
+    getActiveTools: () => activeTools, getAllTools: () => [...definitions.values()], getThinkingLevel: () => "off",
+    registerTool: (definition: any) => definitions.set(definition.name, definition), registerMessageRenderer: () => undefined,
+    setActiveTools: (names: string[]) => { activeTools = [...names]; },
+    sendMessage: (message: any, options: any) => {
+      // The attempt is recorded before the hook: an unconfirmed send still crossed the host boundary.
+      sent.push({ message, options });
+      lifetime.onSend?.(message, options);
+    },
+  } as never, root);
+  extension.registerCoreTools();
+  const active = staleContext(ownerId);
+  active.context.isIdle = () => idle;
+  active.context.hasPendingMessages = () => false;
+  active.setSessionBranch(lifetime.branch ?? []);
+  await extension.onSessionStart(active.context, { type: "session_start", reason: lifetime.reason ?? "startup" });
+  extension.beforeAgentStart("fixture", [{ name: "actors", filePath: join(process.cwd(), "skills/actors/SKILL.md") }], active.context);
+  return {
+    extension, active, sent,
+    setIdle: (value: boolean) => { idle = value; },
+    notify: async (input: Record<string, unknown>) =>
+      definitions.get("actors_notify").execute("notify", input, undefined, undefined, active.context),
+    inspect: async (input: Record<string, unknown> = {}) =>
+      definitions.get("actors_inspect").execute("inspect", input, undefined, undefined, active.context),
+  };
+}
+
+for (const scenario of ["present", "conflict", "unknown", "absent"] as const) {
+  test(`fresh runtime lifetime on the same fixture session after an unrecorded completion-send fault (${scenario})`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const watch = t.mock.method(fs, "watch", () => ({ on: () => undefined, close: () => undefined }) as unknown as FSWatcher);
+    syncBuiltinESMExports();
+    const root = await mkdtemp(join(agentDir, "notify-fresh-lifetime-"));
+    const ownerId = `notify-fresh-lifetime-${scenario}`;
+    const paths = directRunSessionPaths(root, ownerId)!;
+    const run = "lifetime-run", generation = `lifetime-generation-${scenario}`;
+    const runDir = join(paths.directory, run);
+    const journal = () => observeDirectRunDeliveryJournal(root, ownerId).journal;
+    const original = new Error("PRIVATE_UNRECORDED_COMPLETION_FAULT");
+    let attempts = 0, unrecorded = true;
+    let first: Awaited<ReturnType<typeof notifyRuntimeLifetime>> | undefined;
+    let second: Awaited<ReturnType<typeof notifyRuntimeLifetime>> | undefined;
+    let third: Awaited<ReturnType<typeof notifyRuntimeLifetime>> | undefined;
+    const rewriteJournal = (mutate: (value: any) => void) => {
+      const value = JSON.parse(fs.readFileSync(paths.deliveryPath, "utf8"));
+      mutate(value);
+      const tmp = `${paths.deliveryPath}.fixture.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(value));
+      fs.renameSync(tmp, paths.deliveryPath);
+    };
+    try {
+      first = await notifyRuntimeLifetime(root, ownerId, { onSend: (message: any) => {
+        if (message.customType !== "pi-actors-run-batch") return;
+        attempts += 1;
+        if (!unrecorded) return;
+        unrecorded = false;
+        // Stale the observed journal leaf so the failure transition cannot commit.
+        rewriteJournal(() => undefined);
+        throw original;
+      } });
+      const receipt = await first.notify({ prompt: "lifetime probe", delivery: "followUp", delay: 3000 });
+      assert.equal(receipt.details.accepted, true);
+      first.setIdle(true);
+      first.extension.onAgentSettled(first.active.context, false);
+      first.extension.onAgentStart(first.active.context);
+      claimRunStateDirectory(runDir, run);
+      await writeFlatTerminalRun(ownerId, run, generation, runDir);
+      assert.throws(() => first!.extension.onAgentSettled(first!.active.context, false),
+        (error: unknown) => error === original, "the exact original unrecorded send fault escapes the first lifetime");
+      assert.equal(attempts, 1);
+      const pendingBefore = journal().completion_batch;
+      assert.equal(pendingBefore?.phase, "pending");
+      assert.equal(pendingBefore?.attempts ?? 0, 0, "the completion-send failure was not durably recorded");
+      assert.equal(first.sent.filter(item => item.message.customType === "pi-actors-notify").length, 0);
+      assert.equal(fs.existsSync(join(runDir, "terminal-handled.json")), false);
+      const firstStatus = await first.inspect();
+      assert.deepEqual(firstStatus.details.notify, { phase: "pending", delivery: "followUp" },
+        "the first lifetime still holds the recoverable Notify slot");
+      const attemptedBatch = first.sent.find(item => item.message.customType === "pi-actors-run-batch")!.message;
+      const oldCapture = "2020-01-01T00:00:00.000Z";
+      rewriteJournal(value => { value.completion_batch.created_at = oldCapture; });
+      const savedPending = journal().completion_batch;
+      assert.equal(savedPending?.created_at, oldCapture, "the old capture timestamp is a valid saved batch time");
+      const savedBatchBytes = Buffer.from(JSON.stringify(savedPending));
+      assert.deepEqual(Buffer.from(JSON.stringify(journal().completion_batch)), savedBatchBytes,
+        "rewriting only the capture time leaves the saved batch bytes unchanged");
+      const branch = scenario === "present"
+        ? [{ ...attemptedBatch, id: "present-committed", parentId: null }]
+        : scenario === "conflict"
+          ? [{ ...attemptedBatch, id: "conflict-committed", parentId: null, content: `${attemptedBatch.content}\nconflicting` }]
+          : scenario === "unknown"
+            ? [{ type: "custom", id: "unidentified", parentId: "unavailable" }]
+            : [];
+      first.extension.onSessionShutdown("reload", first.active.context);
+
+      second = await notifyRuntimeLifetime(root, ownerId, { branch, idle: false, reason: "reload" });
+      const freshStatus = await second.inspect();
+      assert.equal(freshStatus.details.notify, undefined, "a fresh lifetime inherits no pending Notify slot");
+      second.setIdle(true);
+      assert.doesNotThrow(() => second!.extension.onAgentSettled(second!.active.context, false));
+      if (scenario === "present") {
+        assert.equal(second.sent.length, 0, "present session evidence finalizes without a completion resend");
+        assert.equal(journal().completion_batch, undefined);
+        assert.deepEqual(journal().receipts.map(row => row.delivery_id), [pendingBefore!.batch_id],
+          "old capture age finalizes only the saved epoch");
+        assert.equal(handledGeneration(runDir), generation);
+      } else if (scenario === "conflict" || scenario === "unknown") {
+        assert.equal(second.sent.length, 0, `${scenario} evidence withholds the unconfirmed completion send`);
+        assert.equal(journal().completion_batch?.phase, "pending");
+        assert.equal(journal().completion_batch?.batch_id, pendingBefore!.batch_id);
+        assert.equal(journal().completion_batch?.attempts ?? 0, 0);
+        assert.deepEqual(Buffer.from(JSON.stringify(journal().completion_batch)), savedBatchBytes,
+          "blocked old-capture recovery preserves the frozen saved bytes and identity");
+        assert.equal(fs.existsSync(join(runDir, "terminal-handled.json")), false);
+        const recovery = second.active.notifications().find(item => item.message.includes('stage: "completion recovery"'));
+        assert.ok(recovery, `${scenario} evidence reports a completion-recovery diagnostic`);
+        assert.equal(recovery.level, "warning");
+        assert.ok(recovery.message.includes(`evidence: "${scenario}"`));
+        assert.doesNotThrow(() => second!.extension.onAgentSettled(second!.active.context, false));
+        assert.equal(second.sent.length, 0, "repeated blocked recovery does not replay the unconfirmed send");
+        assert.equal(journal().completion_batch?.phase, "pending");
+        assert.deepEqual(Buffer.from(JSON.stringify(journal().completion_batch)), savedBatchBytes);
+        // A→B→A historical latest: each observation is recorded in sequence, and the latest must survive resolution/reopen.
+        const conflictBranch = [{ ...attemptedBatch, id: "conflict-committed", parentId: null, content: `${attemptedBatch.content}\nconflicting` }];
+        const unknownBranch = [{ type: "custom", id: "unidentified", parentId: "unavailable" }];
+        const oppositeBranch = scenario === "conflict" ? unknownBranch : conflictBranch;
+        const originalEvidenceBranch = scenario === "conflict" ? conflictBranch : unknownBranch;
+        second.active.setSessionBranch(oppositeBranch);
+        assert.doesNotThrow(() => second!.extension.onAgentSettled(second!.active.context, false));
+        assert.equal((await second.inspect()).details.completion_recovery?.evidence,
+          scenario === "conflict" ? "unknown" : "conflict", "live recovery follows the latest evidence observation");
+        second.active.setSessionBranch(originalEvidenceBranch);
+        assert.doesNotThrow(() => second!.extension.onAgentSettled(second!.active.context, false));
+        assert.equal((await second.inspect()).details.completion_recovery?.evidence, scenario,
+          "A→B→A keeps the latest live evidence");
+        assert.equal(journal().completion_batch?.phase, "pending");
+        assert.deepEqual(Buffer.from(JSON.stringify(journal().completion_batch)), savedBatchBytes);
+        // Resolution finalizes the old batch; a fresh lifetime inherits neither it nor live recovery.
+        const resolvedBranch = [{ ...attemptedBatch, id: "resolved-committed", parentId: null }];
+        second.active.setSessionBranch(resolvedBranch);
+        assert.doesNotThrow(() => second!.extension.onAgentSettled(second!.active.context, false));
+        assert.equal(journal().completion_batch, undefined, "present evidence resolves and finalizes the pending batch");
+        assert.equal(handledGeneration(runDir), generation);
+        assert.equal(second.sent.length, 0, "resolution uses recorded session evidence without replaying the send");
+        second.extension.onSessionShutdown("reload", second.active.context);
+
+        third = await notifyRuntimeLifetime(root, ownerId, { branch: resolvedBranch, idle: false, reason: "reload" });
+        const reloaded = await third.inspect();
+        assert.equal(reloaded.details.notify, undefined, "a fresh lifetime inherits no pending Notify slot");
+        assert.equal("completion_recovery" in reloaded.details, false, "a fresh lifetime inherits no live recovery");
+        assert.deepEqual(parseDocument(reloaded.content[0].text).toJS(), reloaded.details);
+        const reloadedExact = await third.inspect({ run });
+        assert.equal("completion_recovery" in reloadedExact.details, false);
+      } else {
+        assert.equal(second.sent.length, 1, "proven absence permits exactly one fresh retry in the new lifetime");
+        const retried = second.sent[0]!.message;
+        assert.equal(retried.customType, "pi-actors-run-batch");
+        assert.deepEqual(Buffer.from(retried.content), Buffer.from(attemptedBatch.content),
+          "old-capture retry replays the frozen packet bytes");
+        assert.equal(retried.details?.pi_actors_delivery?.batch_id, pendingBefore!.batch_id);
+        assert.equal(journal().completion_batch, undefined);
+        assert.deepEqual(journal().receipts.map(row => row.delivery_id), [pendingBefore!.batch_id],
+          "old-capture recovery finalizes its saved epoch without creating a new one");
+        assert.equal(handledGeneration(runDir), generation);
+        assert.doesNotThrow(() => second!.extension.onAgentSettled(second!.active.context, false));
+        assert.equal(second.sent.length, 1, "the recovered completion is not sent again");
+      }
+      t.mock.timers.tick(60000);
+      assert.equal(second.sent.some(item => item.message.customType === "pi-actors-notify"), false,
+        "no pending Notify from the earlier lifetime wakes in the fresh lifetime");
+      assert.equal(third?.sent.some(item => item.message.customType === "pi-actors-notify") ?? false, false,
+        "no pending Notify wakes after the reopen either");
+      assert.equal(attempts, 1, "the first lifetime attempted the unconfirmed send once");
+    } finally {
+      third?.extension.onSessionShutdown("quit", third.active.context);
+      second?.extension.onSessionShutdown("quit", second.active.context);
+      watch.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}

@@ -23,6 +23,10 @@ export interface RunUiRuntime {
   setSelfPromptActivity(activity?: SelfPromptActivity): void;
   isCurrentSessionContext(ctx: Pi.ExtensionContext): boolean;
   flushCompletionBatch(ctx: Pi.ExtensionContext): boolean;
+  /** Explicit precedence evidence, including a durably recorded completion send failure. */
+  flushPriorityDelivery(ctx: Pi.ExtensionContext): PriorityDeliveryResult;
+  /** Last confirmed unresolved conflict/unknown completion recovery for this lifetime, if any. */
+  completionRecovery(): CompletionRecoveryDiagnostic | undefined;
   primeDirectAttention(ctx: Pi.ExtensionContext): void;
   onTurnEnd(event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext): Pi.TurnEndEventResult | undefined;
   projectContext(messages: unknown[], ctx: Pi.ExtensionContext): unknown[];
@@ -42,6 +46,29 @@ interface DirectCompletionSession {
 
 type JournalObservation = ReturnType<typeof RunDelivery.observeDirectRunDeliveryJournal>;
 
+type DirectCompletionSelection =
+  | { kind: "ready"; read: JournalObservation }
+  | { kind: "accepted" }
+  | { kind: "blocked" }
+  | { kind: "empty" };
+
+/** Actual Run steer/completion precedence, or a completion send failure recorded in the journal. */
+export type PriorityDeliveryResult = {
+  /** True only when an actual Run steer or completion delivery takes precedence. */
+  delivered: boolean;
+  /** Present only when a completion send threw and its failure was durably recorded; nothing was delivered. */
+  completionSendFailure?: { error: unknown };
+};
+
+type PriorityFlushOutcome = PriorityDeliveryResult & { gated: boolean };
+
+/** Closed facts of a confirmed blocked completion batch; observation only, never delivery authority. */
+export type CompletionRecoveryDiagnostic = {
+  batch: string;
+  evidence: "conflict" | "unknown";
+  reason: string;
+};
+
 type DeliveryCapture = RunDelivery.RunCompletionBatch | RunDelivery.RunSteerEnvelope;
 function sameDeliveryCapture(left: DeliveryCapture, right: DeliveryCapture): boolean {
   const capture = ({ phase: _phase, queued_at: _queued, presented_at: _presented, attempts: _attempts,
@@ -57,6 +84,7 @@ export interface RunUiRuntimeDeps {
   getActiveContext(): Pi.ExtensionContext | undefined;
   notificationDelayMs?: number;
   onCallbackError?: (error: unknown) => void;
+  onPriorityDelivery?: (kind: "completion" | "steer") => void;
   onVacantTurn?: (event: Pi.TurnEndEvent, ctx: Pi.ExtensionContext) => Pi.TurnEndEventResult | undefined;
   pi: Pi.ExtensionAPI;
 }
@@ -118,6 +146,10 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
   let deliveryTimeout: NodeJS.Timeout | undefined;
   let notifyTimeout: NodeJS.Timeout | undefined;
   let recoverQueuedSteers = false;
+  // One proposal emitted by this lifetime's onTurnEnd; cleared on close, start and acceptance.
+  let outstandingDraftBatchId: string | undefined;
+  // Set only by a confirmed conflict/unknown recovery observation; cleared on acceptance or lifetime reset.
+  let completionRecovery: CompletionRecoveryDiagnostic | undefined;
   let running = false;
   let lastWatcherDiagnosticId = 0;
   const deliveryObservation = Observability.createRunUiObservationState();
@@ -216,6 +248,7 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     directSession = undefined;
     directAttention = undefined;
     directSteerSends = new Set();
+    outstandingDraftBatchId = undefined;
     activeContext = undefined;
     activeOwnerId = undefined;
     try {
@@ -235,6 +268,7 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     recoverQueuedSteers = false;
     steerDiagnostics.clear();
     completionDiagnostics.clear();
+    completionRecovery = undefined;
     if (!running) clearActivity();
   };
   const stopAfterCallbackFailure = (
@@ -377,6 +411,7 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
   const acceptDirectBatch = (ownerId: string, observed: JournalObservation): boolean => {
     const expected = observed.journal.completion_batch;
     if (!expected || !observed.unchanged()) return false;
+    outstandingDraftBatchId = undefined;
     let read = observed;
     for (const [from, to] of [["pending", "queued"], ["queued", "presented"]] as const) {
       if (read.journal.completion_batch?.phase !== from) continue;
@@ -394,10 +429,19 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
         ownerId, isCurrent: () => read.unchanged() && identity.unchanged() && read.unchanged(),
       });
     }
-    return directTransition(ownerId, read, { kind: "finalize" });
+    const finalized = directTransition(ownerId, read, { kind: "finalize" });
+    if (finalized) completionRecovery = undefined;
+    return finalized;
   };
-  const reportCompletionRecovery = (ctx: Pi.ExtensionContext, batchId: string, evidence: { status: string; reason?: string }): void => {
+  const reportCompletionRecovery = (
+    ctx: Pi.ExtensionContext,
+    batchId: string,
+    evidence: { status: string; reason?: string },
+  ): void => {
     const key = `${batchId}:${evidence.status}:${evidence.reason ?? ""}`;
+    if (evidence.status === "conflict" || evidence.status === "unknown") {
+      completionRecovery = { batch: batchId, evidence: evidence.status, reason: evidence.reason ?? "conflicting session evidence" };
+    }
     if (completionDiagnostics.has(key)) return;
     completionDiagnostics.add(key);
     ctx.ui.notify("\n" + formatYamlNotice({ batch: batchId, stage: "completion recovery",
@@ -430,29 +474,39 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     if (!current()) return undefined;
     return RunDelivery.admitDirectRunCompletionBatch({ members, fileNavigation, ownerId, tempDir: scope.root }, current);
   };
-  /** Null means an existing delivery or uncertain proof blocks new work; undefined means no ready batch. */
-  const selectDirectCompletion = (ctx: Pi.ExtensionContext, ownerId: string): JournalObservation | null | undefined => {
+  /** Blocked/uncertain evidence never authorizes new delivery; accepted means an existing batch finalized without becoming fresh priority delivery. */
+  const selectDirectCompletion = (ctx: Pi.ExtensionContext, ownerId: string): DirectCompletionSelection => {
     const scope = directSession, read = directJournal(ownerId);
-    if (!scope || !read || !isCurrentOwner(ctx) || read.journal.steers.length) return null;
+    if (!scope || !read || !isCurrentOwner(ctx) || read.journal.steers.length) return { kind: "blocked" };
     const batch = read.journal.completion_batch;
     if (!batch) {
+      // No pending batch is no current completion blockage; drop any historical observation.
+      completionRecovery = undefined;
       const selection = Observability.readDirectRunDeliverySnapshot(deliveryObservation, scope.root, ownerId, read.unchanged);
-      if (!selection) return null;
+      if (!selection) return { kind: "blocked" };
       const captured = captureDirectCompletion(ctx, ownerId, read, selection);
       Observability.pruneRunUiObservationState(deliveryObservation, selection.snapshot);
-      if (!captured) return Observability.hasRunCompletionBatchMembers(selection.snapshot.transitions) ? null : undefined;
+      if (!captured) return Observability.hasRunCompletionBatchMembers(selection.snapshot.transitions)
+        ? { kind: "blocked" } : { kind: "empty" };
       const next = directJournal(ownerId), selected = next?.journal.completion_batch;
-      return next && !next.journal.steers.length && selected?.phase === "pending" && sameDeliveryCapture(captured, selected) ? next : null;
+      return next && !next.journal.steers.length && selected?.phase === "pending" && sameDeliveryCapture(captured, selected)
+        ? { kind: "ready", read: next } : { kind: "blocked" };
     }
     if (batch.phase === "pending") {
       const evidence = Pi.inspectRunCompletionBatchSessionEvidence(ctx, { batchId: batch.batch_id,
         content: RunDelivery.formatRunCompletionBatchMessage(batch) });
-      if (!isCurrentOwner(ctx) || !read.unchanged()) return null;
-      if (evidence.status === "absent") return read;
-      if (evidence.status !== "present") { reportCompletionRecovery(ctx, batch.batch_id, evidence); return null; }
+      if (!isCurrentOwner(ctx) || !read.unchanged()) return { kind: "blocked" };
+      if (evidence.status === "absent") { completionRecovery = undefined; return { kind: "ready", read }; }
+      if (evidence.status !== "present") {
+        reportCompletionRecovery(ctx, batch.batch_id, evidence);
+        return { kind: "blocked" };
+      }
+      // The pending batch's evidence resolved; any earlier conflict/unknown observation is historical.
+      completionRecovery = undefined;
+    } else {
+      completionRecovery = undefined;
     }
-    acceptDirectBatch(ownerId, read);
-    return null;
+    return acceptDirectBatch(ownerId, read) ? { kind: "accepted" } : { kind: "blocked" };
   };
   const isCurrentOwner = (ctx: Pi.ExtensionContext): boolean => {
     if (!running || !activeOwnerId) return false;
@@ -472,11 +526,16 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     const inheritedOwner = RunDeliveryLineage.getProcessDeliveryOwnerId();
     return inheritedOwner === undefined || inheritedOwner === ownerId;
   };
-  const flushDirectSteers = (ctx: Pi.ExtensionContext, ownerId: string): boolean => {
+  const notifyPriorityDelivery = (kind: "completion" | "steer"): void => {
+    try { deps.onPriorityDelivery?.(kind); }
+    catch { /* Precedence observation cannot affect Run delivery. */ }
+  };
+  const flushDirectSteers = (ctx: Pi.ExtensionContext, ownerId: string): PriorityFlushOutcome => {
     const initial = directJournal(ownerId);
-    if (!initial) return false;
+    if (!initial) return { gated: false, delivered: false };
     const recovery = recoverQueuedSteers, submitted = directSteerSends;
     recoverQueuedSteers = false;
+    let delivered = false;
     const ids = new Set(initial.journal.steers.map(steer => steer.steer_id));
     for (const id of submitted) if (!ids.has(id)) submitted.delete(id);
     for (const expected of initial.journal.steers) {
@@ -513,10 +572,12 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
           error instanceof Error ? error.message : String(error)), "error");
         continue;
       }
+      delivered = true;
       if (current()) directSteerTransition(ownerId, read, steer, { kind: "queued" }, current);
     }
     const remaining = directJournal(ownerId);
-    return !remaining || remaining.journal.steers.length > 0;
+    if (delivered) notifyPriorityDelivery("steer");
+    return { gated: !remaining || remaining.journal.steers.length > 0, delivered };
   };
   const projectDirectSteerContext = (messages: unknown[], ctx: Pi.ExtensionContext, ownerId: string): unknown[] => {
     // Retry duplicates collapse even after their envelope has left the journal.
@@ -574,7 +635,7 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     if (ticket !== sessionTicket) return;
     observeDirectAttention(ctx, ownerId, prime ? "prime" : "both");
     if (ticket !== sessionTicket || !isCurrentOwner(ctx)) return;
-    const hasSteers = flushDirectSteers(ctx, ownerId);
+    const hasSteers = flushDirectSteers(ctx, ownerId).gated;
     if (!hasSteers && pending && ticket === sessionTicket && read?.unchanged() && isIdle(ctx)) scheduleCompletionFlush();
     refreshActivity(ctx, ownerId, ticket, activityScope, projected?.runningCount);
   };
@@ -638,29 +699,51 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     },
   });
 
-  function flushCompletionBatch(ctx: Pi.ExtensionContext): boolean {
+  /** Gated preserves the old flush outcome; delivered ignores blocked/uncertain or deferred flushes. */
+  function flushPriorityDeliveryOutcome(ctx: Pi.ExtensionContext): PriorityFlushOutcome {
     const ownerId = activeOwnerId;
-    if (!ownerId || !isCurrentOwner(ctx) || !isDeliveryRoot(ownerId)) return false;
+    if (!ownerId || !isCurrentOwner(ctx) || !isDeliveryRoot(ownerId)) return { gated: false, delivered: false };
     const ticket = sessionTicket;
     observeDirectAttention(ctx, ownerId, "steer");
-    if (ticket !== sessionTicket || !isCurrentOwner(ctx) || flushDirectSteers(ctx, ownerId) || ticket !== sessionTicket) return true;
-    if (!isIdle(ctx) && !directJournal(ownerId)?.journal.completion_batch) return true;
-    const read = selectDirectCompletion(ctx, ownerId);
-    const batch = read?.journal.completion_batch;
-    if (!read || !batch) return read === null;
-    if (!isIdle(ctx)) return true;
+    if (ticket !== sessionTicket || !isCurrentOwner(ctx)) return { gated: true, delivered: false };
+    const steers = flushDirectSteers(ctx, ownerId);
+    if (ticket !== sessionTicket) return { gated: true, delivered: steers.delivered };
+    if (steers.gated) return { gated: true, delivered: steers.delivered };
+    if (!isIdle(ctx) && !directJournal(ownerId)?.journal.completion_batch) return { gated: true, delivered: steers.delivered };
+    const selection = selectDirectCompletion(ctx, ownerId);
+    if (selection.kind === "blocked") return { gated: true, delivered: steers.delivered };
+    if (selection.kind === "empty") return { gated: false, delivered: steers.delivered };
+    if (selection.kind === "accepted") return { gated: true, delivered: steers.delivered };
+    const read = selection.read, batch = read.journal.completion_batch;
+    if (!batch) return { gated: true, delivered: steers.delivered };
+    if (!isIdle(ctx)) return { gated: true, delivered: steers.delivered };
     const projected = RunDelivery.projectRunCompletionBatchPresentation(batch);
-    if (!isIdle(ctx) || !isCurrentOwner(ctx) || !read.unchanged()) return true;
+    if (!isIdle(ctx) || !isCurrentOwner(ctx) || !read.unchanged()) return { gated: true, delivered: steers.delivered };
     try { Pi.sendRunCompletionBatch(deps.pi, batch.batch_id, projected.content, projected.presentation); }
     catch (error) {
+      let recorded = false;
       if (isCurrentOwner(ctx) && read.unchanged()) {
-        try { directTransition(ownerId, read, { kind: "failure", error }); }
+        try { recorded = directTransition(ownerId, read, { kind: "failure", error }); }
         catch (recordError) { throw new AggregateError([error, recordError], "Direct completion send and failure recording failed", { cause: error }); }
       }
+      // Only a failure durably recorded in the journal may yield to the self-prompt timer.
+      if (recorded) return { gated: true, delivered: steers.delivered, completionSendFailure: { error } };
       throw error;
     }
+    notifyPriorityDelivery("completion");
     if (isCurrentOwner(ctx) && read.unchanged()) acceptDirectBatch(ownerId, read);
-    return true;
+    return { gated: true, delivered: true };
+  }
+  function flushCompletionBatch(ctx: Pi.ExtensionContext): boolean {
+    const outcome = flushPriorityDeliveryOutcome(ctx);
+    if (outcome.completionSendFailure) throw outcome.completionSendFailure.error;
+    return outcome.gated;
+  }
+  function flushPriorityDelivery(ctx: Pi.ExtensionContext): PriorityDeliveryResult {
+    const outcome = flushPriorityDeliveryOutcome(ctx);
+    return outcome.completionSendFailure
+      ? { delivered: outcome.delivered, completionSendFailure: outcome.completionSendFailure }
+      : { delivered: outcome.delivered };
   }
   return {
     close,
@@ -674,6 +757,8 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       else clearActivity();
     },
     flushCompletionBatch,
+    flushPriorityDelivery,
+    completionRecovery: () => completionRecovery,
     primeDirectAttention(ctx) {
       const ownerId = activeOwnerId;
       if (!directSession || !ownerId || !isCurrentOwner(ctx)) return;
@@ -691,14 +776,22 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       ) return undefined;
       const ticket = sessionTicket;
       observeDirectAttention(ctx, ownerId, "steer");
-      if (ticket !== sessionTicket || !isCurrentOwner(ctx) || flushDirectSteers(ctx, ownerId) || ticket !== sessionTicket) return undefined;
-      const read = selectDirectCompletion(ctx, ownerId), batch = read?.journal.completion_batch;
-      // An absent proposal can also mean urgent delivery or uncertain acceptance.
-      if (read === undefined && isCurrentOwner(ctx) && ticket === sessionTicket) return deps.onVacantTurn?.(event, ctx);
-      if (!read || !batch) return undefined;
-      const projected = RunDelivery.projectRunCompletionBatchPresentation(batch);
-      const entry = Pi.createRunCompletionBatchEntry(batch.batch_id, projected.content, projected.presentation);
-      return isCurrentOwner(ctx) && read.unchanged() ? { entries: [...event.entries, entry], continue: true } : undefined;
+      if (ticket !== sessionTicket || !isCurrentOwner(ctx)) return undefined;
+      if (flushDirectSteers(ctx, ownerId).delivered || ticket !== sessionTicket) return undefined;
+      const selection = selectDirectCompletion(ctx, ownerId);
+      if (ticket !== sessionTicket || !isCurrentOwner(ctx)) return undefined;
+      if (selection.kind === "ready") {
+        const read = selection.read, batch = read.journal.completion_batch;
+        if (!batch) return undefined;
+        const projected = RunDelivery.projectRunCompletionBatchPresentation(batch);
+        const entry = Pi.createRunCompletionBatchEntry(batch.batch_id, projected.content, projected.presentation);
+        if (!isCurrentOwner(ctx) || !read.unchanged()) return undefined;
+        // A boundary draft is only a proposal; priority follows exact accepted context evidence.
+        outstandingDraftBatchId = batch.batch_id;
+        return { entries: [...event.entries, entry], continue: true };
+      }
+      // Blocked, conflicting or unknown Run delivery cannot suppress a lower-priority self-prompt.
+      return deps.onVacantTurn?.(event, ctx);
     },
     projectContext(messages, ctx) {
       const ownerId = activeOwnerId;
@@ -713,7 +806,9 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
       if (projected.batches.get(batch.batch_id) !== RunDelivery.formatRunCompletionBatchMessage(batch)) {
         return Pi.removeRunCompletionBatchFromContext(projected.messages, batch.batch_id);
       }
-      acceptDirectBatch(ownerId, read);
+      const freshProposal = outstandingDraftBatchId === batch.batch_id;
+      // Recovery of a historical or partially accepted batch finalizes old evidence; only this lifetime's proposal takes priority.
+      if (acceptDirectBatch(ownerId, read) && freshProposal) notifyPriorityDelivery("completion");
       return projected.messages;
     },
     shutdown(eventReason, ctx, teardown) {
@@ -729,6 +824,7 @@ export function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime {
     },
     start(ctx, ownerId, direct) {
       close();
+      outstandingDraftBatchId = undefined;
       // The caller supplies the admitted lifetime; host event reasons never admit it.
       directSession = direct;
       directAttention = Observability.createDirectRunAttentionState();

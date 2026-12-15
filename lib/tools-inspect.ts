@@ -8,6 +8,8 @@ import type { DirectRunSummary } from "./inspector.ts";
 import { RUN_DELIVERY_MODEL_MAX_BYTES } from "./limits.ts";
 import type { DirectRunInventory } from "./runs-index.ts";
 import { readCoreToolRecipe } from "./recipes-references.ts";
+import type { CompletionRecoveryDiagnostic } from "./run-ui-runtime.ts";
+import type { SelfPromptStatus } from "./self-prompt.ts";
 import * as Schema from "./schema.ts";
 import * as ToolsAccess from "./tools-access.ts";
 import * as ToolsResponse from "./tools-response.ts";
@@ -20,6 +22,8 @@ const EVENT_SUMMARY_LIMIT = 200;
 export interface InspectRunPorts {
   readDirectInventory?(): Readonly<DirectRunInventory>;
   readDirectSummary?(run: string): DirectRunSummary | undefined;
+  readSelfPromptStatus?(): SelfPromptStatus | undefined;
+  readCompletionRecovery?(): CompletionRecoveryDiagnostic | undefined;
 }
 
 function failure(fields: Record<string, unknown>): Error {
@@ -38,12 +42,18 @@ function clip(text: string): string {
 function listRuns(ports: InspectRunPorts) {
   const observed = ports.readDirectInventory?.();
   if (!observed || observed.state !== "available") throw failure({ result: "Runs are unavailable for this session" });
+  const notify = ports.readSelfPromptStatus?.();
+  const recovery = ports.readCompletionRecovery?.();
   const runs = observed.runs.map(row => ({
     run: row.run, status: row.status === "unproven" ? "unknown" : row.status, directory: row.state_dir,
   }));
   const render = (count: number) => {
     const omitted = runs.length - count;
     const details = { runs: omitted ? runs.slice(0, count) : runs,
+      ...(notify === undefined ? {} : { notify }),
+      // Separate exact diagnostic for a confirmed blocked completion; never a delivery or Notify authority.
+      ...(recovery === undefined ? {} : { completion_recovery: {
+        batch: recovery.batch, evidence: recovery.evidence, reason: recovery.reason, notify_affected: false } }),
       ...(observed.coverage === "partial" || omitted > 0 ? { partial: true } : {}),
       ...(omitted > 0 ? { runs_omitted: omitted } : {}) };
     const rendered = ToolsResponse.renderYamlMetadata(details, RUN_DELIVERY_MODEL_MAX_BYTES);

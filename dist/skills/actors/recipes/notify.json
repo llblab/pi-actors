@@ -1,5 +1,5 @@
 {
-  "description": "Coordinator only: request one visible self-prompt in this session. Keep the callback brief: reference the checkpoint and next step instead of repeating context. followUp requires Pi >=1.1.0, waits for confirmed non-aborted settlement and an uninterrupted idle delay; steer uses the next active boundary without delay. User input cancels pending delivery; a new request replaces it. Acceptance is not delivery or new authority.",
+  "description": "Coordinator only: request one visible self-prompt in this session. Keep the callback brief: reference the checkpoint and next step instead of repeating context. Deferred loops use followUp: it requires Pi >=1.1.0, waits for confirmed non-aborted settlement, then an uninterrupted idle delay. Use steer for urgent checkpoints during active work: it targets the next active boundary, never wakes idle and rejects an explicit delay. User input cancels pending delivery; a new request replaces it. Acceptance is not delivery or new authority.",
   "args": ["delay:number=3000"],
   "delay": "{delay}",
   "template": { "native": "notify" },

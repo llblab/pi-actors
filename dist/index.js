@@ -6,6 +6,7 @@
 import * as ExtensionRuntime from "./lib/extension-runtime.js";
 import * as InspectorCommand from "./lib/inspector-command.js";
 import * as Paths from "./lib/paths.js";
+import * as SelfPrompt from "./lib/self-prompt.js";
 export default function toolRegistryExtension(pi) {
     // 2.0.0: one Run-storage route under the extension tmp root; no legacy fallback.
     const runtime = ExtensionRuntime.createActorExtensionRuntime(pi, Paths.getExtensionTmpDir());
@@ -17,7 +18,7 @@ export default function toolRegistryExtension(pi) {
     pi.on("input", (_event, ctx) => runtime.onInput(ctx));
     pi.on("agent_start", (_event, ctx) => runtime.onAgentStart(ctx));
     pi.on("message_start", ({ message }, ctx) => {
-        if (message.role === "custom" && message.customType === "pi-actors-self-prompt")
+        if (message.role === "custom" && SelfPrompt.isSelfPromptCustomType(message.customType))
             runtime.onSelfPromptStart(message.details, ctx);
     });
     pi.on("agent_settled", async (event, ctx) => runtime.onAgentSettled(ctx, "aborted" in event ? event.aborted : undefined));

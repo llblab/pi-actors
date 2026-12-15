@@ -496,3 +496,151 @@ test("Inspect distinguishes the editable draft from the Run's Recipe file", asyn
   await rm(draft);
   assert.equal("draft" in (await call({ run: "run-0" }, context(root))).details.files, false);
 }));
+
+test("Inspect completion_recovery preserves the exact batch id and conflict/unknown classification", async () => withRoot(async root => {
+  await slot(root, "open-0");
+  const batch = `batch-${"b".repeat(122)}`;
+  assert.equal(batch.length, 128);
+  for (const evidence of ["conflict", "unknown"] as const) {
+    const reason = evidence === "conflict" ? "conflicting session evidence" : "active session parent is unavailable";
+    const recovery = { batch, evidence, reason };
+    const ctx = { ...context(root), readCompletionRecovery: () => recovery };
+    const result = await call({}, ctx);
+    assert.deepEqual(result.details.completion_recovery, { ...recovery, notify_affected: false });
+    assert.equal(result.details.completion_recovery.batch, batch, "the exact bounded batch id is never clipped");
+    assert.equal(result.details.completion_recovery.evidence, evidence, "conflict and unknown stay distinct");
+    assert.deepEqual(yaml(result.content[0].text), result.details);
+    assert.ok(Buffer.byteLength(result.content[0].text) <= RUN_DELIVERY_MODEL_MAX_BYTES);
+    const isolated = { ...ctx,
+      readCompletionRecovery: () => assert.fail("Exact-name summaries must not read the live recovery diagnostic") };
+    const exact = await call({ run: "open-0" }, isolated);
+    assert.equal("completion_recovery" in exact.details, false, "exact-name summaries do not carry the list diagnostic");
+  }
+}));
+
+test("Inspect session list exposes the live Notify phase without leaking its prompt or wake id", async t => {
+  const { createActorExtensionRuntime } = await import("../lib/extension-runtime.ts");
+  const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 10_000;
+  t.mock.method(performance, "now", () => now);
+  const makeContext = (sessionId: string) => {
+    let idle = false;
+    const sessionManager = {
+      getBranch: () => [], getEntry: () => undefined, getLeafEntry: () => undefined, getSessionId: () => sessionId,
+    };
+    const context = {
+      cwd: getAgentDir(), hasUI: false, isIdle: () => idle, hasPendingMessages: () => false,
+      ui: { notify: () => undefined, setStatus: () => undefined, setWidget: () => undefined,
+        theme: { fg: (_tone: string, value: string) => value } },
+      sessionManager,
+    };
+    return { context: context as never, setActiveIdle: (value: boolean) => { idle = value; } };
+  };
+  return withRoot(async root => {
+    const runner = process.pid;
+    const signals = t.mock.method(process, "kill", (pid: number, signal?: string | number) => {
+      assert.equal(signal, 0);
+      return pid === runner;
+    });
+    const definitions = new Map<string, any>();
+    let activeTools: string[] = [];
+    const sent: Array<{ message: any; options: any }> = [];
+    const runtime = createActorExtensionRuntime({
+      getActiveTools: () => activeTools, getAllTools: () => [...definitions.values()], getThinkingLevel: () => "off",
+      registerTool: (definition: any) => definitions.set(definition.name, definition), registerMessageRenderer: () => undefined,
+      setActiveTools: (names: string[]) => { activeTools = [...names]; },
+      sendMessage: (message: any, options: any) => sent.push({ message, options }),
+    } as never, root);
+    runtime.registerCoreTools();
+    const original = makeContext(OWNER), replacement = makeContext("session-b");
+    let current = original;
+    const list = async (params: object = {}, context: unknown = current.context) => {
+      const result = await definitions.get("actors_inspect").execute("notify-inspect", params, undefined, undefined, context);
+      assert.deepEqual(yaml(result.content[0].text), result.details);
+      return result;
+    };
+    const privateResult = (result: any, prompt: string) => {
+      assert.equal(JSON.stringify(result).includes(prompt), false, "The Notify prompt must not leak");
+    };
+    try {
+      await runtime.onSessionStart(original.context, { type: "session_start", reason: "startup" });
+      runtime.beforeAgentStart("fixture", [{ name: "actors", filePath: join(process.cwd(), "skills/actors/SKILL.md") }], original.context);
+      const notify = definitions.get("actors_notify");
+      assert.ok(notify);
+      await slot(root, "stable-0", { meta: { singleton: true, pid: runner } });
+      const baseline = await list({ run: "stable-0" });
+      assert.equal("notify" in baseline.details, false);
+
+      const prompt = "R22_PRIVATE_NOTIFY_PROMPT";
+      const accepted = await notify.execute("notify-followup", { prompt, delivery: "followUp", delay: 3000 }, undefined, undefined, original.context);
+      assert.equal(accepted.details.accepted, true);
+      const pending = await list();
+      assert.equal(pending.details.notify.phase, "pending");
+      assert.equal(pending.details.notify.delivery, "followUp");
+      privateResult(pending, prompt);
+
+      original.setActiveIdle(true);
+      runtime.onAgentSettled(original.context, false);
+      const countdown = await list();
+      assert.equal(countdown.details.notify.phase, "countdown");
+      assert.equal(countdown.details.notify.delivery, "followUp");
+      assert.equal(countdown.details.notify.remaining_ms, 3000);
+      now = 12_000;
+      assert.equal((await list()).details.notify.remaining_ms, 1000, "Countdown is observed live, not a stale snapshot");
+      t.mock.timers.tick(3000);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0]!.message.customType, "pi-actors-notify");
+      const wakeId = sent[0]!.message.details.wakeId;
+      const awaiting = await list();
+      assert.equal(awaiting.details.notify.phase, "awaiting_start");
+      privateResult(awaiting, prompt);
+      assert.equal(JSON.stringify(awaiting).includes(wakeId), false, "The wake correlation id is private");
+      for (const key of ["prompt", "wakeId", "wake_id"]) assert.equal(Object.hasOwn(awaiting.details.notify, key), false);
+
+      runtime.onSelfPromptStart({ wakeId: "unrelated" }, original.context);
+      assert.equal((await list()).details.notify.phase, "awaiting_start", "An unrelated turn is not the correlated start");
+      runtime.onSelfPromptStart({ wakeId }, original.context);
+      assert.equal((await list()).details.notify.phase, "awaiting_start", "A matching message before agent_start does not commit the start");
+      runtime.onAgentStart(original.context);
+      runtime.onSelfPromptStart({ wakeId: "wrong" }, original.context);
+      assert.equal((await list()).details.notify.phase, "awaiting_start", "A wrong wake id after agent_start does not commit the start");
+      runtime.onSelfPromptStart({ wakeId }, original.context);
+      const running = await list();
+      assert.equal(running.details.notify.phase, "running");
+      assert.equal(JSON.stringify(running).includes(wakeId), false);
+      privateResult(running, prompt);
+
+      const summary = await list({ run: "stable-0" });
+      assert.deepEqual(summary.details, baseline.details);
+      assert.equal(summary.content[0].text, baseline.content[0].text, "Exact-name output is unchanged by list-only Notify state");
+
+      runtime.onAgentSettled(original.context, false);
+      assert.equal("notify" in (await list()).details, false, "Settlement does not report a stale running streak");
+
+      original.setActiveIdle(false);
+      const steerPrompt = "R22_PRIVATE_STEER_PROMPT";
+      const steer = await notify.execute("notify-steer", { prompt: steerPrompt, delivery: "steer" }, undefined, undefined, original.context);
+      assert.equal(steer.details.accepted, true);
+      const pendingSteer = await list();
+      assert.equal(pendingSteer.details.notify.phase, "pending");
+      assert.equal(pendingSteer.details.notify.delivery, "steer");
+      assert.equal(Object.hasOwn(pendingSteer.details.notify, "remaining_ms"), false);
+      privateResult(pendingSteer, steerPrompt);
+      assert.equal(JSON.stringify(pendingSteer).includes(wakeId), false);
+
+      runtime.onInput(original.context);
+      assert.equal("notify" in (await list()).details, false, "Cancellation clears the exposed live phase");
+
+      await notify.execute("notify-reload", { prompt, delivery: "followUp", delay: 3000 }, undefined, undefined, original.context);
+      assert.equal((await list()).details.notify.phase, "pending");
+      await runtime.onSessionStart(replacement.context, { type: "session_start", reason: "new" });
+      current = replacement;
+      assert.equal("notify" in (await list()).details, false, "A replacement lifetime does not inherit the old pending Notify");
+      await assert.rejects(list({}, original.context), /Runs are unavailable for this session/);
+    } finally {
+      try { try { runtime.onSessionShutdown("quit", current.context); } catch { /* cleanup */ } }
+      finally { signals.mock.restore(); }
+    }
+  });
+});

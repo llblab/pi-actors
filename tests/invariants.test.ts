@@ -166,7 +166,35 @@ test("Entrypoint waits for settled Pi lifecycle before completion flush", () => 
   assert.match(indexSource, /runtime\.onAgentSettled\(ctx, .*aborted/);
   assert.doesNotMatch(indexSource, /pi\.on\("agent_end"/);
   assert.match(extensionRuntimeSource, /onAgentSettled\(ctx, aborted\)/);
-  assert.match(extensionRuntimeSource, /runUiRuntime\.flushCompletionBatch\(ctx\)/);
+  assert.match(
+    extensionRuntimeSource,
+    /const outcome = runUiRuntime\.flushPriorityDelivery\(ctx\);\s*if \(outcome\.delivered\) return "delivered";\s*return outcome\.completionSendFailure \? "completion-send-failed" : "none";/,
+  );
+  assert.match(
+    extensionRuntimeSource,
+    /try \{\s*outcome = runUiRuntime\.flushPriorityDelivery\(ctx\);\s*\} catch \(error\) \{\s*reportSettlementFault\(\);\s*throw error;\s*\}\s*if \(outcome\.completionSendFailure\) \{\s*reportSettlementFault\(\);\s*throw outcome\.completionSendFailure\.error;/,
+  );
+  assert.match(extensionRuntimeSource, /selfPrompt\.onSettlementFault\(ctx\)/);
+  assert.doesNotMatch(extensionRuntimeSource, /runUiRuntime\.flushCompletionBatch\(ctx\)/);
+  assert.match(extensionRuntimeSource, /if \(aborted !== false\) selfPrompt\.cancel\(\);/);
+  assert.match(extensionRuntimeSource, /onPriorityDelivery: kind => selfPrompt\.onPriorityDelivery\(kind\)/);
+  assert.match(runUiRuntimeSource, /const freshProposal = outstandingDraftBatchId === batch\.batch_id;/);
+  assert.match(runUiRuntimeSource, /if \(acceptDirectBatch\(ownerId, read\) && freshProposal\) notifyPriorityDelivery\("completion"\);/);
+  assert.match(runUiRuntimeSource, /if \(delivered\) notifyPriorityDelivery\("steer"\);/);
+  assert.match(runUiRuntimeSource, /if \(recorded\) return \{ gated: true, delivered: steers\.delivered, completionSendFailure: \{ error \} \};/);
+  assert.doesNotMatch(runUiRuntimeSource, /unrecordedCompletionBatches/);
+  assert.match(
+    runUiRuntimeSource,
+    /if \(evidence\.status === "absent"\) \{\s*completionRecovery = undefined;\s*return \{ kind: "ready", read \};\s*\}/,
+  );
+  assert.match(
+    runUiRuntimeSource,
+    /function flushCompletionBatch\(ctx: Pi\.ExtensionContext\): boolean \{\s*const outcome = flushPriorityDeliveryOutcome\(ctx\);\s*if \(outcome\.completionSendFailure\) throw outcome\.completionSendFailure\.error;\s*return outcome\.gated;/,
+  );
+  assert.match(
+    runUiRuntimeSource,
+    /function flushPriorityDelivery\(ctx: Pi\.ExtensionContext\): PriorityDeliveryResult \{\s*const outcome = flushPriorityDeliveryOutcome\(ctx\);\s*return outcome\.completionSendFailure/,
+  );
 });
 
 test("Entrypoint delegates active completion boundaries without owning delivery policy", () => {

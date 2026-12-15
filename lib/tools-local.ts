@@ -176,18 +176,24 @@ export function createRuntimeToolDefinition(
   if (cfg.recipe?.native && cfg.recipe.native.operation !== "notify") throw new Error("Protected core Recipe requires bootstrap");
   if (cfg.recipe?.native?.operation === "notify") {
     paramSchema.prompt = Schema.stringSchema("Nonblank text for this session; not user input or a slash command.");
-    paramSchema.delivery = { ...paramSchema.delivery, description: "followUp after settlement or steer at an active boundary.",
-      default: cfg.defaults.delivery };
+    const defaultDelivery = cfg.defaults.delivery === "steer" ? "steer" : "followUp";
+    const deliveryDefault = `${defaultDelivery} is the default when delivery is omitted.`;
+    const modeGuidance = "Use followUp for deferred loops after settlement and steer for urgent checkpoints during active work.";
     const { argument, delay } = cfg.recipe.native;
+    const delayGuidance = argument
+      ? `followUp: ${argument} in milliseconds after settlement (${MIN_IDLE_MS}–${MAX_IDLE_MS}, ${cfg.defaults[argument] === undefined ? "required" : `default ${cfg.defaults[argument]}`}).`
+      : `followUp: fixed ${delay} idle milliseconds after settlement.`;
+    description += ` ${deliveryDefault} ${delayGuidance}`;
+    paramSchema.delivery = { ...paramSchema.delivery,
+      description: `${deliveryDefault} ${argument ? modeGuidance : `Use followUp for deferred loops (${delay} ms after settlement) and steer for urgent checkpoints during active work.`}`,
+      default: cfg.defaults.delivery };
     if (argument) {
       const ms = cfg.defaults[argument];
-      description += ` followUp: ${argument} in milliseconds (${MIN_IDLE_MS}–${MAX_IDLE_MS}, ${ms === undefined ? "required" : `default ${ms}`}).`;
       // A schema default could be injected into a steer request by the host.
       paramSchema[argument] = { type: "integer", minimum: MIN_IDLE_MS, maximum: MAX_IDLE_MS,
-        description: `Idle delay in milliseconds (${ms === undefined ? "required for followUp" : `followUp default ${ms}`}); omit for steer.` };
-    } else {
-      description += ` followUp: fixed ${delay} idle milliseconds.`;
-      paramSchema.delivery.description = `followUp after settlement and ${delay} idle milliseconds, or steer at an active boundary.`;
+        description: ms === undefined
+          ? `followUp idle delay in milliseconds (${MIN_IDLE_MS}–${MAX_IDLE_MS}); required for followUp, rejected with steer.`
+          : `followUp idle delay in milliseconds (${MIN_IDLE_MS}–${MAX_IDLE_MS}; default ${ms}); rejected with steer.` };
     }
   }
   if (isAsyncRecipe && !isSingletonRecipe)

@@ -6,8 +6,8 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
-- **Notify symmetry — next release gate:** [Host contract and blocker](docs/agent-experience.md#notify-host-requirements). Verify raw argument handling, structural provenance and correlated delivery on supported hosts before changing the schema or removing the label. Cover both modes and all registered names, exact Unicode/multiline formatting, null versus "null", invalid inputs, cancellation/replacement, failed sends, countdown, continuation and replay across provider and TUI. Update the operating Skill and evaluate minor vs breaking compatibility before releasing; do not ship a renderer-only substitute.
-- **3.3.0 — Notify, delegation and local ACP:** Resolve the Notify host boundary above and complete section 1 verification. U1.8 owns the live Status Actions check. D9.1–3 remain independent investigations.
+- **Drying — engineering contracts and test infrastructure.** Measure duplication and maintenance cost first. Consolidate only where the same owner can preserve the original failure scenarios, isolation, teardown and source/installed coverage. Compare before and after; retain distinct guarantees.
+- **Notify — separate host-dependent work.** [Contentless continuation and correlated delivery](docs/agent-experience.md#notify-host-requirements) remain open. Never coerce null into text.
 - **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
 - **Explicit gates:** U1 requires authorized loaded-host observation/reload. Original-clock/native-scope, macOS research and composition decisions retain their own B/C/T gates. Existing release permission does not adopt them.
 - **Evidence reuse:** Reuse the accepted three-OS SOURCE/PACKED quit witnesses for B2.4; extend only the missing descendants/triggers/same-ID/crash cases.
@@ -16,7 +16,7 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 Preserve the following verification gates for the next authorized release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
 
-- [ ] **K.8 — Release verification for 3.3.0.**
+- [ ] **K.8 — Release verification for 3.3.1.**
   - Review the Pi 1.0.0 peer fixture separately: full and --omit=dev audits flag seven findings under pi-coding-agent. Preserve minimum-host coverage when evaluating patched hosts; the release audit excludes peers.
   - [ ] Obtain clean CI on Linux, macOS and Windows for the exact candidate, including actual SDK reload, platform draft filename semantics, current-session inventory and exact-Run file locations. Any push requires explicit approval.
   - [ ] Verify the loaded host after an authorized reload (F1.7, U1), including two-session isolation, matching Pi's dim footer color for `▶` / `▷`, animation and clearing.

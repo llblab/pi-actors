@@ -55,7 +55,7 @@ The coordinator owns the user’s outcome, not just the task list. Turn it into 
 
 1. State the goal, non-goals, evidence standard, integration owner, and stop condition.
 2. Partition work into disjoint read or write scopes. Give shared contracts one owner.
-3. Give each participant a bounded task card with allowed scope, avoided scope, expected artifact, checks, and escalation rule.
+3. Before every delegation, including a single worker or retry, give the participant a bounded task card. **DO:** specify the goal, permitted scope, deliverable and verification. **DO NOT:** name excluded work, protected resources and forbidden side effects. **STOP:** define completion, when to escalate and what evidence to return. These are semantic requirements, not mandatory literal headings. Leave tactics to the participant within those boundaries.
 4. Assign each participant an explicit execution profile and isolation mode under the reasoning-allocation contract.
 5. Preflight required model/tool access before expensive fanout.
 6. Launch independent work without cross-contaminating lenses. Do not let participants silently expand scope.

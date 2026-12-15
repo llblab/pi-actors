@@ -34,10 +34,10 @@ test("self-prompt: waits for settlement, restarts the full idle delay and consum
   slot.onSettled(ctx, false);
   t.mock.timers.tick(5000);
   assert.equal(messages.length, 1);
-  assert.equal(messages[0], "Self-prompt · not from the user · no new authority\n\nreplacement");
+  assert.equal(messages[0], "replacement");
 });
 
-test("self-prompt: compact label preserves identity and the authored body unchanged", t => {
+test("self-prompt: verbatim delivery preserves identity and the authored body unchanged", t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sent: any[] = [];
   const slot = createSelfPromptDelivery(message => sent.push(message), () => "none");
@@ -50,8 +50,7 @@ test("self-prompt: compact label preserves identity and the authored body unchan
   assert.equal(sent[0].customType, "pi-actors-notify");
   assert.equal(sent[0].display, true);
   assert.equal(sent[0].content,
-    "Self-prompt · not from the user · no new authority\n\n" + authored);
-  assert.match(sent[0].content, /^Self-prompt · not from the user · no new authority\n\n/);
+    authored);
   assert.doesNotMatch(sent[0].content, /\[pi-actors-(?:notify|self-prompt)\]/);
   for (const customType of ["pi-actors-notify", "pi-actors-self-prompt"])
     assert.equal(isSelfPromptCustomType(customType), true, customType);
@@ -142,7 +141,7 @@ test("self-prompt: pending steer hides the follow-up counter without changing ac
     { isIdle: () => false, hasPendingMessages: () => false } as never);
   assert.equal(delivered?.continue, true);
   const entry = delivered?.entries?.at(-1) as { content?: string } | undefined;
-  assert.match(entry?.content ?? "", /urgent checkpoint$/);
+  assert.equal(entry?.content, "urgent checkpoint");
   slot.accept(next, () => true);
   assert.deepEqual(displays.at(-1), { phase: "waiting", streak: 2, total: 2 });
   slot.onSettled(ctx, false);

@@ -6,7 +6,6 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionContext, TurnEndEvent, TurnEndEventResult } from "./pi.ts";
 import { formatYamlNotice } from "./tools-response.ts";
 
-const SELF_PROMPT_LABEL = "Self-prompt · not from the user · no new authority";
 const SELF_PROMPT_CUSTOM_TYPE = "pi-actors-notify";
 const LEGACY_SELF_PROMPT_CUSTOM_TYPE = "pi-actors-self-prompt";
 
@@ -46,7 +45,7 @@ function entry(prompt: string, wakeId?: string) {
     customType: SELF_PROMPT_CUSTOM_TYPE,
     ...(wakeId ? { details: { wakeId } } : {}),
     display: true,
-    content: `${SELF_PROMPT_LABEL}\n\n${prompt}`,
+    content: prompt,
   };
 }
 

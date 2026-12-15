@@ -32,7 +32,6 @@ const runScript = join(agentDir, "completion-wake.cjs");
 const manifestPath = join(agentDir, "fixture-processes.json");
 const DELAY_MS = 3000;
 const PROMPT = "autonomous loop checkpoint";
-const LABEL = "Self-prompt · not from the user · no new authority";
 const model = {
   id: "self-prompt-completion-fixture", name: "Self-prompt completion fixture",
   api: "self-prompt-completion-fixture", provider: "self-prompt-completion-fixture",
@@ -126,7 +125,7 @@ const isCompletionBatch = message => message.customType === "pi-actors-run-batch
   (message.role === "user" && /^---\nrun: "completion-wake"\nstate: "done"/u.test(textOf(message)) &&
     textOf(message).includes('_completion:\n  codec: "completion_yaml_core_v1"'));
 const isSelfPrompt = message => message.customType === "pi-actors-notify" ||
-  (message.role === "user" && textOf(message).startsWith(LABEL + "\n\n"));
+  (message.role === "user" && textOf(message) === PROMPT);
 const errors = [];
 
 const factory = async ({ sessionManager, sessionStartEvent }) => {
@@ -205,7 +204,7 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
               } else if (requests === 5) {
                 assert.equal(batches.length, 1, "Completion batch must still appear exactly once");
                 assert.equal(selfPrompts.length, 1, "Self-prompt must appear exactly once after the completion turn");
-                assert.equal(textOf(selfPrompts[0]), `${LABEL}\n\n${PROMPT}`);
+                assert.equal(textOf(selfPrompts[0]), PROMPT);
                 selfPromptRequests++;
                 selfPromptRequestAt = performance.now();
                 action = "self-prompt turn complete";
@@ -303,7 +302,7 @@ try {
   const wakes = branch.filter(entry => entry.type === "custom_message" && entry.customType === "pi-actors-notify");
   assert.equal(batches.length, 1);
   assert.equal(wakes.length, 1);
-  assert.equal(wakes[0].content, `${LABEL}\n\n${PROMPT}`);
+  assert.equal(wakes[0].content, PROMPT);
   assert.equal(wakes[0].display, true);
   assert.equal(typeof wakes[0].details?.wakeId, "string");
   assert.match(batches[0].content, /completion-wake/u);

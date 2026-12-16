@@ -518,7 +518,7 @@ test("Unified subagent tool journeys enroll, dispatch and retire stub harness pr
     assert.ok(subagent, "Auto-bootstrap registers the seeded subagent tool");
     assert.equal(runtime.getToolStatus("subagent")?.callable_now, true);
     assert.match(String(subagent.description), /Launch an enrolled subagent/);
-    assert.match(String(subagent.description), /Launch an enrolled subagent/);
+    assert.match(String(subagent.description), /DO .*DO NOT .*STOP /);
     const starter = runtime.getTools().get("subagent")!;
     assert.equal(starter.defaults.profile, "pi");
     assert.equal(starter.defaults.model, "{current_model}");

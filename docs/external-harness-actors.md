@@ -171,7 +171,7 @@ Not registered automatically; illustrates how `~/.pi/agent/recipes/subagent.json
 
 ```json
 {
-  "description": "Launch an enrolled subagent (Pi or explicitly enrolled external harness). Active profiles: pi (default Pi subagent via swarm/subagent), agy-neon-high (Antigravity gemini-4-neon-high, high effort, sandboxed research & execution, native auth, no paid fallback).",
+  "description": "Launch an enrolled subagent (Pi or explicitly enrolled external harness). Every prompt MUST specify DO (goal, scope, deliverable and checks), DO NOT (exclusions, protected resources and forbidden effects), and STOP (completion, escalation and handoff). Active profiles: pi (default Pi subagent via swarm/subagent), agy-neon-high (Antigravity gemini-4-neon-high, high effort, sandboxed research & execution, native auth, no paid fallback).",
   "async": true,
   "imports": {
     "pi_subagent": "swarm/subagent"

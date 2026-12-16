@@ -1,5 +1,5 @@
 {
-  "description": "Launch an enrolled subagent (async Run). The Pi starter uses the coordinator's current model and thinking at each call unless overridden. Register profiles on subagent to pin models, harnesses and limits.",
+  "description": "Launch an enrolled subagent (async Run). Every prompt MUST specify DO (goal, scope, deliverable and checks), DO NOT (exclusions, protected resources and forbidden effects), and STOP (completion, escalation and handoff). The Pi starter uses the coordinator's current model and thinking at each call unless overridden. Register profiles on subagent to pin models, harnesses and limits.",
   "async": true,
   "imports": {
     "pi": "swarm/harness-pi"

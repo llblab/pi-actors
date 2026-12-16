@@ -2,6 +2,11 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 3.3.1: Verbatim Notify Delivery
+
+- `Swarm`: Delegation guidance and the starter profile now ask for scope and checks, explicit exclusions, and stopping and handoff criteria (DO / DO NOT / STOP).
+- `Notify`: New steer and followUp messages deliver the original nonblank string without a synthetic prefix. Pi retains the visible source label and history type, but the model may receive user-role text without provenance. Scheduling, countdown and saved messages are unchanged.
+
 ## 3.3.0: Local ACP, Notify and Delegation
 
 - `Local ACP`: Enroll a trusted ACP v1 stdio executable as a Swarm profile. Existing roles can use it without changing their prompts. Permission requests and unsupported tool restrictions fail closed.

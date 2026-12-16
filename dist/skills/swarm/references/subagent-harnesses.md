@@ -6,7 +6,7 @@ The bundled `swarm/subagent` is the reusable capability. Its starter runs in the
 
 The registered `user/subagent` owns local policy. Use `defaults` for overridable preferences. For restrictions, expose only the free inputs, enumerate authorized profiles and pin the remaining arguments in each branch. Use the registered tool for delegation; never fall back to the starter to evade a restriction.
 
-- Keep `description` to the tool’s purpose by default. For a wider view, add one short distinction per selectable profile, e.g. `fast: triage; deep: independent review`. The enum already lists names. Do not paste imported descriptions, commands, credentials or local paths. Update this text when removing a choice; it does not enforce policy.
+- Keep the starter’s DO / DO NOT / STOP contract in `description` when enrolling, changing or removing profiles. For a wider view, add one short distinction per selectable profile, e.g. `fast: triage; deep: independent review`. The enum already lists names. Do not paste imported descriptions, commands, credentials or local paths. Update this text when removing a choice; it does not enforce policy.
 - `profile:enum(<ids>)` is the complete set of delegable profiles. A pinned profile omits model, reasoning and permission flags from public inputs. The uncustomized Pi starter instead exposes `model`, `thinking` and `tools` as overrides.
 - Each branch is selected by `when: "profile == <id>"`. One Recipe therefore dispatches to Pi itself and to any explicitly enrolled harness without kernel or Skill changes.
 - A `disabled: true` file stays persisted but exposes no tool. Deleting the file re-seeds the Pi-only starter at the next session start, so `disabled: true` is the durable off switch.
@@ -50,7 +50,7 @@ Register the whole configurator in one call using `imports` to compose bounded-d
 
 ```text
 actors_tool_register name=subagent update=true async=true
-  description="Launch an enrolled subagent. Active profiles: fast-worker, ext-sandbox."
+  description="Launch an enrolled subagent. Every prompt MUST specify DO (goal, scope, deliverable and checks), DO NOT (exclusions, protected resources and forbidden effects), and STOP (completion, escalation and handoff). Active profiles: fast-worker, ext-sandbox."
   imports={ "pi": "swarm/harness-pi", "ext": "swarm/harness-agy" }
   args="profile:enum(fast-worker,ext-sandbox)=fast-worker,prompt:string,cwd:path=.,tools:string="
   defaults={ "cwd": ".", "tools": "" }

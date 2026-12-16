@@ -25,10 +25,10 @@ const name = "fixture_resume";
 let starts = 0, settlements = 0, failure, step = 0, sendOperatorInput;
 const errors = [], observations = [], statuses = [];
 const actions = [
-  ["actors_notify", { prompt: "/literal", delivery: "steer" }],
+  ["actors_notify", { prompt: "/literal\n  π 🌍  ", delivery: "steer" }],
   ["actors_tool_register", { name, from: "actors/notify" }],
   [name, { prompt: "stale" }],
-  ["actors_notify", { prompt: "fresh", delay: 3100 }],
+  ["actors_notify", { prompt: "  fresh\n**β**  ", delay: 3100 }],
   "first answer",
   ...(supported ? ["resumed answer"] : []),
   [name, { prompt: "cancelled" }],
@@ -85,11 +85,11 @@ const factory = async ({ sessionManager, sessionStartEvent }) => {
                 assert.equal(last?.isError, true);
                 assert.match(JSON.stringify(last.content), /nonblank prompt/);
               } else if (last) assert.equal(last.isError, false, JSON.stringify({ step, errors, content: last.content }));
-              if (step === 2) assert.match(JSON.stringify(context.messages), /Self-prompt · not from the user · no new authority.*literal/);
+              if (step === 2) assert.ok(context.messages.some(m => m.role === "user" && (typeof m.content === "string" ? m.content : m.content?.length === 1 && m.content[0].text) === "/literal\n  π 🌍  "), "missing exact wake");
               if (step === 3) assert.match(JSON.stringify(last.content), /callable_now.*true/);
               if (step === 5) assert.match(JSON.stringify(last.content), /delay_ms.*3100/);
-              if (action === "resumed answer") assert.match(JSON.stringify(context.messages), /Self-prompt · not from the user · no new authority.*fresh/);
-              if (action === "after compaction") assert.match(JSON.stringify(context.messages), /Self-prompt · not from the user · no new authority.*compacted/);
+              if (action === "resumed answer") assert.ok(context.messages.some(m => m.role === "user" && (typeof m.content === "string" ? m.content : m.content?.length === 1 && m.content[0].text) === "  fresh\n**β**  "), "missing exact wake");
+              if (action === "after compaction") assert.ok(context.messages.some(m => m.role === "user" && (typeof m.content === "string" ? m.content : m.content?.length === 1 && m.content[0].text) === "compacted"), "missing exact wake");
               const tool = Array.isArray(action), input = action === "threshold" ? 198000 : 0;
               return { role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
                 content: tool ? [{ type: "toolCall", id: `step-${step}`, name: action[0], arguments: action[1] }] : [{ type: "text", text: action }],
@@ -130,8 +130,8 @@ try {
     assert.equal(observations[1].length, 1);
     assert.equal(observations[2].length, 1);
     assert.equal(observations[4].length, 1);
-    assert.deepEqual(observations[5].map(message => [message.role, message.display, message.content.split("\n").at(-1)]),
-    [["custom", true, "/literal"], ["custom", true, "fresh"]]);
+    assert.deepEqual(observations[5].map(message => [message.role, message.display, message.content]),
+    [["custom", true, "/literal\n  π 🌍  "], ["custom", true, "  fresh\n**β**  "]]);
   } else {
     await delay(3300);
     assert.deepEqual([starts, settlements, step], [1, 1, 5]);

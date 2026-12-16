@@ -4,7 +4,6 @@
  */
 import { randomUUID } from "node:crypto";
 import { formatYamlNotice } from "./tools-response.js";
-const SELF_PROMPT_LABEL = "Self-prompt · not from the user · no new authority";
 const SELF_PROMPT_CUSTOM_TYPE = "pi-actors-notify";
 const LEGACY_SELF_PROMPT_CUSTOM_TYPE = "pi-actors-self-prompt";
 export function isSelfPromptCustomType(customType) {
@@ -23,7 +22,7 @@ function entry(prompt, wakeId) {
         customType: SELF_PROMPT_CUSTOM_TYPE,
         ...(wakeId ? { details: { wakeId } } : {}),
         display: true,
-        content: `${SELF_PROMPT_LABEL}\n\n${prompt}`,
+        content: prompt,
     };
 }
 // Fixed stage-specific diagnostics: thrown values are never traversed, coerced or displayed.

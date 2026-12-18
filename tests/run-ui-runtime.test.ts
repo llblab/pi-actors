@@ -47,7 +47,7 @@ const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 
 const { createActorExtensionRuntime } = await import("../lib/extension-runtime.ts");
-const { createRunUiRuntime, registerRunCompletionRenderer } = await import("../lib/run-ui-runtime.ts");
+const { createRunUiRuntime, registerTranscriptRenderers } = await import("../lib/run-ui-runtime.ts");
 const { createRunStateWatcher } = await import("../lib/observability.ts");
 const {
   admitDirectRunSteerEnvelope,
@@ -3514,14 +3514,37 @@ test("shutdown uses captured owner identity and stale UI notification is no-thro
   assert.doesNotThrow(() => harness.runtime.close());
 });
 
+function transcriptRenderer(type: string) {
+  const renderers = new Map<string, any>();
+  registerTranscriptRenderers({ registerMessageRenderer: (key: string, value: unknown) => renderers.set(key, value) } as never);
+  assert.ok(renderers.has(type));
+  return renderers.get(type);
+}
+
+test("Notify renderer changes only the terminal label for both delivery modes", async () => {
+  const { initTheme } = await import("@earendil-works/pi-coding-agent");
+  initTheme("dark", false);
+  const render = transcriptRenderer("pi-actors-notify");
+  const color = (_name: string, text: string) => text;
+  const theme = { fg: color, bg: color, bold: (text: string) => text };
+  for (const delivery of ["steer", "followUp"]) {
+    const message = Object.freeze({ customType: "pi-actors-notify", content: "**Check CI**", details: Object.freeze({ delivery }) });
+    for (const expanded of [true, false]) for (const outputPad of [0, 2]) {
+      const lines = render(message, { expanded, outputPad }, theme).render(40).map(stripTerminalSequences);
+      assert.deepEqual(lines.map((line: string) => line.trim()).filter(Boolean), ["[actors-notify]", "Check CI"]);
+      assert.equal(lines[1].indexOf("[actors-notify]"), outputPad);
+    }
+  }
+  assert.equal(render({ content: [] }, {}, theme), undefined);
+});
+
 test("Card renderer isolates bodies and literal service with bounded idempotent spacing", async () => {
   const { initTheme } = await import("@earendil-works/pi-coding-agent");
   const {
   encodeCompletionYamlCarrier,
 } = await import("../lib/run-delivery.ts");
   initTheme("dark", false);
-  let renderer: any;
-  registerRunCompletionRenderer({ registerMessageRenderer: (_type: string, value: unknown) => { renderer = value; } } as never);
+  const renderer = transcriptRenderer("pi-actors-run-batch");
   const first = '\uFEFF## Heading\r\n\r\n```text\nfiles: BODY_REF\nfiles_status: BODY_PATH\n<!-- next: body -->\n{"index":99}\n---\nOPEN😀';
   const encoded = encodeCompletionYamlCarrier({ batchId: "TECHNICAL_BATCH", records: [
     { metadata: { index: 7, run: "first", state: "done" }, parts: [{ body: first }, { marker: "\n" }, { marker: "[2 characters omitted]" }] },
@@ -3570,8 +3593,7 @@ test("Card renderer keeps service-only and explicit body partitions without empt
   encodeCompletionYamlCarrier,
 } = await import("../lib/run-delivery.ts");
   initTheme("dark", false);
-  let renderer: any;
-  registerRunCompletionRenderer({ registerMessageRenderer: (_type: string, value: unknown) => { renderer = value; } } as never);
+  const renderer = transcriptRenderer("pi-actors-run-batch");
   const theme = { fg: (_color: string, text: string) => text };
   for (const parts of [undefined, [], [{ body: "" }], [{ body: " \n" }], [{ body: "**COMPLETE_BODY**" }], [{ marker: "WARNING_ONLY" }]]) {
     // A single shown result needs no display index.
@@ -3603,8 +3625,7 @@ function completedBoundary(entries: any[] = []): any {
 test("Fresh completion renderer separates metadata, Markdown and cut markers without source IO", async () => {
   const { initTheme } = await import("@earendil-works/pi-coding-agent");
   initTheme("dark", false);
-  let renderer: any;
-  registerRunCompletionRenderer({ registerMessageRenderer: (_type: string, value: unknown) => { renderer = value; } } as never);
+  const renderer = transcriptRenderer("pi-actors-run-batch");
   const body = "## Visible heading\n\n**FIRST_BOLD**\n\n```text\nreferences: KEEP_BODY_REFERENCE\nrun_files: KEEP_BODY_LOCATION\n---\nindex: 99\n[7 characters omitted]\n界😀\r\nOPEN_CODE";
   const make = (run: string, text: string, tail: string) => {
     const generation = `generation-${run}`, source = text + tail, shown = [...text].length;

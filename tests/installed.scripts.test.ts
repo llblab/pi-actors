@@ -1588,7 +1588,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
     await cp(join(process.cwd(), "tests/fixtures/sdk-runner-settlement.mjs"), join(root, "fixtures/sdk-runner-settlement.mjs"));
     const windows = process.platform === "win32";
     for (const [owner, pattern, total, skips = 0] of [
-      ["run-ui-runtime", ".*", 106, windows ? 4 : 0],
+      ["run-ui-runtime", ".*", 107, windows ? 4 : 0],
       ["observability", ".*", 37],
       ["runs-start", "^Run restart preparation leaves pre-Trace event bytes untouched", 1],
       ["runs-status", "^Accepted natural results derive done/failed status without writes$", 1],
@@ -2728,7 +2728,7 @@ test("packed extension presents explicit steer before its exact completion epoch
            getThinkingLevel: () => "off",
            on: (name, handler) => handlers.set(name, handler),
            registerCommand: () => {},
-           registerMessageRenderer: (type, renderer) => { if (type !== "pi-actors-run-batch") throw Error("unexpected renderer"); pi.batchRenderer = renderer; },
+           registerMessageRenderer: (type, renderer) => { if (type === "pi-actors-notify") pi.notifyRenderer = renderer; else if (type === "pi-actors-run-batch") pi.batchRenderer = renderer; else throw Error("unexpected renderer"); },
            registerTool: () => {},
            sendMessage: (message, options) => sent.push({ message, options }),
            setActiveTools: () => {},
@@ -2761,6 +2761,8 @@ test("packed extension presents explicit steer before its exact completion epoch
          const completion = second?.entries?.[0];
          if (second?.continue !== true || sent.length !== 1 || completion?.customType !== "pi-actors-run-batch") throw new Error("packed completion was not second");
          if (completion.details.pi_actors_presentation.format !== "completion_yaml_core_v1") throw Error("fresh packed packet did not use canonical YAML core AX");
+         const notify = pi.notifyRenderer({ content: "Check CI" }, { expanded: false, outputPad: 1 }, { ...context.ui.theme, bg: (_name, text) => text }).render(60);
+         if (!notify.some(line => line.includes("[actors-notify]")) || !notify.some(line => line.includes("Check CI"))) throw Error("packed Notify label or body missing");
          const compact = pi.batchRenderer(completion, { expanded: false, outputPad: 0 }, context.ui.theme).render(90);
          const runLine = compact.findIndex(line => line.startsWith("run: "));
          const indexLine = compact.findIndex(line => /^index:/u.test(line.trim()));

@@ -5,7 +5,7 @@
  */
 
 import { isDeepStrictEqual } from "node:util";
-import { Container, Markdown, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 
 import * as AsyncRuns from "./async-runs.ts";
 import * as Limits from "./limits.ts";
@@ -16,7 +16,7 @@ import * as RunDeliveryLineage from "./run-delivery-lineage.ts";
 import { observeNamedRunIdentity } from "./runs-identity.ts";
 import * as RunIndex from "./runs-index.ts";
 import { formatYamlNotice } from "./tools-response.ts";
-import type { SelfPromptActivity } from "./self-prompt.ts";
+import { SELF_PROMPT_CUSTOM_TYPE, type SelfPromptActivity } from "./self-prompt.ts";
 
 export interface RunUiRuntime {
   close(): void;
@@ -105,7 +105,19 @@ function formatSteerDiagnosticMessage(eventId: string, stage: "admission" | "del
 }
 
 /** Transcript-only view of the exact delivered content; never re-read a Run or infer body labels. */
-export function registerRunCompletionRenderer(pi: Pi.ExtensionAPI): void {
+export function registerTranscriptRenderers(pi: Pi.ExtensionAPI): void {
+  pi.registerMessageRenderer(SELF_PROMPT_CUSTOM_TYPE, (message, { outputPad }, theme) => {
+    if (typeof message.content !== "string") return undefined;
+    const box = new Box(outputPad, 1, line => theme.bg("customMessageBg", line));
+    box.addChild(new Text(theme.fg("customMessageLabel", theme.bold("[actors-notify]")), 0, 0));
+    box.addChild(new Spacer(1));
+    box.addChild(new Markdown(message.content, 0, 0, Pi.getMarkdownTheme(), {
+      color: line => theme.fg("customMessageText", line),
+    }));
+    return box;
+  });
+
+
   pi.registerMessageRenderer(Pi.RUN_COMPLETION_BATCH_CUSTOM_TYPE, (message, { expanded, outputPad }, theme) => {
     if (typeof message.content !== "string") return undefined;
     let presentation: unknown;

@@ -121,7 +121,7 @@ export function createActorExtensionRuntime(
     recipeReload?.close();
     if (ownerId) recipeResolutionContextsBySession.delete(ownerId);
   };
-  RunUiRuntime.registerRunCompletionRenderer(pi);
+  RunUiRuntime.registerTranscriptRenderers(pi);
   runUiRuntime = RunUiRuntime.createRunUiRuntime({
     getActiveContext: () => activeRunContext,
     onCallbackError: closeActiveSessionRuntimes,

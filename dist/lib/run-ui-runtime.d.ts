@@ -6,7 +6,7 @@
 import * as AsyncRuns from "./async-runs.ts";
 import * as Observability from "./observability.ts";
 import * as Pi from "./pi.ts";
-import type { SelfPromptActivity } from "./self-prompt.ts";
+import { type SelfPromptActivity } from "./self-prompt.ts";
 export interface RunUiRuntime {
     close(): void;
     setSelfPromptActivity(activity?: SelfPromptActivity): void;
@@ -56,6 +56,6 @@ export interface RunUiRuntimeDeps {
     pi: Pi.ExtensionAPI;
 }
 /** Transcript-only view of the exact delivered content; never re-read a Run or infer body labels. */
-export declare function registerRunCompletionRenderer(pi: Pi.ExtensionAPI): void;
+export declare function registerTranscriptRenderers(pi: Pi.ExtensionAPI): void;
 export declare function createRunUiRuntime(deps: RunUiRuntimeDeps): RunUiRuntime;
 export {};

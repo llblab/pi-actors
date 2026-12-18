@@ -151,15 +151,17 @@ test("self-prompt: pending steer hides the follow-up counter without changing ac
   assert.deepEqual(displays.at(-1), { phase: "running", streak: 2, total: 2 });
 });
 
-test("notify guidance aligns deferred-loop followUp defaults and urgent steer wording", async () => {
+test("notify guidance covers loops and delayed checks while keeping steer in the Skill", async () => {
   const recipe = JSON.parse(readFileSync(resolve("skills/actors/recipes/notify.json"), "utf8"));
   const skill = readFileSync(resolve("skills/actors/SKILL.md"), "utf8");
   const guidance = skill.split("### Request one visible self-prompt")[1]?.split("\n### ")[0] ?? "";
   for (const text of [recipe.description, guidance]) {
-    assert.match(text, /Deferred loops use `?followUp`?/i);
-    assert.match(text, /urgent checkpoints during active work/i);
-    assert.match(text, /rejects an explicit `?delay`?/i);
+    for (const fact of [/followUp/, /loop/i, /completion event/i, /300000/, /sleep/, /short note for the next step/i, /another check only if/i])
+      assert.match(text, fact);
   }
+  assert.doesNotMatch(recipe.description, /steer/i);
+  assert.match(guidance, /urgent checkpoints during active work/i);
+  assert.match(guidance, /rejects an explicit `delay`/i);
   // The inherited bundled description must stay neutral about defaults a
   // specialization can change; each effective default lives in dynamic tool wording.
   assert.doesNotMatch(recipe.description, /default when `?delivery`? is omitted/i);

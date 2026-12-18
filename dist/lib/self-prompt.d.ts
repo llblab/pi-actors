@@ -1,4 +1,5 @@
 import type { ExtensionContext, TurnEndEvent, TurnEndEventResult } from "./pi.ts";
+export declare const SELF_PROMPT_CUSTOM_TYPE = "pi-actors-notify";
 export declare function isSelfPromptCustomType(customType: unknown): boolean;
 export declare const MIN_IDLE_MS = 3000;
 export declare const MAX_IDLE_MS = 3600000;

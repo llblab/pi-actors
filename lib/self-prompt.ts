@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionContext, TurnEndEvent, TurnEndEventResult } from "./pi.ts";
 import { formatYamlNotice } from "./tools-response.ts";
 
-const SELF_PROMPT_CUSTOM_TYPE = "pi-actors-notify";
+export const SELF_PROMPT_CUSTOM_TYPE = "pi-actors-notify";
 const LEGACY_SELF_PROMPT_CUSTOM_TYPE = "pi-actors-self-prompt";
 
 export function isSelfPromptCustomType(customType: unknown): boolean {

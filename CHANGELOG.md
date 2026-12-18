@@ -2,6 +2,10 @@
 
 > Each release keeps at most 8 outcome records of at most 512 characters.
 
+## 3.3.2: Actors Notify
+
+- `Notify`: Terminal messages show `[actors-notify]` without changing the saved message type or prompt. The tool and Skill explain when to continue a loop or schedule a one-time check instead of blocking the session.
+
 ## 3.3.1: Verbatim Notify Delivery
 
 - `Swarm`: Delegation guidance and the starter profile now ask for scope and checks, explicit exclusions, and stopping and handoff criteria (DO / DO NOT / STOP).

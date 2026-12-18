@@ -6,6 +6,7 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 ## Next bounded work
 
+- [ ] **Windows fixture identity:** [Release attempt 1](https://github.com/llblab/pi-actors/actions/runs/49684481106/job/153042116216): `bindFixtureBirth` matched two captures by PID in the unified subagent journey. Distinguish OS PID reuse from duplicate capture. Bind each receipt to its own launch interval, retaining the original child and close observer. Deterministically replay sequential launches sharing a PID; reject missing, ambiguous or stale matches. Audit other shared capture lists. Preserve fresh ESRCH checks and retain uncertain roots. Verify source and packed journeys repeatedly on native Windows; a green rerun alone does not close this task.
 - **Drying — engineering contracts and test infrastructure.** Measure duplication and maintenance cost first. Consolidate only where the same owner can preserve the original failure scenarios, isolation, teardown and source/installed coverage. Compare before and after; retain distinct guarantees.
 - **Notify — separate host-dependent work.** [Contentless continuation and correlated delivery](docs/agent-experience.md#notify-host-requirements) remain open. Never coerce null into text.
 - **Transport integration:** N1.2a requires a supported coordination boundary before claiming priority over private queues.
@@ -16,7 +17,7 @@ Task IDs name bounded work, not execution order. The operator authorizes autonom
 
 Preserve the following verification gates for the next authorized release. Verified intermediate development commits on `dev` are permitted. Push, release commit, tag, publication and live reload require explicit permission.
 
-- [ ] **K.8 — Release verification for 3.3.1.**
+- [ ] **K.8 — Release verification for 3.3.2.**
   - Review the Pi 1.0.0 peer fixture separately: full and --omit=dev audits flag seven findings under pi-coding-agent. Preserve minimum-host coverage when evaluating patched hosts; the release audit excludes peers.
   - [ ] Obtain clean CI on Linux, macOS and Windows for the exact candidate, including actual SDK reload, platform draft filename semantics, current-session inventory and exact-Run file locations. Any push requires explicit approval.
   - [ ] Verify the loaded host after an authorized reload (F1.7, U1), including two-session isolation, matching Pi's dim footer color for `▶` / `▷`, animation and clearing.

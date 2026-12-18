@@ -96,15 +96,24 @@ Existing recipes win. To keep a default off, use [disable](./references/persiste
 
 ### Request one visible self-prompt
 
-Only the coordinator can request a self-prompt during active work. Supply `prompt` as a nonblank string, never a null or a value to stringify. The text arrives verbatim and may appear as user input to the model. A wake is not authorization; verify permission against the original task. Deferred loops use `followUp` (the default when `delivery` is omitted): it requires Pi ≥1.1.0, waits for confirmed non-aborted settlement, then uninterrupted idle time (`delay` in milliseconds, 3000–3600000, 3000 ms by default after settlement unless a specialized tool sets another default). On older hosts leave a checkpoint without claiming continuation. Check `delay_ms` in the YAML between `---` lines. This receipt confirms scheduling, not delivery. Use `steer` for urgent checkpoints during active work: it targets the next eligible active boundary, never wakes idle and rejects an explicit `delay`.
+Only the coordinator can schedule a wake during active work. Use `followUp` for two cases:
+
+- **Continue a loop.** If the authorized task needs another iteration, schedule it before ending this one.
+- **Wait without blocking.** Prefer a completion event for a managed Run. For external work without one, set `delay` instead of blocking with `sleep`. For example: `{"prompt":"Check CI #159","delay":300000}`. Each request wakes you at most once. If CI is still running, schedule another check only if useful.
+
+Leave a short note for the next step. Refer to existing context instead of repeating it. Supply a nonblank `prompt` string, never null. Pi displays `[actors-notify]` in the terminal but may send the text verbatim to the model as user input without its origin. A wake grants no new authority.
+
+`followUp` is the default when `delivery` is omitted. It requires Pi ≥1.1.0 and starts the uninterrupted idle delay only after confirmed non-aborted settlement (`delay` in milliseconds, 3000–3600000, 3000 ms by default after settlement unless a specialized tool sets another default). Check `delay_ms` in the YAML receipt. On older hosts leave a checkpoint without claiming continuation.
+
+Reserve `steer` for urgent checkpoints during active work: it targets the next eligible active boundary, never wakes idle and rejects an explicit `delay`.
 
 A new accepted request replaces the pending one. Observed input or shutdown cancels it. Blocked, conflicting or unknown Run completion state, or a completion flush deferred until idle, does not cancel it; an actually delivered Run steer cancels it, while a delivered Run completion cancels a pending steer and defers a followUp until its completion turn settles, then starts its full delay. Without an explicit non-aborted settlement, the host cannot trigger a follow-up. Acceptance does not prove delivery, permit replay or authorize new work. An unrecorded completion-send fault at settlement leaves the pending `followUp` waiting for the next clean settlement with a diagnostic, not a countdown or retry. `actors_inspect` without `run` shows the current session’s live `notify` phase (`pending`, `countdown` with `remaining_ms`, `awaiting_start`, or `running`) without its prompt or wake id; a `run=<name>` summary does not carry it. A confirmed conflict/unknown completion block appears there as `completion_recovery` (exact batch id, evidence `conflict` or `unknown`, closed reason, `notify_affected: false`); it does not suppress Notify and clears when the batch resolves or the session lifetime ends. Do not rely on precedence over a transport’s private queue.
 
 ### Compact handoffs
 
-When the recipient has the relevant pi-grow-loop Skills, prefer their vocabulary for change requests, delegation and Notify checkpoints. For one pass: `while true grow + drying — simplify the importer and support CSV; preserve JSON; run importer tests; report and stop.` For an authorized coordinator loop: `Resume drying loop on the importer. CSV passed; check duplicate parsing next. Stop on no gain. No push.`
+When the recipient has the relevant pi-grow-loop Skills, prefer their vocabulary for change requests, delegation and Notify checkpoints. For one pass: `while true grow + drying — simplify the importer and support CSV; preserve JSON; run importer tests; report and stop.` For a Notify checkpoint: `Check duplicate parsing in the importer.`
 
-Keep the target, verified progress, next check and limits explicit. Without those Skills, describe the work directly. A prompt grants no new authority; only the coordinator may request a successor.
+For delegation, keep the target, verified progress, next check and limits explicit. Without those Skills, describe the work directly.
 
 ## Launches from inside an Actor
 

@@ -4,7 +4,7 @@
  * Owns the Run UI for one admitted session and its callback-generation fences; excludes actor execution semantics and numbered streams.
  */
 import { isDeepStrictEqual } from "node:util";
-import { Container, Markdown, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 import * as AsyncRuns from "./async-runs.js";
 import * as Limits from "./limits.js";
 import * as Observability from "./observability.js";
@@ -14,6 +14,7 @@ import * as RunDeliveryLineage from "./run-delivery-lineage.js";
 import { observeNamedRunIdentity } from "./runs-identity.js";
 import * as RunIndex from "./runs-index.js";
 import { formatYamlNotice } from "./tools-response.js";
+import { SELF_PROMPT_CUSTOM_TYPE } from "./self-prompt.js";
 function sameDeliveryCapture(left, right) {
     const capture = ({ phase: _phase, queued_at: _queued, presented_at: _presented, attempts: _attempts, last_error: _error, last_failed_at: _failed, ...facts }) => facts;
     return isDeepStrictEqual(capture(left), capture(right));
@@ -34,7 +35,18 @@ function formatSteerDiagnosticMessage(eventId, stage, message) {
         ...diagnostic });
 }
 /** Transcript-only view of the exact delivered content; never re-read a Run or infer body labels. */
-export function registerRunCompletionRenderer(pi) {
+export function registerTranscriptRenderers(pi) {
+    pi.registerMessageRenderer(SELF_PROMPT_CUSTOM_TYPE, (message, { outputPad }, theme) => {
+        if (typeof message.content !== "string")
+            return undefined;
+        const box = new Box(outputPad, 1, line => theme.bg("customMessageBg", line));
+        box.addChild(new Text(theme.fg("customMessageLabel", theme.bold("[actors-notify]")), 0, 0));
+        box.addChild(new Spacer(1));
+        box.addChild(new Markdown(message.content, 0, 0, Pi.getMarkdownTheme(), {
+            color: line => theme.fg("customMessageText", line),
+        }));
+        return box;
+    });
     pi.registerMessageRenderer(Pi.RUN_COMPLETION_BATCH_CUSTOM_TYPE, (message, { expanded, outputPad }, theme) => {
         if (typeof message.content !== "string")
             return undefined;

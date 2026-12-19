@@ -970,7 +970,7 @@ export async function executeRegisteredTool(cfg, params, exec, cwd, signal, kern
     const result = executed.result;
     const softQuorum = createSoftQuorum(executed.branches);
     if (result.code !== 0) {
-        const formatted = formatFailureOutput(cfg.name, result.code, result.killed, result.stdout, result.stderr);
+        const formatted = formatFailureOutput(cfg.name, result.code, result.killed, result.stdout, result.stderr, kernel);
         throw Object.assign(new Error(formatted.text), {
             details: {
                 branches: executed.branches,
@@ -997,7 +997,7 @@ export async function executeRegisteredTool(cfg, params, exec, cwd, signal, kern
         await kernel?.onPrimaryCommandSelected?.(result);
     }
     await kernel?.onFinalResponseSelected?.(result.stdout, result.stdoutTruncated === true || executed.branches.some(branch => branch.status !== "done" && (branch.stderrTruncated === true || branch.stderrBytes > Buffer.byteLength(branch.stderr ?? ""))));
-    const formatted = formatOutput(cfg.name, "stdout", result.stdout);
+    const formatted = formatOutput(cfg.name, "stdout", result.stdout, kernel, kernel?.createToolOutputDirectory && result.stdoutTruncated ? result.stdoutFile : undefined);
     const templateWarnings = CommandTemplates.getCommandTemplateWarnings(createTemplateConfig(cfg));
     return {
         content: [textContent(formatted.text)],

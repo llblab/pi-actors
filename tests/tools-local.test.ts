@@ -1,17 +1,63 @@
 /** Mirrors lib/tools-local.ts; controlled ports prove error presentation, not native actuation. */
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, sep } from "node:path";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parseDocument } from "yaml";
 import type { RegisteredTool } from "../lib/config.ts";
 import { createRuntimeToolDefinition } from "../lib/tools-local.ts";
 
+import { createToolOutputDirectory } from "../lib/temp.ts";
+import { directRunSessionPaths } from "../lib/paths.ts";
+import { execCommandTemplate } from "../lib/command-templates.ts";
+
 const config: RegisteredTool = {
   args: ["mode"], argTypes: { mode: { kind: "enum", values: ["check", "fix"] } },
   defaults: { mode: "check" }, description: "Controlled error boundary", name: "boundary", template: "check {mode}",
 };
+
+test("Synchronous tool spills belong only to the admitted session, including raw overflow and failures", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pa-tool-spill-")));
+  const ownerId = "spill-session";
+  const session = directRunSessionPaths(root, ownerId)!.directory;
+  await mkdir(session);
+  const outputs = join(session, ".outputs");
+  let current = true;
+  const ctx = { cwd: root, createToolOutputDirectory: () => createToolOutputDirectory({ root, ownerId, sessionIsCurrent: () => current }) };
+  const stdout = "start-" + "x".repeat(60000);
+  const invoke = (code: number, recipe = false) => createRuntimeToolDefinition({
+    ...config, ...(recipe ? { recipe: { template: "check {mode}" } } : {}),
+  }, async () => ({ stdout, stderr: "diagnostic", code, killed: false })).execute("spill", {}, undefined, undefined, ctx);
+  try {
+    const first = await invoke(0);
+    assert.ok(first.details.fullOutputPath.startsWith(outputs + sep));
+    assert.equal(await readFile(first.details.fullOutputPath, "utf8"), stdout);
+    await assert.rejects(invoke(2, true), (error: any) => {
+      assert.ok(error.details.fullOutputPath.startsWith(outputs + sep));
+      assert.equal(readFileSync(error.details.fullOutputPath, "utf8"), "stderr:\ndiagnostic\n\nstdout:\n" + stdout);
+      return true;
+    });
+    const raw = createRuntimeToolDefinition({ ...config, template: "{node} -e \"process.stdout.write('y'.repeat(1100000))\"", args: ["node"], defaults: {}, argTypes: {} }, execCommandTemplate);
+    const result = await raw.execute("raw", { node: process.execPath }, undefined, undefined, ctx);
+    assert.equal(result.details.fullOutputPath, result.details.stdoutFile);
+    assert.ok(result.details.stdoutFile.startsWith(outputs + sep));
+    assert.equal((await readFile(result.details.stdoutFile)).length, 1100000);
+    assert.equal((await readdir(outputs)).length, 3);
+    current = false;
+    assert.equal((await invoke(0)).details.fullOutputPath, undefined);
+    assert.equal((await readdir(outputs)).length, 3);
+    current = true;
+    await rm(outputs, { recursive: true });
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    await symlink(outside, outputs, "junction");
+    assert.equal((await invoke(0)).details.fullOutputPath, undefined);
+    assert.deepEqual(await readdir(outside), []);
+    assert.deepEqual((await readdir(root)).sort(), [basename(session), "outside"].sort());
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test("A registered tool checks its own source without a usage journal", async () => {
   const root = await mkdtemp(join(tmpdir(), "pa-tool-source-"));

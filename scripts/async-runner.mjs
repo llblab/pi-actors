@@ -89,6 +89,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
   const commandResults = new WeakMap();
   let primaryCommand;
   let finalResponse;
+  let fullDiagnostic;
   // Pi's JSON, RPC and interactive streams are not an answer to show.
   let unsupportedResponseFormat = false;
   const resultPath = join(stateDir, "result.json");
@@ -559,7 +560,8 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       observedExec,
       meta.cwd,
       undefined,
-      { onPrimaryCommandSelected: selected => { primaryCommand = commandResults.get(selected); },
+      { onRunDiagnostic: text => { fullDiagnostic = text; },
+        onPrimaryCommandSelected: selected => { primaryCommand = commandResults.get(selected); },
         onFinalResponseSelected: (text, upstreamTruncated) => { finalResponse = { text, upstreamTruncated }; } },
     );
     const text = result.content?.[0]?.text || "";
@@ -633,7 +635,7 @@ export async function runAsyncRunner(stateDir = process.argv[2]) {
       prepare: () => {
         if (failed && !failed.result_extract) publishCommandStreams(failed.id);
         // The runner adds its reason only when the failing command's own output does not carry it.
-        if (!selfExplained) appendFileSync(stderrPath, `${message}\n`);
+        if (!selfExplained) appendFileSync(stderrPath, `${fullDiagnostic ?? message}\n`);
         dropEmptyStreams();
         writeExecutionManifest("failed", {
           completed: 0,

@@ -13,6 +13,7 @@ import * as CommandTemplates from "./command-templates.ts";
 import { resolveNumericControlField } from "./command-templates.ts";
 import type { RegisteredTool } from "./config.ts";
 import {
+  type OutputDestination,
   formatFailureOutput,
   formatOutput,
   formatToolText,
@@ -35,6 +36,7 @@ export interface ToolExecOptions {
   stdin?: string;
   timeout?: number;
   retry?: number;
+  createToolOutputDirectory?: () => string;
   captureDir?: string;
   captureLimitBytes?: number;
   env?: Record<string, string | null>;
@@ -1479,7 +1481,7 @@ export async function executeRegisteredTool(
   exec: RegisteredToolExec,
   cwd: string,
   signal?: AbortSignal,
-  kernel?: { readonly onPrimaryCommandSelected?: (result: Readonly<ToolExecResult>) => void | Promise<void>;
+  kernel?: OutputDestination & { readonly onPrimaryCommandSelected?: (result: Readonly<ToolExecResult>) => void | Promise<void>;
     readonly onFinalResponseSelected?: (text: string, upstreamTruncated: boolean) => void | Promise<void> },
 ): Promise<RegisteredToolExecutionResult> {
   const executed = await executeTemplateSteps(
@@ -1499,6 +1501,7 @@ export async function executeRegisteredTool(
       result.killed,
       result.stdout,
       result.stderr,
+      kernel,
     );
     throw Object.assign(new Error(formatted.text), {
       details: {
@@ -1532,7 +1535,8 @@ export async function executeRegisteredTool(
   }
   await kernel?.onFinalResponseSelected?.(result.stdout, result.stdoutTruncated === true || executed.branches.some(branch =>
     branch.status !== "done" && (branch.stderrTruncated === true || branch.stderrBytes > Buffer.byteLength(branch.stderr ?? ""))));
-  const formatted = formatOutput(cfg.name, "stdout", result.stdout);
+  const formatted = formatOutput(cfg.name, "stdout", result.stdout, kernel,
+    kernel?.createToolOutputDirectory && result.stdoutTruncated ? result.stdoutFile : undefined);
   const templateWarnings = CommandTemplates.getCommandTemplateWarnings(
     createTemplateConfig(cfg),
   );

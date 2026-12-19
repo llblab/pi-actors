@@ -5,7 +5,7 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, openSync, constants, lstatSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, extname, isAbsolute, join, resolve as resolvePath } from "node:path";
 
@@ -102,6 +102,8 @@ export interface CommandTemplateExecOptions {
   stdin?: string;
   killGrace?: number;
   retry?: number;
+  /** Lazy spill only, not a request to persist small streams. */
+  createToolOutputDirectory?: () => string;
   captureDir?: string;
   /** Flat naming inside `captureDir`: `<name>.stdout.txt`, with `.retry-<n>` before the stream for later attempts. */
   captureName?: string;
@@ -1517,6 +1519,7 @@ function createBoundedCommandCapture(
   if (file) writeFileSync(file, Buffer.alloc(0));
   let truncated = false;
   let incomplete = false;
+  let spillFd: number | undefined;
   return {
     append(value) {
       const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
@@ -1528,16 +1531,21 @@ function createBoundedCommandCapture(
       if (incomplete) return;
       try {
         if (!file) {
-          file = join(getCaptureDir(), fileName);
-          writeFileSync(file, previous);
+          const path = join(getCaptureDir(), fileName);
+          spillFd = openSync(path, "wx", 0o600);
+          file = path;
+          writeFileSync(spillFd, previous);
         }
-        appendFileSync(file, chunk);
+        appendFileSync(spillFd ?? file, chunk);
       } catch (error) {
         incomplete = true;
         onFailure(error);
       }
     },
     result() {
+      if (spillFd !== undefined) {
+        try { closeSync(spillFd); } catch (error) { incomplete = true; onFailure(error); }
+      }
       let retainedFile = file;
       let fileBytes: number | undefined;
       if (incomplete && file) {
@@ -1580,6 +1588,8 @@ function execCommandTemplateOnce(
       );
       let captureDir: string | undefined;
       const getCaptureDir = (): string => {
+        // Each late spill must still belong to the original live session.
+        if (!options.captureDir && options.createToolOutputDirectory) return options.createToolOutputDirectory();
         if (captureDir) return captureDir;
         captureDir = options.captureDir
           ? resolvePath(options.captureDir)

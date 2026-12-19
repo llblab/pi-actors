@@ -22,6 +22,7 @@ import { assertIdleDelay, MAX_IDLE_MS, MIN_IDLE_MS, type SelfPrompt, type SelfPr
 type JsonSchema = Schema.JsonSchema;
 
 export type RuntimeToolContext = ToolRunLaunchContext & {
+  createToolOutputDirectory?: () => string;
   requestSelfPrompt?: (request: SelfPrompt) => SelfPromptReceipt;
 };
 
@@ -316,8 +317,9 @@ export function createRuntimeToolDefinition(
           };
         }
         const current = ModelContext.withCurrentModelValues({}, ctx);
+        const output = { createToolOutputDirectory: ctx.createToolOutputDirectory };
         const inheriting: typeof execute = (command, args, options) =>
-          execute(command, RecipesContext.inheritPiModelArgs(command, args, current), options);
+          execute(command, RecipesContext.inheritPiModelArgs(command, args, current), { ...options, ...output });
         if (isRecipe && recipeTemplate) {
           return await Execution.executeRegisteredTool(
             { ...cfg, template: recipeTemplate },
@@ -329,6 +331,7 @@ export function createRuntimeToolDefinition(
             inheriting,
             ctx.cwd,
             signal,
+            output,
           );
         }
         return await Execution.executeRegisteredTool(
@@ -343,6 +346,7 @@ export function createRuntimeToolDefinition(
           inheriting,
           ctx.cwd,
           signal,
+          output,
         );
       } catch (error) {
         // Dispatch entry is not effect/closure proof; matching error text cannot justify argument repair or retry.

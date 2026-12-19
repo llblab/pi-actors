@@ -1599,7 +1599,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["runs-index", "^Flat (named slot|discovery|runtime inventory (refuses unsupported filters|reads one checked outcome))|^Direct Run (file navigation|navigation refuses)|^Frozen file navigation", 7, windows ? 1 : 0],
       ["state-readers", "^Bounded JSON observation requires a single link", 1],
       ["runs-ownership", "^Direct (session directory|directory observation)", 3],
-      ["runs-retention", ".*", 14],
+      ["runs-retention", ".*", 15],
       ["runs-results", "^Final runner stdout", 1],
       ["runs-artifacts", ".*", 6, windows ? 1 : 0],
       ["runs-outcomes", ".*", 2],
@@ -1607,7 +1607,7 @@ test("installed dist enforces the same bounded Trace, Control, and inspect contr
       ["file-state", "Locked file mutation preserves|Atomic replacement preserves|^Pinned file mutation lock|^Atomic writes can stage a long target name", 4],
       ["tools-message", ".*", 16, process.platform === "linux" ? 0 : 2],
       ["tools-spawn", ".*", 2],
-      ["tools-local", ".*", 6],
+      ["tools-local", ".*", 7],
       ["recipe-control", ".*", 6],
       ["registry", ".*", 59],
       ["registration-truth", "^Retained tool closures|^Read-only tail", 2],
@@ -2563,9 +2563,15 @@ test("installed async-runner avoids importing TypeScript from node_modules", asy
     const ownerId = "installed-runner-owner", support = admitDirectRunSession(root, ownerId, () => true);
     assert.ok(support);
     dispatched = true;
+    const legacy = join(getExtensionTmpDir(), "outputs");
+    const globalFiles = () => readdir(legacy).catch(error => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const before = await globalFiles();
     const meta = startDirectSessionRun({
       run_id: "installed-runner",
-      template: `${process.execPath} -e "console.log('installed async ok')"`,
+      template: `${JSON.stringify(process.execPath)} -e "console.log('installed async ok' + 'x'.repeat(70000))"`,
     }, process.cwd(), { root, ownerId, sessionIsCurrent: support.frame });
     const stateDir: string = meta.state_dir;
     assert.equal(capture.births.length, 1);
@@ -2581,7 +2587,8 @@ test("installed async-runner avoids importing TypeScript from node_modules", asy
       await readTextIfExists(join(stateDir, "stderr.txt")),
       /ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING/,
     );
-    assert.match(await readFile(join(stateDir, "stdout.txt"), "utf8"), /installed async ok/);
+    assert.equal(await readFile(join(stateDir, "stdout.txt"), "utf8"), "installed async ok" + "x".repeat(70000) + "\n");
+    assert.deepEqual(await globalFiles(), before);
     assert.equal(await readTextIfExists(join(stateDir, ".type-strip-lib", "async-runner.ts")), "");
     assert.equal(await readTextIfExists(join(stateDir, ".type-strip-lib", "execution.ts")), "");
     accepted = true;

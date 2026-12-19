@@ -8,7 +8,6 @@ export interface FormattedOutput {
     truncated: boolean;
     fullOutputPath?: string;
 }
-export declare function writeFullOutput(toolName: string, stream: string, content: string): string | undefined;
 export declare function formatSize(bytes: number): string;
 export declare function byteLength(value: string): number;
 export declare function trimToTailBytes(value: string, maxBytes: number): string;
@@ -21,5 +20,9 @@ export declare function truncateTailContent(content: string): {
     truncated: boolean;
 };
 export declare function formatToolText(text: string): string;
-export declare function formatOutput(toolName: string, stream: string, content: string): FormattedOutput;
-export declare function formatFailureOutput(toolName: string, code: number, killed: boolean, stdout: string, stderr: string): FormattedOutput;
+export interface OutputDestination {
+    createToolOutputDirectory?: () => string;
+    onRunDiagnostic?: (body: string) => void;
+}
+export declare function formatOutput(toolName: string, stream: string, content: string, destination?: OutputDestination, capturedPath?: string): FormattedOutput;
+export declare function formatFailureOutput(toolName: string, code: number, killed: boolean, stdout: string, stderr: string, destination?: OutputDestination): FormattedOutput;

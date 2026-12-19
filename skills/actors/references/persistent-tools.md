@@ -6,6 +6,8 @@ Use a persistent tool when the agent should call a trusted capability by name ac
 
 Both sync and async Recipes can be tools. Sync invocation awaits the result; a finite async invocation returns a launch receipt and the eventual result arrives separately. A singleton sends no completion: verify readiness through the service. Neither synchrony nor a model-backed implementation establishes usefulness. A subagent-backed tool launches a capability, not a saved live subagent. Synchronous tools execute inline; non-singleton async calls launch Run executions, while singleton attachment follows its existing compatibility contract. Existing explicit `actors_tool_register` works for both modes.
 
+For truncated synchronous results, read the exact returned file path in the current session. A formatted error can combine both streams; use the individual capture paths for raw bytes. For an async Run, follow its own output files instead.
+
 Prefer a stable purpose/name, caller-owned parameterized inputs, a clear result/acceptance boundary, understood effects and failure/cancellation limits, and meaningful leverage over existing tools or one-off `actors_spawn`. Do not register every transient mission or a generic arbitrary-prompt alias merely to add a name. A successful registration is not permission for new effects, and a launch receipt is not successful task completion.
 
 See [where Recipes live](../SKILL.md#where-recipes-live) for the discovery and draft rules. Skill Recipes do not become tools by themselves: register one when you want to call it by name.

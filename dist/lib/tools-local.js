@@ -263,11 +263,12 @@ export function createRuntimeToolDefinition(cfg, exec, assertCurrent) {
                     };
                 }
                 const current = ModelContext.withCurrentModelValues({}, ctx);
-                const inheriting = (command, args, options) => execute(command, RecipesContext.inheritPiModelArgs(command, args, current), options);
+                const output = { createToolOutputDirectory: ctx.createToolOutputDirectory };
+                const inheriting = (command, args, options) => execute(command, RecipesContext.inheritPiModelArgs(command, args, current), { ...options, ...output });
                 if (isRecipe && recipeTemplate) {
-                    return await Execution.executeRegisteredTool({ ...cfg, template: recipeTemplate }, resolveRecipeToolValues(cfg, params, ctx), inheriting, ctx.cwd, signal);
+                    return await Execution.executeRegisteredTool({ ...cfg, template: recipeTemplate }, resolveRecipeToolValues(cfg, params, ctx), inheriting, ctx.cwd, signal, output);
                 }
-                return await Execution.executeRegisteredTool(cfg, Schema.normalizeRuntimeValues(ModelContext.withCurrentModelValues(params, ctx), cfg.argTypes), inheriting, ctx.cwd, signal);
+                return await Execution.executeRegisteredTool(cfg, Schema.normalizeRuntimeValues(ModelContext.withCurrentModelValues(params, ctx), cfg.argTypes), inheriting, ctx.cwd, signal, output);
             }
             catch (error) {
                 // Dispatch entry is not effect/closure proof; matching error text cannot justify argument repair or retry.

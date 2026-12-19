@@ -3,19 +3,16 @@
  * Zones: command execution results, bounded output formatting, temp artifacts
  * Owns stdout/stderr failure formatting, tail truncation, and full-output temp-file persistence.
  */
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sanitizeFilePart } from "./identity.js";
 import * as Limits from "./limits.js";
-import * as Paths from "./paths.js";
 import * as ToolsResponse from "./tools-response.js";
-export function writeFullOutput(toolName, stream, content) {
+function writeFullOutput(createDirectory, toolName, stream, content) {
     try {
-        const outputRoot = join(Paths.getExtensionTmpDir(), Paths.TOOL_OUTPUT_TEMP_ENTRY);
-        mkdirSync(outputRoot, { recursive: true });
-        const dir = mkdtempSync(join(outputRoot, "tool-output-"));
+        const dir = createDirectory();
         const filePath = join(dir, `${sanitizeFilePart(toolName)}-${sanitizeFilePart(stream)}.txt`);
-        writeFileSync(filePath, content, "utf8");
+        writeFileSync(filePath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
         return filePath;
     }
     catch {
@@ -64,23 +61,23 @@ export function truncateTailContent(content) {
 export function formatToolText(text) {
     return `\n${text.replace(/^\n+/, "")}`;
 }
-export function formatOutput(toolName, stream, content) {
+export function formatOutput(toolName, stream, content, destination, capturedPath) {
     const body = content.trimEnd() || "(no output)";
     const truncation = truncateTailContent(body);
     if (!truncation.truncated) {
         return { text: formatToolText(truncation.content), truncated: false };
     }
-    const fullOutputPath = writeFullOutput(toolName, stream, body);
-    const notice = fullOutputPath
-        ? `[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). Full output saved to: ${fullOutputPath}]`
-        : `[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). Full output could not be saved.]`;
+    const create = destination?.createToolOutputDirectory;
+    const fullOutputPath = capturedPath ?? (create ? writeFullOutput(create, toolName, stream, body) : undefined);
+    const location = fullOutputPath ? ` Full output saved to: ${fullOutputPath}` : create ? " Full output could not be saved." : "";
+    const notice = `[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}).${location}]`;
     return {
         text: formatToolText(`${truncation.content}\n\n${notice}`),
         truncated: true,
         fullOutputPath,
     };
 }
-export function formatFailureOutput(toolName, code, killed, stdout, stderr) {
+export function formatFailureOutput(toolName, code, killed, stdout, stderr, destination) {
     const parts = [];
     if (stderr.trim())
         parts.push(`stderr:\n${stderr.trimEnd()}`);
@@ -92,7 +89,10 @@ export function formatFailureOutput(toolName, code, killed, stdout, stderr) {
     if (parts.length === 0)
         return { text: formatToolText(ToolsResponse.frameMetadataDocument(header)), truncated: false };
     // The existing formatter keeps trim/tail/temp-file/loss basis; only the exit label moves into YAML.
-    const formatted = formatOutput(toolName, "error", parts.join("\n\n"));
+    const body = parts.join("\n\n");
+    const formatted = formatOutput(toolName, "error", body, destination);
+    if (formatted.truncated)
+        destination?.onRunDiagnostic?.(ToolsResponse.frameMetadataDocument(header, body));
     return {
         ...formatted,
         text: formatToolText(ToolsResponse.frameMetadataDocument(header, formatted.text.replace(/^\n+/u, ""))),

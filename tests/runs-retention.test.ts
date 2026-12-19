@@ -13,6 +13,7 @@ import { directRunSessionPaths, runSessionDirectoryKey } from "../lib/paths.ts";
 import { admitDirectRunSteerEnvelope, observeDirectRunDeliveryJournal } from "../lib/run-delivery.ts";
 import { claimRunStateDirectory } from "./fixtures/run-directory.ts";
 import { cleanupExpiredRuns, RUN_MAX_AGE_MS } from "../lib/runs-retention.ts";
+import { createToolOutputDirectory } from "../lib/temp.ts";
 import { acquireStateStartLock, runLifecycleLockTarget } from "../lib/runs-start.ts";
 
 const FIXTURE_PID = 2_000_000_000;
@@ -64,6 +65,22 @@ function beforeLockPublication<T>(t: TestContext, onPublish: (target: string) =>
   try { return run(); }
   finally { mocked.mock.restore(); syncBuiltinESMExports(); }
 }
+
+test("Synchronous output keeps an old session until its last spill ages out, never a Run", t => {
+  const f = fixture(t);
+  const session = f.session(OWNER);
+  const output = createToolOutputDirectory({ root: f.root, ownerId: OWNER, sessionIsCurrent: () => true });
+  const file = join(output, "stdout.log");
+  fs.writeFileSync(file, "old");
+  f.run(OWNER, "old-run");
+  age(session, 29);
+  fs.writeFileSync(file, "fresh");
+  assert.deepEqual(f.clean(), { runs: 1, sessions: 0 });
+  assert.equal(fs.readFileSync(file, "utf8"), "fresh");
+  age(file, 29);
+  assert.deepEqual(f.clean(), { runs: 0, sessions: 1 });
+  assert.equal(fs.existsSync(session), false);
+});
 
 test("A finished Run lives for 28 days after its files last changed", t => {
   const f = fixture(t); f.session(CURRENT); const directory = f.session(OWNER);

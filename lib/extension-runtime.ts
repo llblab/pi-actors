@@ -175,6 +175,7 @@ export function createActorExtensionRuntime(
               direct && readNamedDirectRunSummary(direct.root, direct.ownerId, run, direct.sessionIsCurrent),
             readSelfPromptStatus: () => direct && direct.sessionIsCurrent() ? selfPrompt.status() : undefined,
             readCompletionRecovery: () => direct && direct.sessionIsCurrent() ? runUiRuntime.completionRecovery() : undefined,
+            createToolOutputDirectory: () => Temp.createToolOutputDirectory(direct),
             readRunReceiptSession: () => direct?.sessionIsCurrent() ? direct.ownerId : undefined,
           };
           nextArgs[4] = forwarded;

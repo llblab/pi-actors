@@ -5,6 +5,7 @@
  */
 import * as CommandTemplates from "./command-templates.ts";
 import type { RegisteredTool } from "./config.ts";
+import { type OutputDestination } from "./execution-output.ts";
 export interface ToolExecOptions {
     /** The observing runner records acceptance after extraction, never on a raw envelope. */
     selectResponse?: (raw: ToolExecResult) => Promise<ToolExecResult>;
@@ -20,6 +21,7 @@ export interface ToolExecOptions {
     stdin?: string;
     timeout?: number;
     retry?: number;
+    createToolOutputDirectory?: () => string;
     captureDir?: string;
     captureLimitBytes?: number;
     env?: Record<string, string | null>;
@@ -104,7 +106,7 @@ export interface RegisteredToolExecutionResult {
 }
 export type RegisteredToolExec = (command: string, args: string[], options?: ToolExecOptions) => Promise<ToolExecResult>;
 export declare function applyOutputAcceptancePolicy(result: ToolExecResult, output: string | undefined): Promise<ToolExecResult>;
-export declare function executeRegisteredTool(cfg: RegisteredTool, params: Record<string, unknown>, exec: RegisteredToolExec, cwd: string, signal?: AbortSignal, kernel?: {
+export declare function executeRegisteredTool(cfg: RegisteredTool, params: Record<string, unknown>, exec: RegisteredToolExec, cwd: string, signal?: AbortSignal, kernel?: OutputDestination & {
     readonly onPrimaryCommandSelected?: (result: Readonly<ToolExecResult>) => void | Promise<void>;
     readonly onFinalResponseSelected?: (text: string, upstreamTruncated: boolean) => void | Promise<void>;
 }): Promise<RegisteredToolExecutionResult>;

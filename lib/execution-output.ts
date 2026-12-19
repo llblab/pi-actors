@@ -4,12 +4,11 @@
  * Owns stdout/stderr failure formatting, tail truncation, and full-output temp-file persistence.
  */
 
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { sanitizeFilePart } from "./identity.ts";
 import * as Limits from "./limits.ts";
-import * as Paths from "./paths.ts";
 import * as ToolsResponse from "./tools-response.ts";
 
 export interface FormattedOutput {
@@ -18,20 +17,19 @@ export interface FormattedOutput {
   fullOutputPath?: string;
 }
 
-export function writeFullOutput(
+function writeFullOutput(
+  createDirectory: () => string,
   toolName: string,
   stream: string,
   content: string,
 ): string | undefined {
   try {
-    const outputRoot = join(Paths.getExtensionTmpDir(), Paths.TOOL_OUTPUT_TEMP_ENTRY);
-    mkdirSync(outputRoot, { recursive: true });
-    const dir = mkdtempSync(join(outputRoot, "tool-output-"));
+    const dir = createDirectory();
     const filePath = join(
       dir,
       `${sanitizeFilePart(toolName)}-${sanitizeFilePart(stream)}.txt`,
     );
-    writeFileSync(filePath, content, "utf8");
+    writeFileSync(filePath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
     return filePath;
   } catch {
     return undefined;
@@ -89,20 +87,27 @@ export function formatToolText(text: string): string {
   return `\n${text.replace(/^\n+/, "")}`;
 }
 
+export interface OutputDestination {
+  createToolOutputDirectory?: () => string;
+  onRunDiagnostic?: (body: string) => void;
+}
+
 export function formatOutput(
   toolName: string,
   stream: string,
   content: string,
+  destination?: OutputDestination,
+  capturedPath?: string,
 ): FormattedOutput {
   const body = content.trimEnd() || "(no output)";
   const truncation = truncateTailContent(body);
   if (!truncation.truncated) {
     return { text: formatToolText(truncation.content), truncated: false };
   }
-  const fullOutputPath = writeFullOutput(toolName, stream, body);
-  const notice = fullOutputPath
-    ? `[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). Full output saved to: ${fullOutputPath}]`
-    : `[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}). Full output could not be saved.]`;
+  const create = destination?.createToolOutputDirectory;
+  const fullOutputPath = capturedPath ?? (create ? writeFullOutput(create, toolName, stream, body) : undefined);
+  const location = fullOutputPath ? ` Full output saved to: ${fullOutputPath}` : create ? " Full output could not be saved." : "";
+  const notice = `[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}).${location}]`;
   return {
     text: formatToolText(`${truncation.content}\n\n${notice}`),
     truncated: true,
@@ -116,6 +121,7 @@ export function formatFailureOutput(
   killed: boolean,
   stdout: string,
   stderr: string,
+  destination?: OutputDestination,
 ): FormattedOutput {
   const parts: string[] = [];
   if (stderr.trim()) parts.push(`stderr:\n${stderr.trimEnd()}`);
@@ -126,7 +132,9 @@ export function formatFailureOutput(
   // A failure with no selected stream text stays metadata-only bare YAML; no filler body is invented.
   if (parts.length === 0) return { text: formatToolText(ToolsResponse.frameMetadataDocument(header)), truncated: false };
   // The existing formatter keeps trim/tail/temp-file/loss basis; only the exit label moves into YAML.
-  const formatted = formatOutput(toolName, "error", parts.join("\n\n"));
+  const body = parts.join("\n\n");
+  const formatted = formatOutput(toolName, "error", body, destination);
+  if (formatted.truncated) destination?.onRunDiagnostic?.(ToolsResponse.frameMetadataDocument(header, body));
   return {
     ...formatted,
     text: formatToolText(ToolsResponse.frameMetadataDocument(header, formatted.text.replace(/^\n+/u, ""))),

@@ -11,7 +11,7 @@ export interface ExtensionRuntimePaths {
 }
 export declare function getConfigPath(agentDir?: string): string;
 export declare function getExtensionTmpDir(agentDir?: string, extensionName?: string): string;
-/** Only tool-output spills expire at startup. Review roots are independent state. */
+/** Legacy global formatter spills: cleanup only. New spills belong to the session. */
 export declare const TOOL_OUTPUT_TEMP_ENTRY = "outputs";
 export declare const RUN_SESSION_OWNER_MAX_LENGTH = 4096;
 /** Namespace for launches without a logical session; it is a bucket, not a session identity. */

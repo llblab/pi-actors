@@ -19,7 +19,7 @@ export function getConfigPath(agentDir = getAgentDir()) {
 export function getExtensionTmpDir(agentDir = getAgentDir(), extensionName = "pi-actors") {
     return join(agentDir, "tmp", extensionName);
 }
-/** Only tool-output spills expire at startup. Review roots are independent state. */
+/** Legacy global formatter spills: cleanup only. New spills belong to the session. */
 export const TOOL_OUTPUT_TEMP_ENTRY = "outputs";
 const DIRECT_RUN_NAME_LEDGER_FILE = ".names.json";
 export const RUN_SESSION_OWNER_MAX_LENGTH = 4_096;

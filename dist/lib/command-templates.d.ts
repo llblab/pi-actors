@@ -88,6 +88,8 @@ export interface CommandTemplateExecOptions {
     stdin?: string;
     killGrace?: number;
     retry?: number;
+    /** Lazy spill only, not a request to persist small streams. */
+    createToolOutputDirectory?: () => string;
     captureDir?: string;
     /** Flat naming inside `captureDir`: `<name>.stdout.txt`, with `.retry-<n>` before the stream for later attempts. */
     captureName?: string;

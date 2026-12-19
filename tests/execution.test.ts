@@ -1919,6 +1919,18 @@ test("Primary command selection is an explicit kernel-only pre-format port, not 
     onPrimaryCommandSelected(value) { selected++; assert.equal(value, raw); assert.equal(existsSync(join(root, "tmp", "pi-actors", "outputs")), false); },
   });
   assert.equal(selected, 1); assert.equal(result.details.truncated, true);
+  const legacy = join(root, "tmp", "pi-actors", "outputs");
+  assert.equal(existsSync(legacy), false);
+  let diagnostic = "";
+  await assert.rejects(executeRegisteredTool(cfg, {}, async () => ({ ...raw, code: 2, stderr: "unique reason" }), root, undefined, {
+    onRunDiagnostic(text) { diagnostic = text; },
+  }), (error: any) => {
+    assert.equal(error.details.fullOutputPath, undefined);
+    assert.doesNotMatch(error.message, /unique reason|Full output saved/);
+    return true;
+  });
+  assert.ok(diagnostic.endsWith("stderr:\nunique reason\n\nstdout:\n" + raw.stdout));
+  assert.equal(existsSync(legacy), false);
   for (const template of [["fixture"], { template: "fixture" }] as RegisteredTool["template"][]) {
     await executeRegisteredTool({ ...cfg, template }, {}, async () => ({ ...raw, stdout: "short" }), root, undefined, {
       onPrimaryCommandSelected: () => assert.fail("Unadmitted composition called the primary publication port"),

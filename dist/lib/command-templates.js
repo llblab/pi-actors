@@ -4,7 +4,7 @@
  * Owns portable command-template parsing, expansion, risk checks, retries, timeouts, and direct execution.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, openSync, constants, lstatSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, extname, isAbsolute, join, resolve as resolvePath } from "node:path";
 const DEFAULT_COMMAND_CAPTURE_LIMIT_BYTES = 1024 * 1024;
@@ -1066,6 +1066,7 @@ function createBoundedCommandCapture(fileName, limit, getCaptureDir, persistComp
         writeFileSync(file, Buffer.alloc(0));
     let truncated = false;
     let incomplete = false;
+    let spillFd;
     return {
         append(value) {
             const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
@@ -1080,10 +1081,12 @@ function createBoundedCommandCapture(fileName, limit, getCaptureDir, persistComp
                 return;
             try {
                 if (!file) {
-                    file = join(getCaptureDir(), fileName);
-                    writeFileSync(file, previous);
+                    const path = join(getCaptureDir(), fileName);
+                    spillFd = openSync(path, "wx", 0o600);
+                    file = path;
+                    writeFileSync(spillFd, previous);
                 }
-                appendFileSync(file, chunk);
+                appendFileSync(spillFd ?? file, chunk);
             }
             catch (error) {
                 incomplete = true;
@@ -1091,6 +1094,15 @@ function createBoundedCommandCapture(fileName, limit, getCaptureDir, persistComp
             }
         },
         result() {
+            if (spillFd !== undefined) {
+                try {
+                    closeSync(spillFd);
+                }
+                catch (error) {
+                    incomplete = true;
+                    onFailure(error);
+                }
+            }
             let retainedFile = file;
             let fileBytes;
             if (incomplete && file) {
@@ -1131,6 +1143,9 @@ function execCommandTemplateOnce(command, args, options, attempt) {
             const captureLimit = Math.max(1, options.captureLimitBytes ?? DEFAULT_COMMAND_CAPTURE_LIMIT_BYTES);
             let captureDir;
             const getCaptureDir = () => {
+                // Each late spill must still belong to the original live session.
+                if (!options.captureDir && options.createToolOutputDirectory)
+                    return options.createToolOutputDirectory();
                 if (captureDir)
                     return captureDir;
                 captureDir = options.captureDir
